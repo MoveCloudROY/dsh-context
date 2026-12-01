@@ -4,9 +4,9 @@ import { TimelineReserved } from './timelineReserved'
 import { briefNodes, briefOf } from '../brief'
 import { headlineOf } from '../headline'
 import type { ContextViewProps } from '../services'
-import { conversationNodesOf, headersOf, imageLoaderOf, projectionOf, seatKeyOf, seatOf, sessionAddressOf, unsupportedOf } from '../services'
+import { conversationNodesOf, headersOf, projectionOf, seatKeyOf, seatOf, unsupportedOf } from '../services'
 import type { ClientCtx, ConversationNodeLike } from '../services'
-import { makeContentFetcher, makeHeaderFetcher, useHistoryFace } from '../historyPage'
+import { useContextContent } from '../externalContent'
 import { makeDeltaFetcher } from '../timelineSource'
 import { useContextSession } from '../sessionData'
 import { COLD_TIMELINE } from '../coldTimeline'
@@ -232,25 +232,7 @@ export function makeContextView(
     const [nodeFocus, setNodeFocus] = useState<{ step: number | 'live'; key: string; cat: Category | 'system' | 'tools' } | null>(null)
     const clearNodeFocus = useCallback(() => { setNodeFocus(null) }, [])
 
-    const loadImage = useMemo(
-      () => imageLoaderOf(ctx, typeof sessionId === 'string' ? sessionId : undefined),
-      [ctx, sessionId],
-    )
-
-    const historyFace = useHistoryFace()
-
-    const fetchContent = useMemo(
-      () => (typeof sessionId === 'string' && sessionId !== '' && historyFace !== undefined
-        ? makeContentFetcher(() => sessionAddressOf(ctx, sessionId))
-        : undefined),
-      [ctx, sessionId, historyFace],
-    )
-    const fetchHeader = useMemo(
-      () => (typeof sessionId === 'string' && sessionId !== '' && historyFace !== undefined
-        ? makeHeaderFetcher(() => sessionAddressOf(ctx, sessionId))
-        : undefined),
-      [ctx, sessionId, historyFace],
-    )
+    const { loadImage, fetchContent, fetchHeader } = useContextContent(ctx, sessionId)
     const fetchDelta = useMemo(
       () => (typeof sessionId === 'string' && sessionId !== '' ? makeDeltaFetcher(sessionId) : undefined),
       [sessionId],
@@ -344,10 +326,11 @@ export function makeContextView(
       setCatFocus({ cat, step: seq })
       revealBrowserIfOffscreen(rootRef.current)
     }, [])
-    const hasFamilyView = settings.fleetTab() === 'show' || settings.defaultPlacement() !== 'tab'
+    const hasFamilyView = props.onOpenFleet !== undefined || settings.fleetTab() === 'show' || settings.defaultPlacement() !== 'tab'
     const onTeamClick = useCallback((): void => {
-      openFleetView(ctx, t('tab.fleet'))
-    }, [ctx, t])
+      if (props.onOpenFleet !== undefined) props.onOpenFleet()
+      else openFleetView(ctx, t('tab.fleet'))
+    }, [ctx, props.onOpenFleet, t])
     const onToolPick = useCallback((tool: string): void => {
       const inSkill = data.nodes.some(n => n.tool === tool && n.cat === 'skill')
       setCatFocus(inSkill ? { cat: 'skill' } : { cat: 'tool', query: tool })

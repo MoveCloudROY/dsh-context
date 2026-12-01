@@ -54,7 +54,12 @@ export function NodeContent(props: {
       : <></>
   }
   if (Array.isArray(conv.content)) {
-    return <BlocksBody blocks={conv.content} textLabel={labels.content} rich={rich} att={att} labels={labels} />
+    return (
+      <>
+        <BlocksBody blocks={conv.content} textLabel={conv.kind === 'external' && node.cat === 'assistant' ? labels.answer : labels.content} rich={rich} att={att} labels={labels} />
+        {conv.truncated === true && <div className="lc-br-note">{labels.truncated}</div>}
+      </>
+    )
   }
   return <div className="lc-br-note">{props.hint}</div>
 }

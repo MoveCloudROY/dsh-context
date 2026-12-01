@@ -6,7 +6,7 @@ import { mergeComms, mergeDelegations } from '../fleetDetail'
 import { attestedNamesOf, commsAgentsOf } from '../fleetAgents'
 import { mergedDetailOf, useFleetDetails, useFleetModel } from '../fleetModel'
 import { teamOfProjection, teamWithSummaryRosterOf } from '../fleetTeam'
-import type { ClientCtx, SessionStandardProps } from '../services'
+import type { ClientCtx } from '../services'
 import { CONTEXT_VIEW_ID, openChildAsideVia, openSessionVia, seatKeyOf, seedConversationViewVia, unsupportedOf } from '../services'
 import { useFleetMemberFocus } from '../viewFocus'
 import { useContextSession } from '../sessionData'
@@ -21,12 +21,14 @@ import { makeErrorBoundary } from './errorBoundary'
 import { MissionPulse, PulseHeader } from './missionPulse'
 import { makeUpgradeGate } from './upgradeGate'
 import { useConversationSurface } from './useConversationSurface'
+import type { FleetViewProps } from './externalInspector'
+import { isExternalSessionId } from '../../shared/external'
 
 export function makeFleetView(
   ctx: ClientCtx,
   kit: ViewKit,
   heads: AgentHeads,
-): (props: SessionStandardProps) => ReactElement {
+): (props: FleetViewProps) => ReactElement {
   const { t } = kit
   const UpgradeGate = makeUpgradeGate(kit)
   const AgentGraph = makeAgentGraph(ctx, kit, heads)
@@ -34,7 +36,7 @@ export function makeFleetView(
   const ErrorBoundary = makeErrorBoundary(t)
   const rich = makeRichText(kit)
 
-  function FleetBody(props: SessionStandardProps): ReactElement {
+  function FleetBody(props: FleetViewProps): ReactElement {
     const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined
     const { source, data, pressure, breakdown, usage } = useContextSession(props)
     const rootRef = useRef<HTMLDivElement | null>(null)
@@ -47,9 +49,11 @@ export function makeFleetView(
       if (scroller !== null) scroller.scrollTop = 0
     }, [sessionId])
     const self = data !== null ? agentSelfOf(data, pressure, breakdown, usage) : undefined
-    const { forest, team: rowTeam, titles } = useFleetModel(ctx, heads, sessionId, self, data !== null, 120)
-    const teamDirect = teamOfProjection(props, sessionId)
     const details = useFleetDetails(undefined, { scopeKey: sessionId })
+    const { forest, team: rowTeam, titles } = useFleetModel(
+      ctx, heads, sessionId, self, data !== null, 120, props.externalRow, details.summary ?? undefined,
+    )
+    const teamDirect = teamOfProjection(props, sessionId)
     const team = teamWithSummaryRosterOf(teamDirect ?? rowTeam, details.summary?.members)
     const focusMember = useFleetMemberFocus(sessionId)
     const byId = useMemo(
@@ -100,7 +104,21 @@ export function makeFleetView(
       () => commsAgentsOf(forest?.nodes ?? [], team, leadRoster, attestedNames, t),
       [attestedNames, forest, leadRoster, team, t],
     )
+    const openExternal = (id: string): boolean => {
+      if (!isExternalSessionId(id)) return false
+      if (props.onOpenExternal === undefined) return true
+      const row = details.summary?.family?.find(entry => entry.id === id)
+      const node = byId.get(id)
+      props.onOpenExternal(row ?? {
+        id,
+        updatedAt: node?.updatedAt ?? 0,
+        ...(node === undefined ? {} : { title: node.label }),
+        ...(id.startsWith('ext:paseo:') ? { fidelity: 'metadata-only' as const } : {}),
+      })
+      return true
+    }
     const open = (id: string): void => {
+      if (openExternal(id)) return
       const node = byId.get(id)
       /* v8 ignore next 5 */
       if (openChildAsideVia(ctx, {
@@ -111,6 +129,7 @@ export function makeFleetView(
       openSessionVia(ctx, id)
     }
     const enter = (id: string): void => {
+      if (openExternal(id)) return
       seedConversationViewVia(id, CONTEXT_VIEW_ID)
       openSessionVia(ctx, id)
     }
@@ -185,6 +204,7 @@ export function makeFleetView(
           currency={displayCurrencyOf(ctx.locale)}
           onOpen={open}
           onEnter={enter}
+          inspectExternal={props.onOpenExternal !== undefined}
           rich={rich}
           t={t}
         />
@@ -193,7 +213,7 @@ export function makeFleetView(
     )
   }
 
-  return function FleetView(props: SessionStandardProps): ReactElement {
+  return function FleetView(props: FleetViewProps): ReactElement {
     return h(ErrorBoundary, null, h(FleetBody, { ...props, key: seatKeyOf(props) }))
   }
 }

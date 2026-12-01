@@ -138,12 +138,18 @@ export interface FleetDetailCounts {
   delegationsCount: number
 }
 
+export interface FleetFamilyRow extends Pick<OverviewRow, 'id' | 'cwd' | 'source' | 'orchestrator' | 'fidelity' | 'cotFidelity' | 'updatedAt'> {
+  title?: string
+  parentId?: string
+}
+
 export interface FleetSummary {
   rootId: string
   rootCreatedAt?: number
   detail: FleetDetail
   members: FleetSummaryMember[]
   familySize: number
+  family?: FleetFamilyRow[]
   counts: Record<string, FleetDetailCounts>
 }
 
@@ -646,6 +652,7 @@ export interface OverviewSummary {
   windowTiming: OverviewTimingWindow
   window?: OverviewResolvedWindow
   coverage: BackfillCoverage
+  sourceAllCount?: number
   sourceCounts?: Partial<Record<HarnessKind | OrchestratorKind, number>>
 }
 

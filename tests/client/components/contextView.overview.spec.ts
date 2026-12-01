@@ -322,6 +322,21 @@ describe('ContextView — the agent network card\'s own session', () => {
     await m.unmount()
   })
 
+  test('opens the inspector Fleet from an external Context stats board', async () => {
+    const ctx = new TestClientCtx()
+    const View = makeView(ctx)
+    let opened = 0
+    const m = await mount(h(View, {
+      sessionId: 'ext:claude:root',
+      useProjection: projectionsFor(richTimeline({ timing: TIMING })),
+      onOpenFleet: () => { opened++ },
+    }))
+    await click(query(m.container, '.lc-ledger-team-head'))
+    assert.equal(opened, 1)
+    await m.unmount()
+    ctx.dispose()
+  })
+
   test("the stats board's Fleet section opens the Fleet tab, else the panel that keeps the card", async () => {
     const bar = document.createElement('div')
     const tab = (label: string): HTMLButtonElement => {

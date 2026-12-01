@@ -1,7 +1,7 @@
 import { vi } from 'vitest'
 import { rangeWindowOf, type OverviewRange, type TallyStat } from '../../src/client/overview'
 import { UNGROUPED_KEY } from '../../src/client/overviewModel'
-import type { ContextActivity, OverviewCoverage, OverviewPick, OverviewScope, OverviewSort, OverviewTallyField } from '../../src/shared/types'
+import type { ContextActivity, OverviewCoverage, OverviewPick, OverviewRow, OverviewScope, OverviewSort, OverviewTallyField } from '../../src/shared/types'
 import { dayKeyOf } from '../../src/shared/days'
 
 export const win = (range: OverviewRange, now: number) => rangeWindowOf(range, now)
@@ -17,7 +17,7 @@ export const MIDNIGHT = new Date(new Date(NOW).setHours(0, 0, 0, 0)).getTime()
 
 export const COMPLETE_COVERAGE = { complete: true, running: false, remaining: 0, failed: 0, total: 3, covered: 3, unsupported: 0, unreadable: 0 }
 
-export interface ServerRow {
+export interface ServerRow extends Pick<OverviewRow, 'source' | 'orchestrator' | 'fidelity' | 'cotFidelity'> {
   id: string
   title: string
   cwd?: string
@@ -275,6 +275,10 @@ export function panelPageValue(
       items: sorted.slice(index * 12, (index + 1) * 12).map(row => ({
         id: row.id,
         title: row.title,
+        ...(row.source === undefined ? {} : { source: row.source }),
+        ...(row.orchestrator === undefined ? {} : { orchestrator: row.orchestrator }),
+        ...(row.fidelity === undefined ? {} : { fidelity: row.fidelity }),
+        ...(row.cotFidelity === undefined ? {} : { cotFidelity: row.cotFidelity }),
         ...(row.cwd === undefined ? {} : { cwd: row.cwd }),
         updatedAt: row.updatedAt,
         running: row.running === true,

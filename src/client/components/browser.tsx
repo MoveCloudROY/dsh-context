@@ -36,7 +36,6 @@ import type { MapBlock } from '../treemap'
 import type { ContextBrowserProps } from './browserProps'
 import { useBrowserDelta } from './useBrowserDelta'
 export type { ContextBrowserProps } from './browserProps'
-
 export function makeContextBrowser(
   kit: ViewKit,
   StackedBar: (props: StackedBarProps) => ReactElement,
@@ -524,6 +523,7 @@ export function makeContextBrowser(
           rich={rich}
           att={{ Section: AttachmentSection, load: props.loadImage, open: props.openAttachment }}
           labels={{
+            truncated: t('external.truncated'),
             thinking: t('block.thinking'),
             answer: t('block.answer'),
             content: t('block.content'),

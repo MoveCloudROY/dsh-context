@@ -84,6 +84,7 @@ export function apply(ctx: Context, config: Config): void {
   watchRecomChannel(ctx)
   watchSkillCatalog(ctx)
   watchFleetChannel(ctx, coldReads, {
+    familyOf: id => external.familyOf(id),
     observe: async (c, ids) => {
       const topology = await external.topology(ids)
       const native = observeOf(c)

@@ -534,6 +534,49 @@ describe('ContextView — the op-log generation (fileOps on the detail payload)'
 describe('contextView.contentFetch', () => {
 
 describe('ContextView — targeted content fetch and image loading', () => {
+  test('external expansion bypasses native headers and images and survives a history face change', async () => {
+    const page = vi.fn(async () => ({ ok: true, value: { records: [] } }))
+    const imageUrl = vi.fn(async () => 'blob:native')
+    const historyCtx = new TestClientCtx({ services: { remote: { session: { page } }, 'remote.session': {} } })
+    watchHistoryFaces(asClientCtx(historyCtx))
+    const ctx = new TestClientCtx({ services: { uiConversation: { imageUrl } } })
+    const fetch = vi.fn(async (route: string) => route.endsWith('/content')
+      ? Response.json({ ok: true, value: { blocks: [{ kind: 'text', text: 'External answer body' }], truncated: false } })
+      : new Response(null, { status: 404 }))
+    vi.stubGlobal('fetch', fetch)
+    const View = makeView(ctx)
+    const m = await mount(h(View, {
+      sessionId: 'ext:claude:content',
+      useProjection: projectionsFor(timeline({
+        nodes: [
+          { seq: 2, cat: 'user', tokens: 400, text: 'image', imgs: 1 },
+          { seq: 3, cat: 'assistant', tokens: 20, text: 'answer preview' },
+        ],
+      }), {
+        contextHeaders: { headers: [{ seq: 1, time: 0, systemTokens: 5, tools: [{ name: 'read', tokens: 4 }] }] },
+      }),
+      useChat: sel => sel({ legacy: { nodes: [{
+        kind: 'user', seq: 2, content: [{ type: 'image', attachment: { attachmentId: 'att-1', name: 'picture.png' } }],
+      }] } }),
+    }))
+    for (const cat of ['cat.system', 'cat.tools', 'cat.user', 'cat.assistant'] as const) {
+      const row = queryAll(m.container, '.lc-br-cat-row').find(button => text(button).includes(DICT_EN[cat]))
+      assert.ok(row)
+      await click(row)
+    }
+    const contentReads = (): number => fetch.mock.calls.filter(([route]) => route.endsWith('/content')).length
+    await until(() => text(m.container).includes('External answer body'), 'the external content did not land')
+    assert.equal(contentReads(), 1)
+    await act(async () => { historyCtx.dispose() })
+    await flush()
+    assert.equal(contentReads(), 1)
+    assert.ok(text(m.container).includes('External answer body'))
+    assert.equal(page.mock.calls.length, 0)
+    assert.equal(imageUrl.mock.calls.length, 0)
+    await m.unmount()
+    ctx.dispose()
+  })
+
   test('opening an un-joined node reads one seq-anchored history page through the gateway remote', async () => {
     const calls: { sessionId: string; throughSeq: number; beforeSeq: number }[] = []
     const ctx = new TestClientCtx({

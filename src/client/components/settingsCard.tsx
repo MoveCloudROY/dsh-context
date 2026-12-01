@@ -3,7 +3,8 @@ import { Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import { IconChevronDown } from '../primitives'
 import { seatKeyOf, seatOf } from '../services'
 import { ClearButton, clearOnEscape } from './clearableInput'
-import type { SettingsField, SettingsState } from '../settings'
+import { EXTERNAL_DIRECTORY_FIELDS, type SettingsField, type SettingsState } from '../settings'
+import { SOURCE_NAMES } from '../externalSources'
 import type { ViewKit } from '../viewkit'
 
 interface SettingsCardProps {
@@ -274,6 +275,31 @@ function PreferenceRows(props: { t: Translate; state: SettingsState; set?: Setti
           onPick={(id) => { set?.('balanceSource', id) }}
         />
       </Group>
+      {state.externalSources !== undefined && (
+        <Group title={t('settings.external.title')}>
+          <PrefRow
+            label={t('settings.external.title')}
+            value={state.externalSources}
+            disabled={disabled}
+            options={[
+              { id: 'on', label: t('settings.external.on') },
+              { id: 'off', label: t('settings.external.off') },
+            ]}
+            onPick={(id) => { set?.('externalSources', id) }}
+          />
+          {Object.entries(EXTERNAL_DIRECTORY_FIELDS).map(([source, field]) => (
+            <PromptTextRow
+              key={field}
+              label={t('settings.external.directory', { source: SOURCE_NAMES[source as keyof typeof EXTERNAL_DIRECTORY_FIELDS] })}
+              placeholder={t('settings.external.defaultDir')}
+              value={state[field] ?? ''}
+              disabled={disabled}
+              clearLabel={t('field.clear')}
+              onCommit={(text) => { set?.(field, text.trim()) }}
+            />
+          ))}
+        </Group>
+      )}
       <Group title={t('settings.group.prompt')}>
         <p className="lc-settings-note">{t('settings.promptHint')}</p>
         <PromptTextRow

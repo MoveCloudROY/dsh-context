@@ -2,12 +2,14 @@ import type {
   FleetDelegation,
   FleetDetail,
   FleetDetailCounts,
+  FleetFamilyRow,
   FleetDescriptor,
   FleetMemberInfo,
   FleetMessage,
   FleetSummary,
   FleetSummaryMember,
 } from '../shared/types'
+import { SESSION_SOURCES, FIDELITIES, COT_FIDELITIES, oneOf } from './externalSources'
 import { stringOf } from '../shared/decode'
 import { FLEET_ROUTE } from './apiRoutes'
 import { postRoute } from './route'
@@ -145,6 +147,29 @@ function summaryMemberOf(value: unknown): FleetSummaryMember | null {
   }
 }
 
+function familyRowOf(value: unknown): FleetFamilyRow | null {
+  const row = asRecord(value)
+  const id = stringOf(row?.id)
+  if (row === null || id === undefined) return null
+  const title = stringOf(row.title)
+  const cwd = stringOf(row.cwd)
+  const parentId = stringOf(row.parentId)
+  const source = oneOf(SESSION_SOURCES, row.source)
+  const fidelity = oneOf(FIDELITIES, row.fidelity)
+  const cotFidelity = oneOf(COT_FIDELITIES, row.cotFidelity)
+  return {
+    id,
+    updatedAt: numOf(row.updatedAt),
+    ...(title === undefined ? {} : { title }),
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(parentId === undefined ? {} : { parentId }),
+    ...(source === undefined ? {} : { source }),
+    ...(row.orchestrator === 'paseo' ? { orchestrator: row.orchestrator } : {}),
+    ...(fidelity === undefined ? {} : { fidelity }),
+    ...(cotFidelity === undefined ? {} : { cotFidelity }),
+  }
+}
+
 function countsOf(value: unknown): FleetDetailCounts | null {
   const rec = asRecord(value)
   if (rec === null) return null
@@ -180,8 +205,16 @@ export function fleetSummaryOf(value: unknown): FleetSummary | null {
   }
   const rootCreatedAt = typeof rec.rootCreatedAt === 'number' && Number.isFinite(rec.rootCreatedAt) ? rec.rootCreatedAt : undefined
   const familySize = typeof rec.familySize === 'number' && Number.isFinite(rec.familySize) ? rec.familySize : members.length + 1
+  const family: FleetFamilyRow[] = []
+  if (Array.isArray(rec.family)) {
+    for (const raw of rec.family) {
+      const row = familyRowOf(raw)
+      if (row !== null) family.push(row)
+    }
+  }
   return {
     rootId,
+    ...(family.length === 0 ? {} : { family }),
     ...(rootCreatedAt === undefined ? {} : { rootCreatedAt }),
     detail,
     members,

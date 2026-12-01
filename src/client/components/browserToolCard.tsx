@@ -156,6 +156,7 @@ export function ToolSchema(props: {
 }
 
 export interface DetailLabels {
+  truncated: string
   thinking: string
   answer: string
   content: string

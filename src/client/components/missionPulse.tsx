@@ -544,6 +544,7 @@ export interface MissionPulseProps {
   currency: CostCurrency
   onOpen: (id: string) => void
   onEnter: (id: string) => void
+  inspectExternal?: boolean
   rich: RichKit
   t: ViewKit['t']
 }
@@ -812,6 +813,7 @@ export function MissionPulse(props: MissionPulseProps): ReactElement {
         onClearSelection={clearSelection}
         onOpen={props.onOpen}
         onEnter={props.onEnter}
+        inspectExternal={props.inspectExternal}
         rich={props.rich}
         t={t}
       />

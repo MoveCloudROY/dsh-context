@@ -1,4 +1,4 @@
-import type { BalanceSource, DefaultDeltaBase, DefaultFileSort, DefaultGranularity, DefaultOverviewRange, DefaultPlacement, DefaultToolSort, DefaultTimelineMode, FleetTab, InsightsEntry, OverviewAutoSteps, SettingsField } from '../shared/types'
+import type { BalanceSource, DefaultDeltaBase, DefaultFileSort, DefaultGranularity, DefaultOverviewRange, DefaultPlacement, DefaultToolSort, DefaultTimelineMode, FleetTab, InsightsEntry, OverviewAutoSteps, PluginSettings, SettingsField } from '../shared/types'
 
 export type { DefaultDeltaBase, DefaultFileSort, DefaultToolSort, SettingsField } from '../shared/types'
 
@@ -17,7 +17,28 @@ export interface ConfigFormsFace {
   whileServed(namespaces: readonly string[], register: () => () => void): () => void
 }
 
-export interface SettingsState {
+export const EXTERNAL_DIRECTORY_FIELDS = {
+  claude: 'externalClaudeDir',
+  codex: 'externalCodexDir',
+  antigravity: 'externalAntigravityDir',
+  paseo: 'externalPaseoDir',
+} as const
+
+const EXTERNAL_DIRS = Object.values(EXTERNAL_DIRECTORY_FIELDS)
+
+type ExternalSettings = Pick<PluginSettings, 'externalSources' | typeof EXTERNAL_DIRS[number]>
+
+function externalSettingsOf(value: Partial<Record<keyof ExternalSettings, unknown>> | undefined): ExternalSettings {
+  const settings: ExternalSettings = {}
+  if (value?.externalSources === 'on' || value?.externalSources === 'off') settings.externalSources = value.externalSources
+  for (const field of EXTERNAL_DIRS) {
+    const path = value?.[field]
+    if (typeof path === 'string') settings[field] = path
+  }
+  return settings
+}
+
+export interface SettingsState extends ExternalSettings {
   status: 'loading' | 'ready' | 'unavailable'
   placement: DefaultPlacement
   granularity: DefaultGranularity
@@ -52,7 +73,7 @@ export interface ContextSettings {
   set(field: SettingsField, value: string): void
 }
 
-type Prefs = {
+type Prefs = ExternalSettings & {
   placement?: DefaultPlacement
   granularity?: DefaultGranularity
   mode?: DefaultTimelineMode
@@ -72,6 +93,7 @@ function prefsOf(value: unknown): Prefs {
   if (value === null || typeof value !== 'object') return {}
   const v = value as Record<string, unknown>
   return {
+    ...externalSettingsOf(v),
     ...(v.defaultPlacement === 'all' || v.defaultPlacement === 'tab' || v.defaultPlacement === 'sidebar' || v.defaultPlacement === 'hide' ? { placement: v.defaultPlacement } : {}),
     ...(v.defaultGranularity === 'step' || v.defaultGranularity === 'turn' ? { granularity: v.defaultGranularity } : {}),
     ...(v.defaultTimelineMode === 'total' || v.defaultTimelineMode === 'delta' ? { mode: v.defaultTimelineMode } : {}),
@@ -122,6 +144,8 @@ export function createContextSettings(): ContextSettings {
       balanceSource: prefs.balanceSource ?? state.balanceSource,
       promptPrefix: prefs.promptPrefix ?? (raw?.promptPrefix === undefined ? state.promptPrefix : ''),
       promptSuffix: prefs.promptSuffix ?? (raw?.promptSuffix === undefined ? state.promptSuffix : ''),
+      ...externalSettingsOf(state),
+      ...externalSettingsOf(raw),
       writable: snap.writable,
     })
     return { placement: prefs.placement, insightsEntry: prefs.insightsEntry, fleetTab: prefs.fleetTab }

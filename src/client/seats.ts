@@ -6,6 +6,7 @@ export interface ConversationNodeLike {
   blocks?: readonly unknown[]
   call?: { name: string; argsRaw: string } | null
   isError?: boolean
+  truncated?: boolean
   summary?: string | null
   subCalls?: readonly unknown[]
   meta?: unknown
@@ -52,6 +53,7 @@ export interface SessionStandardProps {
 
 export interface ContextViewProps extends SessionStandardProps {
   host?: 'sidebar'
+  onOpenFleet?: () => void
 }
 
 const NO_PROJECTION = ((): null => null) as (key: string) => unknown

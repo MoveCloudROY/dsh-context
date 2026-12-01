@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
-import { parseExternalSessionId, type ExternalSessionMeta, type HarnessKind } from '../../shared/external'
+import { isExternalSessionId, parseExternalSessionId, type ExternalSessionMeta, type HarnessKind } from '../../shared/external'
 import type { HeaderFacts, HostSession } from '../overviewCorpus'
 import { asRecord } from '../record'
+import type { FleetFamilyRow } from '../../shared/types'
 import type { DiscoveredExternalSession, OrchestratorSnapshot } from './types'
 
 export interface PaseoOverlay {
@@ -25,6 +26,7 @@ interface Delegation {
 export interface ExternalTopology {
   overlays: ReadonlyMap<string, PaseoOverlay>
   stubs: ReadonlyMap<string, DiscoveredExternalSession>
+  familyOf(sessionId: string): FleetFamilyRow[] | undefined
   delegationsOf(parentId: string): readonly Delegation[]
 }
 
@@ -106,7 +108,68 @@ export function mergeTopology(
       delegations.set(parent.id, list)
     }
   }
-  return { overlays, stubs, delegationsOf: id => delegations.get(id) ?? [] }
+  const rows = new Map<string, FleetFamilyRow>()
+  const children = new Map<string, FleetFamilyRow[]>()
+  const addRow = (row: FleetFamilyRow): void => {
+    const overlay = overlays.get(row.id)
+    if (overlay !== undefined) {
+      row.orchestrator = 'paseo'
+      if (row.title === undefined && overlay.title !== undefined) row.title = overlay.title
+      if (overlay.parentSession !== undefined) row.parentId = overlay.parentSession
+    }
+    rows.set(row.id, row)
+    if (row.parentId === undefined) return
+    const siblings = children.get(row.parentId) ?? []
+    siblings.push(row)
+    children.set(row.parentId, siblings)
+  }
+  const addExternal = ({ meta }: DiscoveredExternalSession): void => {
+    addRow({
+      id: meta.id,
+      updatedAt: meta.updatedAt,
+      fidelity: meta.fidelity,
+      cotFidelity: meta.cotFidelity,
+      ...(meta.title === undefined ? {} : { title: meta.title }),
+      ...(meta.cwd === undefined ? {} : { cwd: meta.cwd }),
+      ...(meta.origin === 'subagent' && meta.parentSession !== undefined ? { parentId: meta.parentSession } : {}),
+    })
+  }
+  external.forEach(addExternal)
+  stubs.forEach(addExternal)
+  for (const meta of native) {
+    addRow({
+      id: meta.id,
+      updatedAt: meta.createdAt,
+      ...(meta.cwd === undefined ? {} : { cwd: meta.cwd }),
+      ...(meta.origin === 'subagent' && meta.parentSession !== undefined ? { parentId: meta.parentSession } : {}),
+    })
+  }
+  for (const [id, row] of rows) {
+    if (row.parentId === undefined && !children.has(id)) rows.delete(id)
+  }
+  const familyOf = (sessionId: string): FleetFamilyRow[] | undefined => {
+    const first = rows.get(sessionId)
+    if (first === undefined) return undefined
+    let root = first
+    const ancestors = new Set([root.id])
+    while (root.parentId !== undefined && !ancestors.has(root.parentId)) {
+      const parent = rows.get(root.parentId)
+      if (parent === undefined) break
+      root = parent
+      ancestors.add(root.id)
+    }
+    const family = [root]
+    const seen = new Set([root.id])
+    for (const row of family) {
+      for (const child of children.get(row.id) ?? []) {
+        if (seen.has(child.id)) continue
+        family.push(child)
+        seen.add(child.id)
+      }
+    }
+    return family.some(row => isExternalSessionId(row.id)) ? family : undefined
+  }
+  return { overlays, stubs, familyOf, delegationsOf: id => delegations.get(id) ?? [] }
 }
 
 export function overlaySession(session: HostSession, overlay: PaseoOverlay): HostSession {

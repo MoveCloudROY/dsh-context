@@ -817,6 +817,19 @@ export const DICT_ZH = {
   'ov.time.m': '{n} 分钟前',
   'ov.time.h': '{n} 小时前',
   'ov.time.d': '{n} 天前',
+  'external.source': '会话来源',
+  'external.back': '返回总览',
+  'external.inspector': '外部会话',
+  'external.fidelity.metadata': '仅元数据',
+  'external.fidelity.summaryCot': '思考摘要',
+  'external.fidelity.summary': '仅摘要',
+  'external.metadataNote': '此会话仅提供只读元数据，无法查看对话内容。',
+  'external.truncated': '内容已截断',
+  'settings.external.title': '外部来源',
+  'settings.external.on': '启用',
+  'settings.external.off': '停用',
+  'settings.external.directory': '{source} 目录',
+  'settings.external.defaultDir': '使用默认目录',
 } satisfies Record<string, string>
 
 export type DictKey = keyof typeof DICT_ZH

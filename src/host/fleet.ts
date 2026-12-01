@@ -6,6 +6,7 @@ import type {
   FleetDescriptor,
   FleetDetail,
   FleetDetailCounts,
+  FleetFamilyRow,
   FleetMemberInfo,
   FleetMessage,
   FleetSummary,
@@ -562,6 +563,7 @@ function knownCountsOf(bucket: CountBucket, ids: readonly string[]): Record<stri
 
 export interface FleetRouteOptions {
   idleSweepMs?: number
+  familyOf?: (sessionId: string) => Promise<FleetFamilyRow[] | undefined>
   observe?: (ctx: Context, ids: readonly string[]) => ObserveSession | undefined | Promise<ObserveSession | undefined>
 }
 
@@ -599,6 +601,7 @@ export function watchFleetChannel(
       const serveSummary = async (sessionId: string): Promise<Response> => {
         const observe = await observer(ctx, [sessionId])
         if (observe === undefined) return reply({ ok: true, value: null })
+        const family = await options.familyOf?.(sessionId)
         const value = await coldReads.admit(async () => {
           const observation = await observe(sessionId, { projectionMode: 'none' }) as ObservationLike | null
           const events = observation?.events
@@ -619,7 +622,8 @@ export function watchFleetChannel(
               ...(rootCreatedAt === undefined ? {} : { rootCreatedAt }),
               detail,
               members,
-              familySize: members.length + 1,
+              familySize: family?.length ?? members.length + 1,
+              ...(family === undefined ? {} : { family }),
               counts: knownCountsOf(bucket, [sessionId, ...members.map(member => member.id)]),
             }
             return summary

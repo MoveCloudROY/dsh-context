@@ -2,7 +2,7 @@ import { act, createElement as h, useState, type KeyboardEvent as ReactKeyboardE
 import assert from 'node:assert/strict'
 import { describe, test, afterEach } from 'vitest'
 import { makePluginConfigCard } from '../../../src/client/components/settingsCard'
-import { type SettingsState } from '../../../src/client/settings'
+import { createContextSettings, type SettingsState } from '../../../src/client/settings'
 import { DICT_EN } from '../../../src/client/i18n'
 import { blur, click, focus, keydown, makeKit, mount, press, query, queryAll, text, typeText, hover, type Mounted } from '../helpers/kit'
 import { makeDateRange, monthLabelOf, type DateRangeProps } from '../../../src/client/components/dateRange'
@@ -32,6 +32,37 @@ const clearOf = (area: HTMLTextAreaElement): HTMLElement | null =>
   area.closest('.lc-settings-textrow')?.querySelector('.lc-settings-textx') ?? null
 
 describe('PluginConfigCard (the Plugins-page seat)', () => {
+  test('reads and changes external source preferences through the configuration form', async () => {
+    const settings = createContextSettings()
+    const raw = { externalSources: 'on', externalClaudeDir: '/sessions/claude', externalCodexDir: 42 }
+    const set = async (field: string, value: string): Promise<void> => {
+      Object.assign(raw, { [field]: value })
+    }
+    const detach = settings.attach({
+      getSnapshot: () => ({ status: 'ready', value: raw, writable: true }),
+      subscribe: () => () => {},
+      set,
+    })
+    const m = await mount(h(PluginConfigCard, {
+      useContextSettings: hookFor(settings.store.getSnapshot()),
+      set: settings.set,
+    }))
+    const group = query(m.container, '[aria-label="External sources"]')
+    const paths = queryAll<HTMLTextAreaElement>(group, 'textarea')
+    assert.equal(paths.length, 4)
+    assert.equal(paths[0].value, '/sessions/claude')
+    assert.equal(paths[1].value, '')
+    await click(query(group, 'button[aria-haspopup=menu]'))
+    await click(menuItems().find(item => text(item) === 'Disabled')!)
+    assert.equal(raw.externalSources, 'off')
+    await focus(paths[1])
+    await typeText(paths[1], ' /sessions/codex ')
+    await blur(paths[1])
+    assert.equal(raw.externalCodexDir, '/sessions/codex')
+    await m.unmount()
+    detach()
+  })
+
   test('renders nothing without a settings hook or when the namespace is unavailable', async () => {
     const m1 = await mount(h(PluginConfigCard, {}))
     assert.equal(m1.container.childElementCount, 0)

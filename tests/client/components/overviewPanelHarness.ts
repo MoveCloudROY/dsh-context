@@ -7,6 +7,11 @@ import { TestClientCtx, asClientCtx } from '../helpers/harness'
 import { flush, makeKit, mount, settle, type Mounted } from '../helpers/kit'
 import { panelSessionsSnapshot as sessionsSnapshot, useHookOf } from '../overview.fixtures'
 
+export const inspectorViews = {
+  ContextView: (): ReturnType<typeof h> => h('div'),
+  FleetView: (): ReturnType<typeof h> => h('div'),
+}
+
 export function makeCtx(sessions: Record<string, unknown> = {}): TestClientCtx {
   return new TestClientCtx({ services: { sessions } })
 }
@@ -32,7 +37,7 @@ export async function openPanel(
   props: Record<string, unknown> = {},
   settings: ContextSettings = settingsWith(),
 ): Promise<{ m: Mounted; Panel: ReturnType<typeof makeOverviewPanel> }> {
-  const Panel = makeOverviewPanel(asClientCtx(ctx), makeKit(), settings)
+  const Panel = makeOverviewPanel(asClientCtx(ctx), makeKit(), settings, inspectorViews)
   const m = await mount(h(Panel, propsOf(props)))
   await flush()
   await settle(5)
@@ -44,7 +49,7 @@ export async function openPanelFake(
   props: Record<string, unknown> = {},
   settings: ContextSettings = settingsWith(),
 ): Promise<{ m: Mounted; Panel: ReturnType<typeof makeOverviewPanel> }> {
-  const Panel = makeOverviewPanel(asClientCtx(ctx), makeKit(), settings)
+  const Panel = makeOverviewPanel(asClientCtx(ctx), makeKit(), settings, inspectorViews)
   const m = await mount(h(Panel, propsOf(props)))
   await act(async () => { await vi.advanceTimersByTimeAsync(1) })
   return { m, Panel }

@@ -10,6 +10,7 @@ import { postRoute, postRouteAction } from './route'
 import { asRecord } from './services'
 import { invalidate, subscribeInvalidations } from './invalidation'
 import { notePricingPending } from './costRefresh'
+import { COT_FIDELITIES, FIDELITIES, oneOf, SESSION_SOURCES, sourceCountsOf } from './externalSources'
 
 const POLL_MS = 30_000
 
@@ -131,6 +132,8 @@ function summaryOf(value: unknown): OverviewSummary | null {
   if (sessions === null || sessionsTotal === null || tokens === null || turns === null
     || costSessions === null || usageSessions === null || coverage === null || windowTiming === null) return null
   if (costUsd === null && data.costUsd !== null) return null
+  const sourceCounts = sourceCountsOf(data.sourceCounts)
+  const sourceAllCount = nonNegativeOf(data.sourceAllCount)
   const cacheHit = data.cacheHit === null ? null : stringOf(data.cacheHit) ?? null
   return {
     sessions,
@@ -148,6 +151,8 @@ function summaryOf(value: unknown): OverviewSummary | null {
     windowTiming,
     ...(window === undefined ? {} : { window }),
     coverage,
+    ...(sourceCounts === undefined ? {} : { sourceCounts }),
+    ...(sourceAllCount === null ? {} : { sourceAllCount }),
   }
 }
 
@@ -183,8 +188,15 @@ function pageOf(value: unknown): OverviewPage | null {
     if (row === null || id === undefined || title === undefined || updatedAt === null) continue
     const parts = partsOf(row.parts)
     if (parts === null) continue
+    const source = oneOf(SESSION_SOURCES, row.source)
+    const fidelity = oneOf(FIDELITIES, row.fidelity)
+    const cotFidelity = oneOf(COT_FIDELITIES, row.cotFidelity)
     rows.push({
       id,
+      ...(source === undefined ? {} : { source }),
+      ...(row.orchestrator === 'paseo' ? { orchestrator: row.orchestrator } : {}),
+      ...(fidelity === undefined ? {} : { fidelity }),
+      ...(cotFidelity === undefined ? {} : { cotFidelity }),
       title,
       ...(stringOf(row.cwd) === undefined ? {} : { cwd: row.cwd as string }),
       updatedAt,

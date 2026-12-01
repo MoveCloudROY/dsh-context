@@ -410,6 +410,19 @@ describe('CommandPanel — the result block', () => {
     await bare.unmount()
   })
 
+  test('shows truncation for partial command results and for an empty clipped result', async () => {
+    for (const content of [RESULT.content, []]) {
+      const m = await mount(h(Panel, {
+        commands: richCommands(),
+        fetchContent: async () => ({ ...RESULT, content, truncated: true }),
+      }))
+      await click(queryAll(m.container, '.lc-cmd-row')[2])
+      assert.match(text(query(m.container, '.lc-cmd-detail')), /Content truncated/)
+      assert.equal(queryAll(m.container, '.lc-cmd-full').length, 1 + (content?.length ?? 0))
+      await m.unmount()
+    }
+  })
+
   test('keeps only the most recent expanded results so a long session cannot retain every output', async () => {
     const commands = Array.from({ length: 12 }, (_, index) => cmd(index + 1, {
       cmd: `echo out-${index}`,

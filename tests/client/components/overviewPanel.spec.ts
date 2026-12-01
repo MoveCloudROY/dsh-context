@@ -2,7 +2,7 @@ import { act, createElement as h, Profiler, useCallback, useRef, useState, useSy
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, test, vi } from 'vitest'
 import { makeOverviewPanel } from '../../../src/client/components/overviewPanel'
-import { makeCtx, openPanel, propsOf, settingsWith } from './overviewPanelHarness'
+import { inspectorViews, makeCtx, openPanel, propsOf, settingsWith } from './overviewPanelHarness'
 import { resetInvalidations } from '../../../src/client/invalidation'
 import { createContextSettings, type ContextSettings } from '../../../src/client/settings'
 import type { DefaultOverviewRange } from '../../../src/shared/types'
@@ -16,32 +16,26 @@ import {
   panelTalliesZero as talliesZero, pinCurrentSession, stubPanelRoutes as stubRoutes, overviewBodies, useHookOf,
 } from '../overview.fixtures'
 import { dayRangeWindow } from '../../../src/client/overview'
-
 function bodyOf(calls: readonly RequestCall[], part: string): Record<string, unknown>[] {
   return overviewBodies(calls as never, part)
 }
-
 function lastBodyOf(calls: readonly RequestCall[], part: string): Record<string, unknown> {
   const bodies = bodyOf(calls, part)
   const last = bodies[bodies.length - 1]
   assert.ok(last !== undefined, `a ${part} request was made`)
   return last
 }
-
 function cardsOf(container: HTMLElement): HTMLElement[] {
   return queryAll(container, '.lc-ov-grid > .lc-ov-session')
 }
-
 function cardWith(container: HTMLElement, title: string): HTMLElement {
   const card = cardsOf(container).find(c => text(c).includes(title))
   assert.ok(card !== undefined, `the grid drew ${title}`)
   return card
 }
-
 function miniValues(card: HTMLElement): (string | null)[] {
   return queryAll(card, '.lc-ov-mini-value').map(el => el.textContent)
 }
-
 interface RequestCall {
   route: string
   body: Record<string, unknown>
@@ -175,7 +169,7 @@ describe('OverviewPanel', () => {
   test('a sessions seat that appears or disappears after mount keeps the panel rendering without shifting its hooks', async () => {
     stubRoutes()
     const ctx = makeCtx()
-    const Panel = makeOverviewPanel(asClientCtx(ctx), makeKit(), settingsWith())
+    const Panel = makeOverviewPanel(asClientCtx(ctx), makeKit(), settingsWith(), inspectorViews)
     function useSeat<T>(sel: (s: unknown) => T): T {
       useState(0)
       return sel(sessionsSnapshot())
@@ -876,7 +870,7 @@ describe('OverviewPanel', () => {
   test('the zh locale renders translated chrome and CNY cost from the host USD; a bare locale falls back to USD', async () => {
     stubRoutes()
     const ctx = new TestClientCtx({ locale: 'zh', services: { sessions: {} } })
-    const Panel = makeOverviewPanel(asClientCtx(ctx), makeKit('zh'), settingsWith())
+    const Panel = makeOverviewPanel(asClientCtx(ctx), makeKit('zh'), settingsWith(), inspectorViews)
     const m = await mount(h(Panel, propsOf()))
     await flush()
     await settle(5)
@@ -897,7 +891,7 @@ describe('OverviewPanel', () => {
       },
       get: () => undefined,
     }
-    const fallback = makeOverviewPanel(bare as never, makeKit(), settingsWith())
+    const fallback = makeOverviewPanel(bare as never, makeKit(), settingsWith(), inspectorViews)
     const mf = await mount(h(fallback, propsOf()))
     await flush()
     await settle(5)
@@ -970,7 +964,7 @@ describe('OverviewPanel — session-store subscription', () => {
       return useSyncExternalStore(subscribe, getSelected)
     }
     let commits = 0
-    const Panel = makeOverviewPanel(asClientCtx(makeCtx()), makeKit(), settingsWith())
+    const Panel = makeOverviewPanel(asClientCtx(makeCtx()), makeKit(), settingsWith(), inspectorViews)
     const m = await mount(h(Profiler, { id: 'overview', onRender: () => { commits += 1 } }, h(Panel, { useSessions: useSeat })))
     await flush()
     await settle(5)

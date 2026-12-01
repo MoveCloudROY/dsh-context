@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import type { ExternalSourceKind } from '../../shared/external'
+import { parseExternalSessionId, type ExternalSourceKind } from '../../shared/external'
+import type { FleetFamilyRow } from '../../shared/types'
 import type { ColdReadGate } from '../coldRead'
 import { resolveBounds, type Config } from '../config'
 import type { SessionQueryFace } from '../faces'
@@ -193,6 +194,21 @@ export class ExternalCorpus {
       if (this.current(scope)) return merged
     } catch {
       scope.pointTopology = undefined
+    }
+  }
+
+  async familyOf(id: string): Promise<FleetFamilyRow[] | undefined> {
+    const family = (await this.topology([id]))?.familyOf(id)
+    if (family !== undefined || this.scope?.state !== undefined) return family
+    const source = parseExternalSessionId(id)?.source
+    const scope = this.scopeOf()
+    if (source === undefined || source === 'paseo' || scope === undefined) return
+    try {
+      const { harnesses } = await this.run(scope, () => this.registry.discoverAll(new Set([source])))
+      if (!this.current(scope)) return
+      return mergeTopology(harnesses.flatMap(harness => harness.sessions), undefined, []).familyOf(id)
+    } catch {
+      return undefined
     }
   }
 

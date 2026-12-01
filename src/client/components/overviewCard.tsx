@@ -4,9 +4,10 @@ import { projectOf, relativeTime } from '../overview'
 import { fmt, fmtShare } from '../format'
 import type { ViewKit } from '../viewkit'
 import { Donut } from './donut'
+import { ExternalBadges, type SessionBadges } from './externalBadges'
+import { isExternalSessionId } from '../../shared/external'
 
-export interface OverviewCardRow {
-  id: string
+export interface OverviewCardRow extends SessionBadges {
   title: string
   cwd?: string
   updatedAt: number
@@ -39,6 +40,7 @@ export function makeOverviewCard(kit: ViewKit): (props: OverviewCardProps) => Re
   const { t } = kit
   return function OverviewCard(props: OverviewCardProps): ReactElement {
     const { row } = props
+    const locked = row.archived && !isExternalSessionId(row.id)
     const occupancy = row.contextWindow !== undefined && row.contextWindow > 0
       ? fmtShare(row.total, row.contextWindow)
       : null
@@ -53,19 +55,20 @@ export function makeOverviewCard(kit: ViewKit): (props: OverviewCardProps) => Re
       <button
         type="button"
         className={'lc-ov-session' + (row.current ? ' lc-ov-session-current' : '')}
-        aria-disabled={row.archived || undefined}
-        onClick={() => { if (!row.archived) props.onOpen(row.id) }}
+        aria-disabled={locked || undefined}
+        onClick={() => { if (!locked) props.onOpen(row.id) }}
       >
         <span className="lc-ov-session-head">
           {row.running && <span className="lc-ov-running" title={t('ov.running')} />}
           <span className="lc-ov-session-title" title={row.title}>{row.title}</span>
           {row.current && <span className="lc-ov-current">{t('ov.current')}</span>}
-          {row.archived && <span className="lc-ov-archived" title={t('ov.card.archivedTip')}>{t('ov.card.archived')}</span>}
+          {row.archived && <span className="lc-ov-archived" title={locked ? t('ov.card.archivedTip') : undefined}>{t('ov.card.archived')}</span>}
           <span className="lc-ov-session-times">
             <span className="lc-ov-session-time">{relativeTime(t, row.updatedAt, props.now)}</span>
             {row.createdDay !== undefined && <span className="lc-ov-session-created">{row.createdDay}</span>}
           </span>
         </span>
+        <ExternalBadges row={row} t={t} />
         {(group !== undefined || project !== undefined) && (
           <span className="lc-ov-session-crumb" title={row.cwd}>
             {group !== undefined && <span className="lc-ov-crumb-group">{group}</span>}

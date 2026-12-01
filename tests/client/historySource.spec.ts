@@ -120,6 +120,8 @@ describe('history pages', () => {
   test('a revision advancing during the event load restarts the history fetch', async () => {
     let rev = 1
     let triggered = false
+    let releaseEvents!: () => void
+    const eventsGate = new Promise<void>(resolve => { releaseEvents = resolve })
     const holder: { store: DetailStore | null } = { store: null }
     const page = (part: 'requests' | 'events', revision = rev): never => ({
       rev: revision,
@@ -140,7 +142,7 @@ describe('history pages', () => {
           triggered = true
           rev = 2
           holder.store?.request(2)
-          await new Promise(resolve => setTimeout(resolve, 5))
+          await eventsGate
           return page('events', 1)
         }
         return page(part === 'events' ? 'events' : 'requests')
@@ -151,7 +153,9 @@ describe('history pages', () => {
     store.request(1)
     await until(() => store.getSnapshot().detail !== null, 'the core payload never landed')
     store.ensureHistory()
-    await until(() => store.getSnapshot().detail?.rev === 2, 'the retry never landed')
+    await until(() => store.getSnapshot().detail?.rev === 2, 'the newer core revision never landed')
+    releaseEvents()
+    await until(() => store.getSnapshot().detail?.events[0]?.seq === 2, 'the restarted history never landed')
     store.release()
   })
 

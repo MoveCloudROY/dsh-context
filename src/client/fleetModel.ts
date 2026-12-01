@@ -13,6 +13,7 @@ import type {
   FleetDelegation,
   FleetDetail,
   FleetDetailCounts,
+  FleetFamilyRow,
   FleetMemberInfo,
   FleetSummary,
 } from '../shared/types'
@@ -62,6 +63,38 @@ function headNeedsRefresh(head: ContextTimeline): boolean {
   return head.costRead === undefined || !head.costRead.ready
 }
 
+function externalSnapshotOf(
+  native: unknown,
+  current: FleetFamilyRow,
+  summary: FleetSummary | undefined,
+): { byId: Record<string, unknown> } {
+  const byId = asRecord(asRecord(native)?.byId)
+  const rows = new Map<string, FleetFamilyRow>()
+  for (const row of summary?.family ?? []) rows.set(row.id, row)
+  if (summary !== undefined) {
+    for (const member of summary.members) {
+      if (rows.has(member.id) || member.id === current.id) continue
+      rows.set(member.id, {
+        id: member.id,
+        title: member.label ?? member.name,
+        updatedAt: member.createdAt ?? 0,
+        parentId: summary.rootId,
+      })
+    }
+  }
+  rows.set(current.id, { ...rows.get(current.id), ...current })
+  return {
+    byId: Object.fromEntries([...rows.values()].map(({ id, title, updatedAt, parentId }) => [
+      id, {
+        title,
+        updatedAt,
+        ...asRecord(byId?.[id]),
+        ...(parentId === undefined ? {} : { parentId, origin: 'subagent' }),
+      },
+    ])),
+  }
+}
+
 export function useFleetModel(
   ctx: ClientCtx,
   heads: AgentHeads,
@@ -69,15 +102,21 @@ export function useFleetModel(
   self: AgentSelfStats | undefined,
   active: boolean,
   coalesceMs = 0,
+  externalRow?: FleetFamilyRow,
+  summary?: FleetSummary,
 ): FleetModel {
   const face = useMemo(() => (active ? sessionsFaceOf(ctx) : null), [ctx, active])
-  const snapshot = useSessionsSnapshot(face, coalesceMs)
+  const nativeSnapshot = useSessionsSnapshot(face, coalesceMs)
+  const snapshot = useMemo(
+    () => externalRow === undefined ? nativeSnapshot : externalSnapshotOf(nativeSnapshot, externalRow, summary),
+    [nativeSnapshot, externalRow, summary],
+  )
 
   useEffect(() => {
-    if (face === null || typeof sessionId !== 'string' || sessionId === '') return
+    if (externalRow !== undefined || face === null || typeof sessionId !== 'string' || sessionId === '') return
     if (typeof face.refreshSubagents !== 'function') return
     face.refreshSubagents(sessionId).catch(() => {})
-  }, [face, sessionId])
+  }, [face, sessionId, externalRow])
 
   const [landed, setLanded] = useState<ReadonlyMap<string, ContextTimeline>>(new Map())
   const requested = useRef(new Map<string, number>())

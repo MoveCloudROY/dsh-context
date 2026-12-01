@@ -340,13 +340,15 @@ export function summaryOf(
       to: dayKeyOf(filters.window.end ?? Date.now()),
     },
     coverage,
-    ...(external ? { sourceCounts: sourceCountsOf(allRows, filters) } : {}),
+    ...(external ? sourceCountsOf(allRows, filters) : {}),
   }
 }
 
-function sourceCountsOf(rows: readonly HostRow[], filters: Filters): NonNullable<OverviewSummary['sourceCounts']> {
+function sourceCountsOf(rows: readonly HostRow[], filters: Filters): Pick<OverviewSummary, 'sourceCounts' | 'sourceAllCount'> {
   const counts: NonNullable<OverviewSummary['sourceCounts']> = {}
+  let all = 0
   for (const row of rows) {
+    if (matches(row, filters)) all++
     const sources = new Set(row.family.map(sourceOf))
     if (paseoOf(row)) sources.add('paseo')
     for (const source of sources) {
@@ -354,7 +356,7 @@ function sourceCountsOf(rows: readonly HostRow[], filters: Filters): NonNullable
       if (scoped !== undefined && matches(scoped, filters)) counts[source] = (counts[source] ?? 0) + 1
     }
   }
-  return counts
+  return { sourceCounts: counts, sourceAllCount: all }
 }
 
 export function daysOf(allRows: readonly HostRow[], coverage: OverviewCoverage, cost: CostSource): OverviewDay[] {

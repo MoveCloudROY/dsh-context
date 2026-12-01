@@ -150,7 +150,7 @@ function apply(ctx: ClientCtx): void {
     )
   })
 
-  const OverviewPanel = makeOverviewPanel(ctx, kit, settings)
+  const OverviewPanel = makeOverviewPanel(ctx, kit, settings, { ContextView, FleetView })
   ctx.effect(() => watchInsightPage(
     ctx,
     settings,

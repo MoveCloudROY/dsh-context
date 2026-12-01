@@ -856,3 +856,22 @@ describe('ContextBrowser tool schemas', () => {
   })
 })
 })
+
+test('shows lazily loaded external answer, reasoning, and truncation details', async () => {
+  const read = async () => ({
+    kind: 'external', seq: 4, truncated: true,
+    content: [{ kind: 'text', text: 'Restored answer' }, { kind: 'reasoning', text: 'Restored reasoning' }],
+  })
+  const data = tl({
+    current: { system: 0, tools: 0, user: 0, inject: 0, skill: 0, assistant: 10, tool: 0, total: 10 },
+    nodes: [surfaceNode({ seq: 4, cat: 'assistant', tokens: 10, text: 'preview' })],
+  })
+  const m = await mount(h(Browser, props({ data, fetchContent: read })))
+  await click(catRow(m, 'assistant'))
+  await flush()
+  const content = text(query(m.container, '[data-lc-key="n4"]'))
+  assert.match(content, /Restored answer/)
+  assert.match(content, /Restored reasoning/)
+  assert.match(content, /Content truncated/)
+  await m.unmount()
+})

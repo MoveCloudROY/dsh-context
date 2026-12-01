@@ -11,6 +11,7 @@ import { fmtDateTime } from '../format'
 import { pulseEventGroupOf, pulseEventRowsOf, type PulseTimelineItem } from '../pulseModel'
 import { scrollIntoViewIfPossible, scrollToPos, settleReveal } from '../revealScroll'
 import type { ViewKit } from '../viewkit'
+import { isExternalSessionId } from '../../shared/external'
 import type { FleetMessage } from '../../shared/types'
 import { ClearableInput } from './clearableInput'
 import { AgentAvatar, channelStyle } from './commsAgent'
@@ -49,6 +50,7 @@ interface PulseDelegationDetailProps {
   onSelect: (id: string) => void
   onOpen: (id: string) => void
   onEnter: (id: string) => void
+  inspectExternal?: boolean
   onClose: () => void
   t: ViewKit['t']
 }
@@ -101,16 +103,16 @@ function PulseDelegationDetail(props: PulseDelegationDetailProps): ReactElement 
         <button type="button" className="lc-inspector-btn" onClick={() => { props.onSelect(to.id) }}>
           {t(props.pinnedId === to.id ? 'fleet.comms.detail.unfilter' : 'fleet.comms.detail.filter')}
         </button>
-        {delegation.mode !== 'external' ? (
-          <>
-            <button type="button" className="lc-inspector-btn" aria-label={t('fleet.openSidebar')} onClick={() => { props.onOpen(to.id) }}>
-              <IconPanelLeftOutlineRegular size={11} />
-            </button>
-            <button type="button" className="lc-inspector-btn" aria-label={t('fleet.open')} onClick={() => { props.onEnter(to.id) }}>
-              <IconRightUpOutlineRegular size={11} />
-            </button>
-          </>
-        ) : null}
+        {delegation.mode !== 'external' && (
+          <button type="button" className="lc-inspector-btn" aria-label={t('fleet.openSidebar')} onClick={() => { props.onOpen(to.id) }}>
+            <IconPanelLeftOutlineRegular size={11} />
+          </button>
+        )}
+        {(delegation.mode !== 'external' || (props.inspectExternal === true && isExternalSessionId(to.id))) && (
+          <button type="button" className="lc-inspector-btn" aria-label={t('fleet.open')} onClick={() => { props.onEnter(to.id) }}>
+            <IconRightUpOutlineRegular size={11} />
+          </button>
+        )}
       </div>
     </div>
   )
@@ -134,6 +136,7 @@ interface PulseEventsProps {
   onClearSelection: () => void
   onOpen: (id: string) => void
   onEnter: (id: string) => void
+  inspectExternal?: boolean
   rich: RichKit
   t: ViewKit['t']
 }
@@ -284,6 +287,7 @@ export const PulseEvents = memo(function PulseEvents(props: PulseEventsProps): R
               onSelect={props.onSelectAgent}
               onOpen={props.onOpen}
               onEnter={props.onEnter}
+              inspectExternal={props.inspectExternal}
               onClose={props.onClose}
               t={t}
             />

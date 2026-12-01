@@ -359,6 +359,6 @@ export function openChildAsideVia(ctx: ClientCtx, address: SubagentAddressLike):
   )
 }
 
-export type ContentFetcher = (seq: number) => Promise<ConversationNodeLike | null>
+export type ContentFetcher = (seq: number, nodeId?: string) => Promise<ConversationNodeLike | null>
 
 export type HeaderFetcher = (seq: number) => Promise<HeaderEpochContent | null>

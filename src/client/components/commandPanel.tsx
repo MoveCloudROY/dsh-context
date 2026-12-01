@@ -116,7 +116,7 @@ export function makeCommandPanel(kit: ViewKit): ComponentType<CommandPanelProps>
     const [query, setQuery] = useState('')
     const [programPick, setProgramPick] = useState<string | null>(null)
     const [openSeq, setOpenSeq] = useState<number | null>(null)
-    type ResultRead = { state: 'loading' } | { state: 'miss' } | { state: 'empty' } | { state: 'failed' } | { state: 'ready'; text: string }
+    type ResultRead = { state: 'loading' | 'miss' | 'empty' | 'failed' } | { state: 'ready'; text: string | null; truncated: boolean }
     const [results, setResults] = useState<ReadonlyMap<number, ResultRead>>(() => new Map())
     const remember = (seq: number, read: ResultRead): void => {
       setResults((cur) => {
@@ -144,7 +144,9 @@ export function makeCommandPanel(kit: ViewKit): ComponentType<CommandPanelProps>
         (node) => {
           if (!live) return
           const text = node === null ? null : resultTextOf(node)
-          remember(openTarget, node === null ? { state: 'miss' } : text === null ? { state: 'empty' } : { state: 'ready', text })
+          const truncated = node?.truncated === true
+          remember(openTarget, node === null ? { state: 'miss' } : text === null && !truncated
+            ? { state: 'empty' } : { state: 'ready', text, truncated })
         },
         () => { if (live) remember(openTarget, { state: 'failed' }) },
       )
@@ -410,11 +412,12 @@ export function makeCommandPanel(kit: ViewKit): ComponentType<CommandPanelProps>
         result !== undefined && result.state === 'ready' ? (
           <FindCard
             label={t('block.result')}
-            text={result.text}
-            meta={<span className="lc-ts-card-meta">{t('cmds.lines', { n: result.text.split(/\r\n|\r|\n/).length })}</span>}
+            text={result.text ?? ''}
+            meta={result.text === null ? null : <span className="lc-ts-card-meta">{t('cmds.lines', { n: result.text.split(/\r\n|\r|\n/).length })}</span>}
             trailing={factsEl}
           >
-            <pre className="lc-cmd-full">{result.text}</pre>
+            {result.text !== null && <pre className="lc-cmd-full">{result.text}</pre>}
+            {result.truncated && <div className="lc-cmd-result-note">{t('external.truncated')}</div>}
           </FindCard>
         ) : (
           <Section label={t('block.result')}>

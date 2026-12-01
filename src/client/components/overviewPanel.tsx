@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from 'react'
 import { formatCost, toCurrency, type CostCurrency } from '../cost'
 import { RING_COLOR } from '../categories'
 import { fmt } from '../format'
@@ -9,7 +9,7 @@ import {
 } from '../overview'
 import { foldStateOf, retryBackfill, useOverviewDays, useOverviewPage, useOverviewProjects, useOverviewSummary, useOverviewTally } from '../overviewSource'
 import type { PartState } from '../overviewSource'
-import type { OverviewRange as HostRange, OverviewScope, OverviewSummary, BackfillSessionIssue } from '../../shared/types'
+import type { OverviewRange as HostRange, OverviewScope, OverviewSummary, BackfillSessionIssue, FleetFamilyRow, OverviewSourceFilter } from '../../shared/types'
 import { openPluginSettings, openSessionVia, seatKeyOf, type ClientCtx } from '../services'
 import { readSkillCatalog } from '../skills'
 import type { ContextSettings } from '../settings'
@@ -34,6 +34,9 @@ import type { TallyCardKind } from './overviewTally'
 import { makeUpdatePill } from './updatePill'
 import { useLazyMount } from './useLazyMount'
 import { IconGauge, IconSettings } from '../primitives'
+import { isExternalSessionId } from '../../shared/external'
+import { ExternalInspector, type InspectorViews } from './externalInspector'
+import { OverviewSources } from './overviewSources'
 
 export interface OverviewPanelProps {
   useSessions?: unknown
@@ -60,6 +63,7 @@ export function makeOverviewPanel(
   ctx: ClientCtx,
   kit: ViewKit,
   settings: ContextSettings,
+  inspectorViews: InspectorViews,
 ): (props: OverviewPanelProps) => ReactElement | null {
   const { t, fmtDuration } = kit
   const subscribeSettings = settings.store.subscribe.bind(settings.store)
@@ -87,6 +91,14 @@ export function makeOverviewPanel(
 
   function OverviewBody(props: OverviewPanelProps): ReactElement | null {
     const configuredRange = useSyncExternalStore(subscribeSettings, () => settings.defaultOverviewRange())
+    const [inspected, setInspected] = useState<FleetFamilyRow | null>(null)
+    const [source, setSource] = useState<OverviewSourceFilter>('all')
+    const scrollRef = useRef<HTMLDivElement>(null)
+    const scrollTop = useRef(0)
+    const overviewVisible = inspected === null
+    useLayoutEffect(() => {
+      if (scrollRef.current !== null) scrollRef.current.scrollTop = scrollTop.current
+    }, [overviewVisible])
     const [picked, setPicked] = useState<OverviewRange | null>(null)
     const preset = picked ?? configuredRange
     const [custom, setCustom] = useState<DayRange | null>(null)
@@ -126,31 +138,34 @@ export function makeOverviewPanel(
       range: hostRange,
       ...(custom === null ? {} : { calendar: custom }),
       coverage,
+      ...(source === 'all' ? {} : { source }),
       ...(day === null ? {} : { day }),
       ...(group === null ? {} : { group: group === UNGROUPED_KEY ? '__ungrouped__' : group }),
       ...(query.trim() === '' ? {} : { query: query.trim() }),
-    }), [hostRange, custom, coverage, day, group, query])
+    }), [hostRange, custom, coverage, source, day, group, query])
     const tallyScope = useMemo<OverviewScope>(() => ({
       range: hostRange,
       ...(custom === null ? {} : { calendar: custom }),
       coverage,
+      ...(source === 'all' ? {} : { source }),
       ...(day === null ? {} : { day }),
-    }), [hostRange, custom, coverage, day])
+    }), [hostRange, custom, coverage, source, day])
     const summaryScope = listScope
-    const daysScope = useMemo<OverviewScope>(() => ({ coverage }), [coverage])
-    const summaryState = useOverviewSummary(summaryScope, true)
-    const daysState = useOverviewDays(daysScope, true)
+    const daysScope = useMemo<OverviewScope>(() => source === 'all' ? { coverage } : { coverage, source }, [coverage, source])
+    const summaryState = useOverviewSummary(summaryScope, overviewVisible)
+    const daysState = useOverviewDays(daysScope, overviewVisible)
     const pageState = useOverviewPage({
       part: 'page',
       scope: listScope,
       sort,
       page,
       ...(pick === null ? {} : { pick }),
-    }, true)
-    const skillsState = useOverviewTally({ part: 'tally', scope: tallyScope, tally: 'skills' }, bodyMounted)
-    const toolsState = useOverviewTally({ part: 'tally', scope: tallyScope, tally: 'tools' }, bodyMounted)
-    const cmdsState = useOverviewTally({ part: 'tally', scope: tallyScope, tally: 'cmds' }, bodyMounted)
-    const projectsState = useOverviewProjects({ part: 'projects', scope: tallyScope }, bodyMounted)
+    }, overviewVisible)
+    const loadBody = bodyMounted && overviewVisible
+    const skillsState = useOverviewTally({ part: 'tally', scope: tallyScope, tally: 'skills' }, loadBody)
+    const toolsState = useOverviewTally({ part: 'tally', scope: tallyScope, tally: 'tools' }, loadBody)
+    const cmdsState = useOverviewTally({ part: 'tally', scope: tallyScope, tally: 'cmds' }, loadBody)
+    const projectsState = useOverviewProjects({ part: 'projects', scope: tallyScope }, loadBody)
     const summary: OverviewSummary | null = summaryState.data?.summary ?? null
     const fallbackWindow = (custom !== null ? dayRangeWindow(custom) : null) ?? rangeWindowOf(preset, nowMinute)
     const summaryFresh = summary !== null && !summaryState.stale
@@ -241,8 +256,13 @@ export function makeOverviewPanel(
       const state = settings.store.getSnapshot()
       if (state.status === 'ready' && state.writable) settings.set('defaultOverviewRange', range)
     }
-    const openOne = (id: string): void => {
-      openSessionVia(ctx, id)
+    const changeSource = (next: OverviewSourceFilter): void => {
+      setSource(next)
+      setPage(0)
+    }
+    const openOne = (row: OverviewCardRow): void => {
+      if (isExternalSessionId(row.id)) setInspected(row)
+      else openSessionVia(ctx, row.id)
     }
     const sessionsLabel = shownCoverage === 'archived' ? t('ov.kpi.archived') : shownCoverage === 'active' ? t('ov.kpi.sessions') : t('ov.kpi.allSessions')
     const sessionsSub = summary === null
@@ -250,6 +270,11 @@ export function makeOverviewPanel(
       : shownCoverage === 'all'
         ? t('ov.kpi.inclArchived', { n: summary.archivedScoped })
         : t('ov.kpi.ofTotal', { n: summary.sessionsTotal })
+
+    if (inspected !== null) {
+      return <ExternalInspector key={inspected.id} row={inspected} onBack={() => { setInspected(null) }}
+        onOpenExternal={setInspected} t={t} {...inspectorViews} />
+    }
 
     return (
       <section
@@ -259,7 +284,7 @@ export function makeOverviewPanel(
         {...zoneProps}
       >
         {bubble}
-        <div className="lc-ov-pagescroll">
+        <div className="lc-ov-pagescroll" ref={scrollRef} onScroll={(event) => { scrollTop.current = event.currentTarget.scrollTop }}>
           <div className="lc-ov-pagecontent">
             <div className="lc-ov-pagehead" data-window-drag>
               <h1 className="lc-ov-pagetitle">{t('ov.title')}</h1>
@@ -304,6 +329,7 @@ export function makeOverviewPanel(
                 </div>
               </div>
             </div>
+            <OverviewSources summary={summary} source={source} onChange={changeSource} t={t} />
 
             {pageValue === null && pageState.error ? (
               <div className="lc-empty">{t('ov.unavailable')}</div>
@@ -481,7 +507,7 @@ export function makeOverviewPanel(
                                 {...(row.group === undefined ? {} : { group: row.group })}
                                 costLabel={cardCostOf(row, currency)}
                                 now={nowForCards}
-                                onOpen={openOne}
+                                onOpen={() => { openOne(row) }}
                               />
                             ))}
                           </div>

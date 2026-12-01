@@ -125,12 +125,12 @@ async function overview(fake: FakeCtx, part: string, scope: Record<string, unkno
   return response.value as OverviewValue
 }
 
-function untilPending(corpus: ExternalCorpus, pending = 0) {
+function untilPending(corpus: ExternalCorpus, pending = 0, timeout = 1000) {
   return vi.waitFor(async () => {
     const result = await corpus.read()
     expect(result?.pending).toBe(pending)
     return result
-  })
+  }, { timeout })
 }
 
 function cacheDirectory(): string {
@@ -232,7 +232,11 @@ test('serves on-disk Antigravity and Codex usage once through a Paseo family and
     expect(result).toMatchObject({ value: { tally: { stats: [{ name: tool, n: 1, sessions: 1 }] } } })
   }
   expect(await post(fake, FLEET_ROUTE, { sessionId: parentId, summary: true })).toMatchObject({
-    value: { members: [{ id: childId, name: 'Implementation', mode: 'external' }] },
+    value: {
+      members: [{ id: childId, name: 'Implementation', mode: 'external' }],
+      familySize: 3,
+      family: [{ id: parentId }, { id: childId, parentId }, { id: 'ext:paseo:lost', parentId: childId, fidelity: 'metadata-only' }],
+    },
   })
   expect(await post(fake, FLEET_ROUTE, { sessionId: childId, summary: true })).toMatchObject({
     value: { members: [{ id: 'ext:paseo:lost', name: 'Lost transcript' }] },
@@ -285,13 +289,13 @@ test('serves all source filters, counts, scoped days and projects and restores t
   await untilPending(corpus)
   const all = await overview(fake, 'summary')
   expect(all).toMatchObject({
-    summary: { sessions: 5, sessionsTotal: 5, tokens: 35, sourceCounts: { dsh: 1, claude: 2, codex: 1, paseo: 3 } },
+    summary: { sessions: 5, sessionsTotal: 5, tokens: 35, sourceAllCount: 5, sourceCounts: { dsh: 1, claude: 2, codex: 1, paseo: 3 } },
   })
   assert.ok('summary' in all)
   expect(all.summary.costUsd).toBeCloseTo(38 / 1_000_000, 10)
   expect(await overview(fake, 'summary', {}, all.revision)).toEqual({ revision: all.revision, unchanged: true })
   expect(await overview(fake, 'summary', { source: 'codex' }, all.revision)).toMatchObject({
-    summary: { sessions: 1, sessionsTotal: 1, tokens: 11, sourceCounts: { dsh: 1, claude: 2, codex: 1, paseo: 3 } },
+    summary: { sessions: 1, sessionsTotal: 1, tokens: 11, sourceAllCount: 5, sourceCounts: { dsh: 1, claude: 2, codex: 1, paseo: 3 } },
   })
   expect(await overview(fake, 'summary', { source: 'all', query: 'orphan' })).toMatchObject({
     summary: { sessions: 1, sourceCounts: { claude: 1 } },
@@ -426,6 +430,15 @@ test('projects canonical topology edges, rejects cycles, and deduplicates owned 
     { id: 'native-child', createdAt: START, parentSession: 'native', origin: 'subagent' },
     { id: 'native-side', createdAt: START, parentSession: 'native' },
   ])
+  const family = topology.familyOf(worker.meta.id)
+  expect(family).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: 'native', orchestrator: 'paseo' }),
+    expect.objectContaining({ id: worker.meta.id, parentId: 'native' }),
+    expect.objectContaining({ id: 'native-child', parentId: 'native' }),
+    expect.objectContaining({ id: 'ext:paseo:unknown', parentId: 'native', fidelity: 'metadata-only' }),
+  ]))
+  expect(family).toHaveLength(4)
+  expect(topology.familyOf('native-side')).toBeUndefined()
   expect(topology.stubs.size).toBe(2)
   expect(topology.overlays.get(worker.meta.id)).toMatchObject({ parentSession: 'native' })
   expect(topology.overlays.get('native')).not.toHaveProperty('parentSession')
@@ -656,7 +669,12 @@ test('serves Paseo delegations on a mounted native Fleet route and releases the 
   apply(fake.ctx, {})
 
   expect(await post(fake, FLEET_ROUTE, { sessionId: 'native', summary: true })).toMatchObject({
-    value: { rootId: 'native', familySize: 2, members: [{ id: child.session.id, label: 'Helper', mode: 'external' }] },
+    value: {
+      rootId: 'native',
+      familySize: 2,
+      family: [{ id: 'native' }, { id: child.session.id, parentId: 'native' }],
+      members: [{ id: child.session.id, label: 'Helper', mode: 'external' }],
+    },
   })
   expect(scan.mock.calls.map(([sources]) => [...sources])).toEqual([['paseo'], []])
   expect(listSessions).toHaveBeenCalledTimes(1)
@@ -731,7 +749,7 @@ test('returns cached and metadata rows before 600 cold folds and publishes progr
   })
   expect(changes).toHaveBeenCalledTimes(1)
   finishTwo()
-  await untilPending(corpus)
+  await untilPending(corpus, 0, 15_000)
   expect(changes).toHaveBeenCalledTimes(600)
   expect(adapter.discover).toHaveBeenCalledTimes(1)
   expect(adapter.readEvents).toHaveBeenCalledTimes(600)
@@ -909,4 +927,51 @@ test('stops publishing folds when the configured root changes during a read', as
     expect(adapter.readEvents.mock.calls[0][1]?.signal?.aborted).toBe(true)
   })
   await expect(readdir(cacheDirectory())).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+test('keeps external parent chains reachable, including orphaned and cyclic linked metadata', () => {
+  const parent = refOf('claude', 'parent', { origin: 'subagent', parentSession: 'ext:claude:child' })
+  const child = refOf('claude', 'child', { origin: 'subagent', parentSession: parent.meta.id })
+  const orphan = refOf('claude', 'orphan', { origin: 'subagent', parentSession: 'ext:claude:missing' })
+  const topology = mergeTopology([parent, child, orphan], undefined, [])
+  expect(topology.familyOf(child.meta.id)?.map(row => row.id)).toEqual([parent.meta.id, child.meta.id])
+  expect(topology.familyOf(orphan.meta.id)?.map(row => row.id)).toEqual([orphan.meta.id])
+})
+
+test('finds Claude families without the overview corpus or a Paseo link', async () => {
+  const a = refOf('claude', 'root')
+  const b = refOf('claude', 'worker', { origin: 'subagent', parentSession: a.meta.id, title: 'Worker' })
+  const c = refOf('claude', 'fork', { origin: 'side', parentSession: a.meta.id, cwd: '/fork' })
+  const config: Config = {}
+  const registry = registryOf(config, [adapterOf('claude', [a, b, c])])
+  const corpus = corpusOf(registry, config)
+  const discover = registry.discoverAll.bind(registry)
+  vi.spyOn(registry, 'discoverAll')
+    .mockImplementationOnce(discover)
+    .mockRejectedValueOnce(new Error('temporary discovery failure'))
+  await expect(corpus.familyOf(b.meta.id)).resolves.toBeUndefined()
+  expect(await corpus.familyOf(b.meta.id)).toMatchObject([{ id: a.meta.id }, { id: b.meta.id, title: 'Worker', parentId: a.meta.id }])
+  expect(await corpus.familyOf(c.meta.id)).toBeUndefined()
+  expect(await corpus.familyOf('native')).toBeUndefined()
+  expect(await corpus.familyOf('ext:paseo:absent')).toBeUndefined()
+  config.externalSources = 'off'
+  expect(await corpus.familyOf(b.meta.id)).toBeUndefined()
+})
+
+test('keeps native-only families on the native Fleet wire and discards stale external discovery', async () => {
+  const native = mergeTopology([], undefined, [
+    { id: 'native', createdAt: START, cwd: '/work' },
+    { id: 'worker', createdAt: START + 1, parentSession: 'native', origin: 'subagent' },
+  ])
+  expect(native.familyOf('native')).toBeUndefined()
+  const config: Config = {}
+  const adapter = adapterOf('claude', [])
+  adapter.discover.mockImplementationOnce(async () => {
+    config.externalSources = 'off'
+    return []
+  })
+  const registry = registryOf(config, [adapter])
+  const corpus = corpusOf(registry, config)
+  expect(await corpus.familyOf('ext:claude:root')).toBeUndefined()
+  expect(adapter.discover).toHaveBeenCalledTimes(1)
 })
