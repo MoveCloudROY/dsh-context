@@ -8,6 +8,9 @@ import {
   parseExternalSessionId,
 } from '../../shared/external'
 import type { Config } from '../config'
+import { asRecord } from '../record'
+import { nativeEventOf } from './events'
+import { appendDelegations, type ExternalTopology } from './topology'
 import type {
   CanonicalEvent,
   DiscoveredExternalSession,
@@ -15,6 +18,7 @@ import type {
   HarnessAdapter,
   OrchestratorAdapter,
   OrchestratorNode,
+  OrchestratorSnapshot,
 } from './types'
 
 const INDEX_LIMIT = 2_048
@@ -33,6 +37,18 @@ const ROOT_FIELDS = {
 } as const
 
 type Adapter = HarnessAdapter | OrchestratorAdapter
+export interface HarnessDiscovery {
+  adapter: HarnessAdapter
+  root: string
+  sessions: readonly DiscoveredExternalSession[]
+}
+
+interface SourceDiscovery {
+  sessions: Iterable<DiscoveredExternalSession>
+  harness?: HarnessDiscovery
+  topology?: OrchestratorSnapshot
+}
+
 type ContentRequest = Omit<ExternalContentQuery, 'maxChars'> & { maxChars?: number }
 
 interface SourceScope {
@@ -40,7 +56,7 @@ interface SourceScope {
   source: ExternalSourceKind
   root: string
   complete: boolean
-  scan?: Promise<Iterable<DiscoveredExternalSession> | null>
+  scan?: Promise<SourceDiscovery | null>
 }
 
 interface IndexEntry {
@@ -70,19 +86,6 @@ function enabledOf(config: Config): boolean {
 function rootOf(config: Config, source: ExternalSourceKind): string {
   const root = preferenceOf(config[ROOT_FIELDS[source]])
   return typeof root === 'string' ? root.trim() : ''
-}
-
-function nativeEventOf(event: CanonicalEvent) {
-  const { seq, timestamp, type, data, surfaceOp, sourceEventSeqs, ignorable } = event
-  return {
-    seq,
-    time: timestamp,
-    type,
-    data,
-    ...(surfaceOp === undefined ? {} : { surfaceOp }),
-    ...(sourceEventSeqs === undefined ? {} : { sourceEventSeqs }),
-    ...(ignorable === undefined ? {} : { ignorable }),
-  }
 }
 
 function observationOf(
@@ -161,16 +164,46 @@ export class ExternalRegistry {
   private readonly observations = new Map<string, CachedObservation>()
   private expiry: ReturnType<typeof setTimeout> | undefined
   private disposed = false
+  private generation = 0
+  private topology?: (ids: readonly string[]) => Promise<ExternalTopology | undefined>
 
   constructor(private readonly config: Config = {}) {}
 
   register(adapter: Adapter): void {
     if (this.disposed) return
     const source = 'harness' in adapter ? adapter.harness : adapter.orchestrator
+    this.generation++
     this.adapters.set(source, adapter)
     this.scopes.delete(source)
     this.clearRefs(source)
     this.observations.clear()
+  }
+
+  setTopology(load: (ids: readonly string[]) => Promise<ExternalTopology | undefined>): void {
+    this.topology = load
+  }
+
+  discoveryKey(): string | null {
+    if (this.disposed || !enabledOf(this.config)) return null
+    return JSON.stringify([this.generation, [...this.adapters.keys()].map(source => rootOf(this.config, source))])
+  }
+
+  async discoverAll(sources: ReadonlySet<ExternalSourceKind>) {
+    const adapters = [...this.adapters].filter(([source]) => sources.has(source))
+    const scans = await Promise.all(adapters.map(async ([source, adapter]) => {
+      try {
+        return await this.scanOf(this.scopeOf(source, adapter))
+      } catch {
+        return null
+      }
+    }))
+    const harnesses: HarnessDiscovery[] = []
+    let topology: OrchestratorSnapshot | undefined
+    for (const scan of scans) {
+      if (scan?.harness !== undefined) harnesses.push(scan.harness)
+      if (scan?.topology !== undefined) topology = scan.topology
+    }
+    return { harnesses, topology, complete: scans.every(scan => scan !== null) }
   }
 
   sources(config = this.config): { enabled: boolean; sources: ExternalSourceSummary[] } {
@@ -183,6 +216,7 @@ export class ExternalRegistry {
 
   dispose(): void {
     this.disposed = true
+    this.topology = undefined
     this.adapters.clear()
     this.scopes.clear()
     this.index.clear()
@@ -235,26 +269,31 @@ export class ExternalRegistry {
     return oldest.scope !== entry.scope
   }
 
-  private async discover(scope: SourceScope): Promise<Iterable<DiscoveredExternalSession> | null> {
+  private async discover(scope: SourceScope): Promise<SourceDiscovery | null> {
     const { source, adapter, root } = scope
-    let sessions: Iterable<DiscoveredExternalSession>
+    let discovered: SourceDiscovery
     if ('harness' in adapter) {
-      sessions = await adapter.discover({ root })
+      const sessions = (await adapter.discover({ root })).filter(session => parseExternalSessionId(session.meta.id)?.source === source)
+      discovered = { sessions, harness: { sessions, adapter, root } }
     } else {
-      const { nodes } = await adapter.discoverTopology({ root })
-      sessions = stubsOf(nodes)
+      const topology = await adapter.discoverTopology({ root })
+      discovered = { sessions: stubsOf(topology.nodes), topology }
     }
 
     if (!this.current(scope)) return null
     this.clearRefs(source)
     let complete = true
-    for (const session of sessions) {
+    for (const session of discovered.sessions) {
       if (parseExternalSessionId(session.meta.id)?.source !== source) continue
       if (!this.remember({ scope, session })) complete = false
     }
     scope.complete = complete
     this.armExpiry()
-    return sessions
+    return discovered
+  }
+
+  private scanOf(scope: SourceScope): Promise<SourceDiscovery | null> {
+    return scope.scan ??= this.discover(scope).finally(() => { scope.scan = undefined })
   }
 
   private indexed(scope: SourceScope, sessionId: string): IndexEntry | null | undefined {
@@ -270,22 +309,17 @@ export class ExternalRegistry {
     const scope = this.scopeOf(source, adapter)
     const hit = this.indexed(scope, sessionId)
     if (hit !== undefined) return hit
-    const scan = scope.scan ??= this.discover(scope)
-    try {
-      const sessions = await scan
-      if (sessions === null || !this.current(scope)) return null
-      const cached = this.indexed(scope, sessionId)
-      if (cached !== undefined) return cached
-      for (const session of sessions) {
-        if (session.meta.id !== sessionId) continue
-        const entry = { scope, session }
-        this.remember(entry)
-        return entry
-      }
-      return null
-    } finally {
-      if (scope.scan === scan) scope.scan = undefined
+    const discovered = await this.scanOf(scope)
+    if (discovered === null || !this.current(scope)) return null
+    const cached = this.indexed(scope, sessionId)
+    if (cached !== undefined) return cached
+    for (const session of discovered.sessions) {
+      if (session.meta.id !== sessionId) continue
+      const entry = { scope, session }
+      this.remember(entry)
+      return entry
     }
+    return null
   }
 
   private cachedObservation(entry: IndexEntry, revision: string): Observation | undefined {
@@ -318,39 +352,71 @@ export class ExternalRegistry {
     this.observations.set(id, { entry, revision, observation, bytes })
   }
 
-  async observe(sessionId: string): Promise<Observation | null> {
+  augmentNative(sessionId: string, observation: unknown, topology: ExternalTopology | undefined): unknown {
     try {
-      const entry = await this.lookup(sessionId)
-      if (entry === null || !this.current(entry.scope)) return null
-      const { scope, session } = entry
-      const { adapter } = scope
-      if (!('harness' in adapter)) return observationOf(entry, [], String(session.meta.updatedAt))
-      const read = Symbol()
-      entry.read = read
-      const stamp = await adapter.stat(session)
-      if (!this.current(scope)) return null
-      if (stamp !== null) {
-        const cached = this.cachedObservation(entry, stamp.revision)
-        if (cached !== undefined) return cached
-        const log = await adapter.readEvents(session)
-        if (!this.current(scope)) return null
-        if (log !== null) {
-          const observation = observationOf(entry, log.events.map(nativeEventOf), log.revision)
-          if (stamp.revision === log.revision && entry.read === read && this.index.get(sessionId) === entry) {
-            this.rememberObservation(entry, stamp.revision, log.events, observation)
-          }
-          return observation
-        }
+      const delegations = topology?.delegationsOf(sessionId)
+      if (delegations === undefined || delegations.length === 0) return observation
+      const data = asRecord(observation)
+      if (!Array.isArray(data?.events)) return observation
+      return appendDelegations(observation as Parameters<typeof appendDelegations>[0], delegations)
+    } catch {
+      return observation
+    }
+  }
+
+  async observe(sessionId: string, prepared?: ExternalTopology | null): Promise<Observation | null> {
+    try {
+      const parsed = parseExternalSessionId(sessionId)
+      if (parsed === null) return null
+      const topology = prepared === undefined ? await this.topology?.([sessionId]) : prepared ?? undefined
+      const stub = topology?.stubs.get(sessionId)
+      if (topology !== undefined && parsed.source === 'paseo' && stub === undefined) return null
+      const adapter = this.adapters.get('paseo')
+      const entry = stub !== undefined && adapter !== undefined
+        ? { scope: this.scopeOf('paseo', adapter), session: stub }
+        : await this.lookup(sessionId)
+      const observation = await this.observeEntry(entry)
+      if (observation === null || topology === undefined) return observation
+      const overlay = topology.overlays.get(sessionId)
+      const parentSession = overlay?.parentSession
+      const decorated = parentSession === undefined ? observation : {
+        ...observation, header: { ...observation.header, parentSession, origin: 'subagent' as const },
       }
-      if (entry.read === read && this.index.get(sessionId) === entry) {
-        this.index.delete(sessionId)
-        this.observations.delete(sessionId)
-        scope.complete = false
-      }
-      return null
+      return appendDelegations(decorated, topology.delegationsOf(sessionId))
     } catch {
       return null
     }
+  }
+
+  private async observeEntry(entry: IndexEntry | null): Promise<Observation | null> {
+    if (entry === null || !this.current(entry.scope)) return null
+    const { scope, session } = entry
+    const sessionId = session.meta.id
+    const { adapter } = scope
+    if (!('harness' in adapter)) return observationOf(entry, [], String(session.meta.updatedAt))
+    const read = Symbol()
+    entry.read = read
+    const stamp = await adapter.stat(session)
+    if (!this.current(scope)) return null
+    if (stamp !== null) {
+      const cached = this.cachedObservation(entry, stamp.revision)
+      if (cached !== undefined) return cached
+      const log = await adapter.readEvents(session)
+      if (!this.current(scope)) return null
+      if (log !== null) {
+        const observation = observationOf(entry, log.events.map(nativeEventOf), log.revision)
+        if (stamp.revision === log.revision && entry.read === read && this.index.get(sessionId) === entry) {
+          this.rememberObservation(entry, stamp.revision, log.events, observation)
+        }
+        return observation
+      }
+    }
+    if (entry.read === read && this.index.get(sessionId) === entry) {
+      this.index.delete(sessionId)
+      this.observations.delete(sessionId)
+      scope.complete = false
+    }
+    return null
   }
 
   async readContent(sessionId: ExternalSessionId, query: ContentRequest): Promise<ExternalContentResponse | null> {

@@ -9,9 +9,11 @@ import type {
   OverviewRange,
   OverviewScope,
   OverviewSort,
+  OverviewSourceFilter,
   OverviewTallyField,
   OverviewValue,
 } from '../shared/types'
+import type { ExternalCorpus, ExternalOverview } from './external/corpus'
 import type { BackfillHandle } from './backfill'
 import { optionalNumOf } from './overviewDecode'
 import type { CostSource } from './cost'
@@ -32,6 +34,7 @@ import {
   daysOf,
   groupCountsOf,
   matches,
+  rowsOfSource,
   pageOf,
   pageRowOf,
   projectStatsOf,
@@ -69,6 +72,8 @@ const PARTS = new Set<OverviewPart>(['summary', 'days', 'page', 'tally', 'projec
 
 const COVERAGES = new Set<OverviewCoverage>(['all', 'active', 'archived'])
 
+const SOURCES = new Set<unknown>(['all', 'dsh', 'claude', 'codex', 'antigravity', 'paseo'] satisfies OverviewSourceFilter[])
+
 const SORTS = new Set<OverviewSort>(['recent', 'tokens', 'context'])
 
 const TALLY_FIELDS = new Set<OverviewTallyField>(['skills', 'tools', 'cmds'])
@@ -100,6 +105,7 @@ function scopeOf(value: unknown): ParsedScope {
   const coverage = typeof data.coverage === 'string' && COVERAGES.has(data.coverage as OverviewCoverage)
     ? data.coverage as OverviewCoverage
     : undefined
+  const source = SOURCES.has(data.source) ? data.source as OverviewSourceFilter : undefined
   const day = typeof data.day === 'string' && data.day !== '' ? data.day : undefined
   const group = typeof data.group === 'string' && data.group !== '' ? data.group : undefined
   const query = typeof data.query === 'string' && data.query !== '' ? data.query.slice(0, MAX_QUERY_CHARS) : undefined
@@ -115,6 +121,7 @@ function scopeOf(value: unknown): ParsedScope {
     ...(day === undefined ? {} : { day }),
     ...(group === undefined ? {} : { group }),
     ...(query === undefined ? {} : { query }),
+    ...(source === undefined ? {} : { source }),
   }
 }
 
@@ -169,16 +176,30 @@ function filtersOf(parsed: ParsedRequest, now: number): Filters {
     group: scope.group ?? null,
     query: (scope.query ?? '').trim().toLowerCase(),
     pick: parsed.pick,
+    ...(scope.source === undefined ? {} : { source: scope.source }),
   }
 }
 
 interface FeedView {
   allRows: HostRow[]
+  sourceRows: HostRow[]
   rows: HostRow[]
   scoped: HostRow[]
   workspace: WorkspaceState
   coverage: BackfillCoverage
   filters: Filters
+  external: boolean
+}
+
+function coverageOf(native: BackfillCoverage, external: ExternalOverview | undefined): BackfillCoverage {
+  if (external === undefined) return native
+  return {
+    ...native,
+    complete: native.complete && external.complete,
+    total: native.total + external.sessions.length,
+    covered: native.covered + external.sessions.length - external.pending,
+    remaining: native.remaining + external.pending,
+  }
 }
 
 function valueOf(parsed: ParsedRequest, revision: string, cost: CostSource, data: FeedView): OverviewValue {
@@ -187,11 +208,11 @@ function valueOf(parsed: ParsedRequest, revision: string, cost: CostSource, data
     return {
       revision,
       pricingReady,
-      summary: summaryOf(data.allRows, data.rows, data.filters, cost, data.coverage),
+      summary: summaryOf(data.allRows, data.rows, data.filters, cost, data.coverage, data.external, data.sourceRows.length),
     }
   }
   if (parsed.part === 'days') {
-    return { revision, pricingReady, days: daysOf(data.allRows, data.filters.coverage, cost) }
+    return { revision, pricingReady, days: daysOf(data.sourceRows, data.filters.coverage, cost) }
   }
   if (parsed.part === 'tally') {
     return { revision, pricingReady, tally: { field: parsed.tally, stats: tallyStatsOf(data.rows, data.filters, parsed.tally) } }
@@ -223,6 +244,7 @@ export interface OverviewRouteOptions {
   buildRows?: typeof buildRows
   cache?: OverviewCache
   cachePath?: string
+  external?: Pick<ExternalCorpus, 'read'>
 }
 
 export interface OverviewHandle {
@@ -446,9 +468,15 @@ export function watchOverviewRoute(
       }
 
       const materialize = async (parsed: ParsedRequest, scanned: ScanResult): Promise<OverviewValue> => {
+        const external = await options.external?.read()
+        if (external === undefined && parsed.scope.source !== undefined) {
+          const { source: _source, ...scope } = parsed.scope
+          parsed = { ...parsed, scope }
+        }
+        const externalKey = external === undefined ? [] : [external.revision]
         const entries = scanned.entries
         const coldIds = scanned.coldIds
-        const workspace = workspaceOf(c)
+        const workspace = workspaceOf(c, external !== undefined)
         const persistentStat = statOf()
         const identityMode = persistentStat !== undefined
         const journalMode = identityMode && typeof backfill.foldedSince === 'function'
@@ -475,15 +503,15 @@ export function watchOverviewRoute(
         const corpusRevision = signaturesOf(entries, entry => (identityMode
           ? `C${identityKey(identities.get(entry.id))}`
           : `C${backfillVersion}`))
-        const coverage = backfill.coverage()
+        const coverage = coverageOf(backfill.coverage(), external)
         const issueKey = [...(coverage.failedSessions ?? []), ...(coverage.unreadableSessions ?? [])]
           .map(entry => `${entry.id}\u0000${entry.reason}`).join('\u0001')
         const coverageKey = `${coverage.complete ? 'c' : 'i'}:${coverage.running ? 'r' : 's'}:${coverage.remaining}:${coverage.failed}:${coverage.unsupported}:${coverage.unreadable}:${coverage.total}:${coverage.covered}:${issueKey}`
         const pricingKey = cost.ready() ? `ready${cost.version?.() ?? 0}` : 'cold'
-        const revision = revisionOf([corpusRevision, workspace.signature, coverageKey, pricingKey, `f${foldEpoch}`])
+        const revision = revisionOf([corpusRevision, workspace.signature, coverageKey, pricingKey, `f${foldEpoch}`, ...externalKey])
         const expectedRowsRevision = journalMode
-          ? revisionOf([corpusRevision, workspace.signature, `f${foldEpoch}`])
-          : revisionOf([corpusRevision, workspace.signature, coverageKey, `f${foldEpoch}`])
+          ? revisionOf([corpusRevision, workspace.signature, `f${foldEpoch}`, ...externalKey])
+          : revisionOf([corpusRevision, workspace.signature, coverageKey, `f${foldEpoch}`, ...externalKey])
         if (feed.revision !== revision) feed.served.clear()
         const now = Math.floor(Date.now() / 60_000) * 60_000
         const filters = filtersOf(parsed, now)
@@ -522,7 +550,10 @@ export function watchOverviewRoute(
             }
           const previousSessions = feed.sessions
           const build = options.buildRows ?? buildRows
-          const built = await build(feed.sessions, { entries }, workspace, cacheFace, projections, c, buildOptions)
+          const built = await build(feed.sessions, { entries }, workspace, cacheFace, projections, c, {
+            ...buildOptions,
+            ...(external === undefined ? {} : { external }),
+          })
           feed.sessions = built.reusableSessions
           rows = built.rows
           feed.rows = rows
@@ -535,13 +566,16 @@ export function watchOverviewRoute(
             }
           }
         }
+        const sourceRows = rowsOfSource(rows, filters.source)
         const value = valueOf(parsed, revision, cost, {
           allRows: rows,
-          rows: rows.filter(row => matches(row, filters)),
-          scoped: rows.filter(row => matches(row, { ...filters, group: null, pick: null })),
+          sourceRows,
+          rows: sourceRows.filter(row => matches(row, filters)),
+          scoped: sourceRows.filter(row => matches(row, { ...filters, group: null, pick: null })),
           workspace,
-          coverage: backfill.coverage(),
+          coverage: coverageOf(backfill.coverage(), external),
           filters,
+          external: external !== undefined,
         })
         feed.revision = revision
         rememberServed(feed, requestKey, servedKeysMax)

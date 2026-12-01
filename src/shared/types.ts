@@ -1,6 +1,7 @@
 import type { ActivityState } from '../host/activity'
 import type { HeadersState } from '../host/headers'
 import type { TimelineState } from '../host/foldState'
+import type { CotFidelity, HarnessKind, OrchestratorKind, SessionFidelity } from './external'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-session-projection/types'
 
@@ -583,6 +584,8 @@ export type OverviewTallyField = 'skills' | 'tools' | 'cmds'
 
 export type OverviewRange = 'today' | '7d' | '30d' | { start: number; end: number }
 
+export type OverviewSourceFilter = 'all' | HarnessKind | OrchestratorKind
+
 export interface OverviewScope {
   range?: OverviewRange
   day?: string | null
@@ -590,6 +593,7 @@ export interface OverviewScope {
   coverage?: OverviewCoverage
   group?: string | null
   query?: string
+  source?: OverviewSourceFilter
 }
 
 export interface OverviewPick {
@@ -642,6 +646,7 @@ export interface OverviewSummary {
   windowTiming: OverviewTimingWindow
   window?: OverviewResolvedWindow
   coverage: BackfillCoverage
+  sourceCounts?: Partial<Record<HarnessKind | OrchestratorKind, number>>
 }
 
 export interface OverviewDay {
@@ -670,7 +675,13 @@ export interface OverviewPageRow {
   lastUser?: string
   costUsd: number | null
   createdDay?: string
+  source?: HarnessKind | OrchestratorKind
+  orchestrator?: OrchestratorKind
+  fidelity?: SessionFidelity
+  cotFidelity?: CotFidelity
 }
+
+export type OverviewRow = OverviewPageRow
 
 export interface OverviewGroupCount {
   key: string

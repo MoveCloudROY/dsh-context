@@ -16,6 +16,13 @@ import { watchDeltaChannel } from './delta'
 import { DetailShadow } from './detailShadow'
 import type { TimelineState } from './foldState'
 import { observeOf, observeWithExternal } from './postRoute'
+import { createAntigravityAdapter } from './external/antigravity'
+import { createClaudeAdapter } from './external/claude'
+import { createCodexAdapter } from './external/codex'
+import { ExternalCorpus } from './external/corpus'
+import { createPaseoAdapter } from './external/paseo'
+import type { SessionQueryFace } from './faces'
+import { isExternalSessionId } from '../shared/external'
 import { ExternalRegistry } from './external/registry'
 import { watchExternalRoutes } from './external/routes'
 import { createFallbackActivityDefinition, createFallbackHeadersDefinition, createFallbackTimelineDefinition } from './fallback'
@@ -50,15 +57,43 @@ export function apply(ctx: Context, config: Config): void {
   const pricing = createCostSource(catalog)
   const harnessVersion = detectHarnessVersion(ctx)
   const registry = new ExternalRegistry(config)
+  registry.register(createClaudeAdapter())
+  registry.register(createCodexAdapter())
+  registry.register(createAntigravityAdapter())
+  registry.register(createPaseoAdapter())
+  let overview: ReturnType<typeof watchOverviewRoute> | null = null
+  let warmTimer: ReturnType<typeof setTimeout> | null = null
+  const scheduleOverview = (): void => {
+    if (warmTimer !== null) return
+    warmTimer = setTimeout(() => {
+      warmTimer = null
+      void overview?.warm()
+    }, OVERVIEW_WARM_DELAY_MS)
+    ;(warmTimer as { unref?: () => void }).unref?.()
+  }
+  const sessionQuery = () => ctx.get('sessionQuery') as SessionQueryFace | undefined
+  const external = new ExternalCorpus(registry, coldReads, config, sessionQuery, scheduleOverview)
+  registry.setTopology(ids => external.topology(ids))
   const observe = (c: Context) => observeWithExternal(c, registry)
   ctx.effect(() => () => { catalog.dispose() }, 'dsh-context: catalog cache')
   ctx.effect(() => () => { registry.dispose() }, 'dsh-context: external registry')
+  ctx.effect(() => () => { external.dispose() }, 'dsh-context: external corpus')
   watchExternalRoutes(ctx, registry, coldReads, config)
   watchVersionChannel(ctx, catalog)
   watchBalanceChannel(ctx, harnessVersion ?? '0.0.0')
   watchRecomChannel(ctx)
   watchSkillCatalog(ctx)
-  watchFleetChannel(ctx, coldReads, { observe })
+  watchFleetChannel(ctx, coldReads, {
+    observe: async (c, ids) => {
+      const topology = await external.topology(ids)
+      const native = observeOf(c)
+      return async (id, options) => {
+        if (isExternalSessionId(id)) return await registry.observe(id, topology ?? null)
+        const observation = await native?.(id, options)
+        return registry.augmentNative(id, observation, topology)
+      }
+    },
+  })
   watchAttachmentChannel(ctx, coldReads)
   if (harnessVersion !== undefined && !meetsBaseline(harnessVersion)) {
     ctx.sessionProjections.register(createFallbackTimelineDefinition(harnessVersion) as never)
@@ -86,8 +121,6 @@ export function apply(ctx: Context, config: Config): void {
   ctx.sessionProjections.register(createContextHeadersDefinition(name => attribution.ownerOf(name)))
   ctx.sessionProjections.register(createContextActivityDefinition())
   watchTimelineRowSweep(ctx)
-  let overview: ReturnType<typeof watchOverviewRoute> | null = null
-  let warmTimer: ReturnType<typeof setTimeout> | null = null
   ctx.effect(() => () => {
     if (warmTimer !== null) clearTimeout(warmTimer)
     warmTimer = null
@@ -97,17 +130,10 @@ export function apply(ctx: Context, config: Config): void {
     config,
     autoStart: true,
     onStart: () => { catalog.ensure() },
-    onChange: () => {
-      if (warmTimer !== null) return
-      warmTimer = setTimeout(() => {
-        warmTimer = null
-        void overview?.warm()
-      }, OVERVIEW_WARM_DELAY_MS)
-      ;(warmTimer as { unref?: () => void }).unref?.()
-    },
+    onChange: scheduleOverview,
   })
   watchSnapshotRoute(ctx, backfill, cache, pricing)
-  overview = watchOverviewRoute(ctx, pricing, backfill, { cache })
+  overview = watchOverviewRoute(ctx, pricing, backfill, { cache, external })
   watchPromptInjection(ctx, config)
 }
 

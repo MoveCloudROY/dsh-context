@@ -19,12 +19,18 @@ import { assistantMessage, header, toolCall, toolResult, userMessage } from './h
 import { createFallbackActivityDefinition, createFallbackHeadersDefinition, createFallbackTimelineDefinition } from '../../src/host/fallback'
 import { isolatePluginHome, seedPriceBook } from './helpers/pluginHome'
 
-seedPriceBook(isolatePluginHome())
+const testHome = isolatePluginHome()
+seedPriceBook(testHome)
 
 describe('index', () => {
 
 const plugin = { name, inject, apply } as never
-const noConfig = {} as never
+const noConfig = {
+  externalClaudeDir: join(testHome, 'claude'),
+  externalCodexDir: join(testHome, 'codex'),
+  externalAntigravityDir: join(testHome, 'antigravity'),
+  externalPaseoDir: join(testHome, 'paseo'),
+} as never
 
 const HOMES = fileURLToPath(new URL('./fixtures/version/homes', import.meta.url))
 

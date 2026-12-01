@@ -70,6 +70,7 @@ describe('ContextModal', () => {
     assert.ok(document.body.querySelector('.lc-modal-backdrop') !== null)
     await m2.unmount()
 
+    vi.stubGlobal('fetch', () => new Promise<Response>(() => {}))
     for (const [sid, useProjection] of [
       ['sm-load1', undefined],
       ['sm-load2', () => undefined],

@@ -13,6 +13,7 @@ import type {
   OverviewProjectStat,
   OverviewRange,
   OverviewSort,
+  OverviewSourceFilter,
   OverviewSummary,
   OverviewTallyField,
   OverviewTallyStat,
@@ -21,7 +22,7 @@ import type {
 } from '../shared/types'
 import type { CostSource } from './cost'
 import { TIMING_OPTIONAL, optionalNumOf } from './overviewDecode'
-import { activityTotalsOf, type HostRow, type HostTimeline, type WorkspaceState } from './overviewCorpus'
+import { activityTotalsOf, familyMetricsOf, type HostRow, type HostSession, type HostTimeline, type WorkspaceState } from './overviewCorpus'
 
 const PAGE_SIZE = 12
 
@@ -47,6 +48,7 @@ export interface Filters {
   group: string | null
   query: string
   pick: OverviewPick | null
+  source?: OverviewSourceFilter
 }
 
 
@@ -107,11 +109,47 @@ function hasTally(row: HostRow, pick: OverviewPick, admit: (key: string) => bool
   return false
 }
 
+function sourceOf(session: HostSession): NonNullable<HostSession['source']> {
+  return session.source ?? 'dsh'
+}
+
+function paseoOf(row: HostRow): boolean {
+  return row.family.some(member => member.source === 'paseo' || member.orchestrator === 'paseo')
+}
+
+function sourceRowOf(row: HostRow, source: Exclude<OverviewSourceFilter, 'all'>): HostRow | undefined {
+  if (source === 'paseo') return paseoOf(row) ? row : undefined
+  const family = row.family.filter(member => sourceOf(member) === source)
+  if (family.length === 0) return
+  const sourceUpdatedAt = family.reduce((latest, member) => Math.max(latest, member.updatedAt), family[0].updatedAt)
+  if (family.length === row.family.length) return { ...row, sourceScoped: true, sourceUpdatedAt }
+  const { createdDay: _createdDay, ...identity } = row
+  return { ...identity, family, sourceScoped: true, sourceUpdatedAt, ...familyMetricsOf(family) }
+}
+
+export function rowsOfSource(rows: HostRow[], source: OverviewSourceFilter | undefined): HostRow[] {
+  if (source === undefined || source === 'all') return rows
+  const filtered: HostRow[] = []
+  for (const row of rows) {
+    const scoped = sourceRowOf(row, source)
+    if (scoped !== undefined) filtered.push(scoped)
+  }
+  return filtered
+}
+
+function rowUpdatedAt(row: HostRow): number {
+  return row.sourceUpdatedAt ?? row.session.updatedAt
+}
+
+function rowTimeline(row: HostRow): HostTimeline | null {
+  return row.sourceScoped === true ? row.family[0].timeline : row.session.timeline
+}
+
 export function matches(row: HostRow, filters: Filters): boolean {
   if (filters.coverage !== 'all' && row.archived !== (filters.coverage === 'archived')) return false
   if (!inGroup(row, filters.group)) return false
-  let inScope = row.session.updatedAt >= filters.window.start
-    && (filters.window.end === null || row.session.updatedAt <= filters.window.end)
+  const updatedAt = rowUpdatedAt(row)
+  let inScope = updatedAt >= filters.window.start && (filters.window.end === null || updatedAt <= filters.window.end)
   if (!inScope) {
     const days = row.activity?.days
     if (days !== undefined) {
@@ -131,7 +169,7 @@ export function matches(row: HostRow, filters: Filters): boolean {
   if (filters.query !== '') {
     const inTitle = row.session.title.toLowerCase().includes(filters.query)
     const inCwd = row.session.cwd !== undefined && row.session.cwd.toLowerCase().includes(filters.query)
-    const lastUser = row.session.timeline?.lastUser
+    const lastUser = rowTimeline(row)?.lastUser
     const inLastUser = typeof lastUser === 'string' && lastUser.toLowerCase().includes(filters.query)
     if (!inTitle && !inCwd && !inLastUser) return false
   }
@@ -255,6 +293,8 @@ export function summaryOf(
   filters: Filters,
   cost: CostSource,
   coverage: BackfillCoverage,
+  external: boolean,
+  sessionsTotal: number,
 ): OverviewSummary {
   const admit = dayPredicate(filters)
   const tokenParts = partsOf(rows, admit)
@@ -281,7 +321,7 @@ export function summaryOf(
   const usageTotals = usage === null ? null : usageTotalsOf(usage)
   return {
     sessions: rows.length,
-    sessionsTotal: allRows.length,
+    sessionsTotal,
     sessionsArchived,
     archivedScoped: sessionsArchived,
     tokens,
@@ -300,7 +340,21 @@ export function summaryOf(
       to: dayKeyOf(filters.window.end ?? Date.now()),
     },
     coverage,
+    ...(external ? { sourceCounts: sourceCountsOf(allRows, filters) } : {}),
   }
+}
+
+function sourceCountsOf(rows: readonly HostRow[], filters: Filters): NonNullable<OverviewSummary['sourceCounts']> {
+  const counts: NonNullable<OverviewSummary['sourceCounts']> = {}
+  for (const row of rows) {
+    const sources = new Set(row.family.map(sourceOf))
+    if (paseoOf(row)) sources.add('paseo')
+    for (const source of sources) {
+      const scoped = sourceRowOf(row, source)
+      if (scoped !== undefined && matches(scoped, filters)) counts[source] = (counts[source] ?? 0) + 1
+    }
+  }
+  return counts
 }
 
 export function daysOf(allRows: readonly HostRow[], coverage: OverviewCoverage, cost: CostSource): OverviewDay[] {
@@ -329,9 +383,9 @@ export function sortOf(rows: readonly HostRow[], sort: OverviewSort): HostRow[] 
   const copy = [...rows]
   if (sort === 'tokens') copy.sort((left, right) => right.totals.tokens - left.totals.tokens)
   else if (sort === 'context') {
-    copy.sort((left, right) => (right.session.timeline?.total ?? -1) - (left.session.timeline?.total ?? -1))
+    copy.sort((left, right) => (rowTimeline(right)?.total ?? -1) - (rowTimeline(left)?.total ?? -1))
   } else {
-    copy.sort((left, right) => right.session.updatedAt - left.session.updatedAt)
+    copy.sort((left, right) => rowUpdatedAt(right) - rowUpdatedAt(left))
   }
   return copy
 }
@@ -355,15 +409,15 @@ function compositionPartsOf(timeline: HostTimeline | null): OverviewPartTotal[] 
 
 export function pageRowOf(row: HostRow, cost: CostSource): OverviewPageRow {
   const session = row.session
-  const timeline = session.timeline
+  const timeline = rowTimeline(row)
   const pageRow: OverviewPageRow = {
     id: session.id,
     title: session.title,
-    updatedAt: session.updatedAt,
+    updatedAt: rowUpdatedAt(row),
     running: row.running,
     archived: row.archived,
     tokens: row.totals.tokens,
-    turns: timeline?.turns ?? 0,
+    turns: row.sourceScoped === true ? row.totals.turns : timeline?.turns ?? 0,
     parts: compositionPartsOf(timeline),
     total: timeline?.total ?? 0,
     costUsd: cost.usd(row.totals.usage),
@@ -376,6 +430,10 @@ export function pageRowOf(row: HostRow, cost: CostSource): OverviewPageRow {
   if (timeline?.model !== undefined) pageRow.model = timeline.model
   if (timeline?.lastUser !== undefined) pageRow.lastUser = timeline.lastUser
   if (row.createdDay !== undefined) pageRow.createdDay = row.createdDay
+  if (session.source !== undefined) pageRow.source = session.source
+  if (session.orchestrator !== undefined) pageRow.orchestrator = session.orchestrator
+  if (session.fidelity !== undefined) pageRow.fidelity = session.fidelity
+  if (session.cotFidelity !== undefined) pageRow.cotFidelity = session.cotFidelity
   return pageRow
 }
 
@@ -390,6 +448,10 @@ export function groupCountsOf(rows: readonly HostRow[], workspace: WorkspaceStat
   for (const title of workspace.titles) {
     const count = counts.get(title) ?? 0
     if (count > 0) groups.push({ key: title, count })
+  }
+  const titles = new Set(workspace.titles)
+  for (const [key, count] of counts) {
+    if (!titles.has(key)) groups.push({ key, count })
   }
   if (ungrouped > 0) groups.push({ key: UNGROUPED_KEY, count: ungrouped })
   return groups

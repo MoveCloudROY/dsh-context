@@ -5,6 +5,7 @@ import type {
   ActivityDay,
   ActivityTally,
   ContextActivity,
+  OverviewRow,
   SessionCostUsage,
   Snapshot,
   TimingTotals,
@@ -14,6 +15,8 @@ import { asRecord } from './record'
 import { activityOf, currentOf, numOf, optionalNumOf, timingOf } from './overviewDecode'
 import { contextActivitySchema } from './activity'
 import { contextTimelineSchema } from './timeline'
+import type { ExternalOverview } from './external/corpus'
+import { overlaySession } from './external/topology'
 
 const OVERVIEW_KEYS = new Set<string>(['contextTimeline', 'contextActivity', 'title', 'sessionListMetadata'])
 
@@ -47,9 +50,11 @@ export interface SessionMaterialization {
   values: Record<string, unknown>
 }
 
-export interface HostSession {
+export interface HostSession extends Pick<OverviewRow, 'source' | 'orchestrator' | 'fidelity' | 'cotFidelity'> {
   id: string
   title: string
+  explicitTitle?: string
+  projectRoot?: string
   cwd?: string
   updatedAt: number
   blank: boolean
@@ -78,6 +83,8 @@ export interface HostRow {
   running: boolean
   activity: ContextActivity | null
   family: HostSession[]
+  sourceScoped?: true
+  sourceUpdatedAt?: number
   totals: HostTotals
   createdDay?: string
 }
@@ -99,6 +106,7 @@ export interface CorpusScan {
 export interface WorkspaceState {
   archived: Set<string>
   groups: Map<string, string>
+  paths?: Map<string, string>
   titles: string[]
   signature: string
 }
@@ -203,12 +211,17 @@ export function corpusOf(
   return { entries, revision: signaturesOf(entries, () => `C${backfillVersion}`) }
 }
 
-export function workspaceOf(ctx: Context): WorkspaceState {
+function workspaceKey(path: string): string {
+  return path.replace(/[/\\]+$/u, '') || path[0]
+}
+
+export function workspaceOf(ctx: Context, includePaths = false): WorkspaceState {
   const empty: WorkspaceState = { archived: new Set(), groups: new Map(), titles: [], signature: '' }
   const registry = asRecord(ctx.get('workspaceRegistry'))
   if (registry === null) return empty
   const titles: string[] = []
   const groups = new Map<string, string>()
+  const paths = new Map<string, string>()
   try {
     const list = typeof registry.list === 'function' ? (registry.list as () => unknown).bind(registry) : undefined
     const listed: unknown = list === undefined ? [] : list()
@@ -218,6 +231,10 @@ export function workspaceOf(ctx: Context): WorkspaceState {
         const title = typeof workspace?.title === 'string' && workspace.title !== '' ? workspace.title : undefined
         if (title === undefined || !Array.isArray(workspace?.sessionIds)) continue
         titles.push(title)
+        if (includePaths && typeof workspace.path === 'string' && workspace.path !== '') {
+          const key = workspaceKey(workspace.path)
+          if (!paths.has(key)) paths.set(key, title)
+        }
         for (const id of workspace.sessionIds) {
           if (typeof id === 'string' && id !== '' && !groups.has(id)) groups.set(id, title)
         }
@@ -227,6 +244,9 @@ export function workspaceOf(ctx: Context): WorkspaceState {
     return empty
   }
   const archived = new Set<string>()
+  const base = [titles.join('\u0001'), [...groups].map(([id, title]) => `${id}\u0000${title}`).join('\u0001')]
+  const pathSignature = paths.size === 0 ? [] : [JSON.stringify([...paths])]
+  const mapped = paths.size === 0 ? {} : { paths }
   try {
     const value: unknown = registry.archivedSessionIds
     if (Array.isArray(value)) {
@@ -235,14 +255,9 @@ export function workspaceOf(ctx: Context): WorkspaceState {
       }
     }
   } catch {
-    return { archived, groups, titles, signature: revisionOf([titles.join('\u0001'), [...groups].map(([id, title]) => `${id}\u0000${title}`).join('\u0001')]) }
+    return { archived, groups, titles, ...mapped, signature: revisionOf([...base, ...pathSignature]) }
   }
-  const signature = revisionOf([
-    titles.join('\u0001'),
-    [...groups].map(([id, title]) => `${id}\u0000${title}`).join('\u0001'),
-    [...archived].sort().join('\u0001'),
-  ])
-  return { archived, groups, titles, signature }
+  return { archived, groups, titles, ...mapped, signature: revisionOf([...base, [...archived].sort().join('\u0001'), ...pathSignature]) }
 }
 
 function timelineOf(value: unknown): HostTimeline | null {
@@ -319,9 +334,11 @@ export function hostSessionOf(
   const metadata = asRecord(values?.sessionListMetadata)
   const lastPromptAt = optionalNumOf(metadata?.lastPromptAt)
   const updatedAt = Math.max(facts.createdAt, lastPromptAt ?? 0)
+  const title = values?.title
   return {
     id,
-    title: titleOf(values?.title, facts.cwd, id),
+    title: titleOf(title, facts.cwd, id),
+    ...(typeof title === 'string' && title !== '' ? { explicitTitle: title } : {}),
     updatedAt,
     blank: metadata?.blank === true,
     timeline: values === null ? null : timelineOf(values.contextTimeline),
@@ -406,6 +423,7 @@ export function hostSessionFromMaterialization(materialization: SessionMateriali
   return {
     id: facts.id,
     title: titleOf(values.title, facts.cwd, facts.id),
+    ...(typeof values.title === 'string' && values.title !== '' ? { explicitTitle: values.title } : {}),
     updatedAt: Math.max(facts.createdAt, lastPromptAt ?? 0),
     blank: metadata?.blank === true,
     timeline,
@@ -536,6 +554,12 @@ function createdDayOf(activity: ContextActivity | null): string | undefined {
   return first
 }
 
+export function familyMetricsOf(family: readonly HostSession[]): Pick<HostRow, 'activity' | 'totals' | 'createdDay'> {
+  const activity = family.length === 1 ? family[0].activity : mergeActivity(family.map(member => member.activity))
+  const createdDay = createdDayOf(activity)
+  return { activity, totals: activityTotalsOf(activity), ...(createdDay === undefined ? {} : { createdDay }) }
+}
+
 function runningOf(ctx: Context, id: string): boolean {
   const agents = asRecord(ctx.get('agents'))
   if (agents === null || typeof agents.get !== 'function') return false
@@ -558,9 +582,18 @@ function rowsOf(
     byId.set(session.id, session)
   }
   const children = childrenOf([...byId.values()])
+  const projects = new Map<string, string>()
+  for (const { projectRoot } of byId.values()) {
+    if (projectRoot === undefined || projectRoot === '') continue
+    const root = workspaceKey(projectRoot)
+    projects.set(root, workspace.paths?.get(root) ?? (workspaceTitleOf(root) || root))
+  }
   const rows: HostRow[] = []
   for (const session of byId.values()) {
-    if (session.origin === 'subagent') continue
+    if (session.origin === 'subagent') {
+      const external = session.source !== undefined || session.orchestrator !== undefined
+      if (!external || (session.parentSession !== undefined && byId.has(session.parentSession))) continue
+    }
     const family: HostSession[] = [session]
     const queue = [session.id]
     for (let index = 0; index < queue.length; index++) {
@@ -569,20 +602,15 @@ function rowsOf(
         queue.push(child.id)
       }
     }
-    const activity = family.length === 1
-      ? session.activity
-      : mergeActivity(family.map(member => member.activity))
-    const group = workspace.groups.get(session.id)
-    const createdDay = createdDayOf(activity)
+    const path = session.projectRoot ?? session.cwd
+    const group = workspace.groups.get(session.id) ?? (path === undefined ? undefined : projects.get(workspaceKey(path)))
     rows.push({
       session,
       archived: workspace.archived.has(session.id),
       ...(group === undefined ? {} : { group }),
       running: runningOf(ctx, session.id),
-      activity,
       family,
-      totals: activityTotalsOf(activity),
-      ...(createdDay === undefined ? {} : { createdDay }),
+      ...familyMetricsOf(family),
     })
   }
   return rows
@@ -591,6 +619,7 @@ function rowsOf(
 export interface BuildRowsOptions {
   yieldEvery?: number
   yieldTo?: () => Promise<void>
+  external?: ExternalOverview
 }
 
 const YIELD_EVERY = 64
@@ -633,6 +662,14 @@ export async function buildRows(
     rebuilt++
     rebuiltIds.push(entry.id)
     if (yieldEvery > 0 && rebuilt % yieldEvery === 0) await yieldTo()
+  }
+  const external = options.external
+  if (external !== undefined) {
+    for (const [id, overlay] of external.overlays) {
+      const session = current.get(id)
+      if (session !== undefined) current.set(id, overlaySession(session, overlay))
+    }
+    for (const session of external.sessions) current.set(session.id, session)
   }
   const rows = rowsOf([...current.values()], workspace, ctx)
   return { rows, reusableSessions: reusable, rebuilt, rebuiltIds, incomplete }

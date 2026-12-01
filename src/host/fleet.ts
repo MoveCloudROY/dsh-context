@@ -12,7 +12,7 @@ import type {
   FleetSummaryMember,
 } from '../shared/types'
 import { type ColdReadGate, makeColdReadGate } from './coldRead'
-import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf, type ObserveProvider } from './postRoute'
+import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf, type ObserveSession } from './postRoute'
 import { isExternalSessionId } from '../shared/external'
 import { makeFoldCache, type FoldCache } from './foldCache'
 import { asRecord } from './record'
@@ -562,7 +562,7 @@ function knownCountsOf(bucket: CountBucket, ids: readonly string[]): Record<stri
 
 export interface FleetRouteOptions {
   idleSweepMs?: number
-  observe?: ObserveProvider
+  observe?: (ctx: Context, ids: readonly string[]) => ObserveSession | undefined | Promise<ObserveSession | undefined>
 }
 
 export function watchFleetChannel(
@@ -597,7 +597,7 @@ export function watchFleetChannel(
         }
       }
       const serveSummary = async (sessionId: string): Promise<Response> => {
-        const observe = observer(ctx)
+        const observe = await observer(ctx, [sessionId])
         if (observe === undefined) return reply({ ok: true, value: null })
         const value = await coldReads.admit(async () => {
           const observation = await observe(sessionId, { projectionMode: 'none' }) as ObservationLike | null
@@ -630,7 +630,7 @@ export function watchFleetChannel(
         return reply({ ok: true, value: value ?? null })
       }
       const serveBatch = async (request: FleetBatchRequest): Promise<Response> => {
-        const observe = observer(ctx)
+        const observe = await observer(ctx, request.ids)
         if (observe === undefined) {
           return reply({ ok: true, value: { rows: {}, missing: request.ids, total: request.ids.length } })
         }
@@ -699,7 +699,7 @@ export function watchFleetChannel(
         }
         try {
           if (record?.summary === true) return await serveSummary(sessionId)
-          const observe = observer(ctx)
+          const observe = await observer(ctx, [sessionId])
           if (observe === undefined) return reply({ ok: true, value: null })
           const value = await coldReads.admit(async () => {
             const observation = await observe(sessionId, { projectionMode: 'none' }) as ObservationLike | null

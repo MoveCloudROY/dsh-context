@@ -212,6 +212,7 @@ describe('external session registry', () => {
         { id: 'agent', session: { ...REF.meta, id: STUB, fidelity: 'metadata-only', cotFidelity: 'none' } },
         { id: 'second', session: { ...REF.meta, id: second, fidelity: 'metadata-only', cotFidelity: 'none' } },
         { id: 'linked', session: { ...REF.meta, id: formatExternalSessionId('paseo', 'linked') } },
+        { id: 'foreign', session: { ...REF.meta, fidelity: 'metadata-only', cotFidelity: 'none' } },
       ],
       edges: [], projects: [], workspaces: [],
     })
@@ -519,8 +520,15 @@ describe('external observation dispatch', () => {
     }, { sessionProjections: projections })
     cleanup.push(fake.dispose)
     Object.assign(fake.ctx, { fiber: { name: 'dsh-context' } })
-    apply(fake.ctx, {})
-    expect(await post(fake, EXTERNAL_SOURCES_ROUTE)).toMatchObject({ value: { sources: [{ source: 'codex' }] } })
+    apply(fake.ctx, {
+      externalClaudeDir: '/missing/claude',
+      externalCodexDir: '/missing/codex',
+      externalAntigravityDir: '/missing/antigravity',
+      externalPaseoDir: '/missing/paseo',
+    })
+    expect(await post(fake, EXTERNAL_SOURCES_ROUTE)).toMatchObject({
+      value: { sources: [{ source: 'claude' }, { source: 'codex' }, { source: 'antigravity' }, { source: 'paseo' }] },
+    })
     assert.equal(TIMELINE_STATE_VERSION, 48)
     const sessionId = SESSION
     expect(await post(fake, DETAIL_ROUTE, { sessionId })).toMatchObject({
