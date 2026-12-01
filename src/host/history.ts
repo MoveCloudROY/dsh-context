@@ -6,7 +6,8 @@ import { foldLog } from './detailShadow'
 import { makeFoldCache } from './foldCache'
 import { eventsOf, requestRowsOf } from './foldWire'
 import { stateBytesOf, type TimelineState } from './foldState'
-import { failure, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf } from './postRoute'
+import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf, type ObserveProvider } from './postRoute'
+import { isExternalSessionId } from '../shared/external'
 import { asRecord } from './record'
 import { serviceIdentityOf } from './serviceIdentity'
 import type { SessionsFace } from './faces'
@@ -54,7 +55,7 @@ function requestOf(body: unknown): HistoryRead | null {
   const data = asRecord(body)
   if (data === null) return null
   const sessionId = data.sessionId
-  if (typeof sessionId !== 'string' || sessionId === '') return null
+  if (!isRequestSessionId(sessionId)) return null
   const part = data.part
   if (typeof part !== 'string' || !PART_SET.has(part as HistoryPart)) return null
   const beforeSeq = data.beforeSeq
@@ -230,6 +231,7 @@ export interface HistoryChannelDeps {
   coldReads?: ColdReadGate
   detailState?: (id: string) => Promise<TimelineState | null>
   idleSweepMs?: number
+  observe?: ObserveProvider
 }
 
 export function watchHistoryChannel(ctx: Context, bounds: FoldBounds, deps: HistoryChannelDeps = {}): void {
@@ -258,7 +260,7 @@ export function watchHistoryChannel(ctx: Context, bounds: FoldBounds, deps: Hist
         const sessions = c.get('sessions') as SessionsFace | undefined
         return typeof sessions?.get === 'function' ? sessions.get.bind(sessions) : undefined
       })()
-      const observe = observeOf(c)
+      const observe = (deps.observe ?? observeOf)(c)
       return async (request: Request): Promise<Response> => {
         stateCache.touch()
         const read = await readBody(request)
@@ -266,20 +268,21 @@ export function watchHistoryChannel(ctx: Context, bounds: FoldBounds, deps: Hist
         const wanted = requestOf(read.body)
         if (wanted === null) return failure('dsh-context/bad-request', 'invalid history request')
         try {
-          const session = getSession?.(wanted.sessionId)
+          const external = isExternalSessionId(wanted.sessionId)
+          const session = external ? undefined : getSession?.(wanted.sessionId)
           if (session !== undefined && session !== null) {
             const state = await live(wanted.sessionId)
             if (state !== null) return reply({ ok: true, value: pageValue(state, true, wanted) })
           }
-          const persistence = c.get('sessionPersistence') as PersistenceLike | undefined
+          const persistence = external ? undefined : c.get('sessionPersistence') as PersistenceLike | undefined
           const identity = serviceIdentityOf(persistence)
           const statRevision = await statRevisionOf(persistence, wanted.sessionId)
-          if (statRevision === undefined) {
+          if (statRevision === undefined && !external) {
             const fresh = stateCache.get(wanted.sessionId, entry => entry.persistence === identity)
             if (fresh !== undefined && Date.now() - fresh.checkedAt < COLD_FRESH_MS) {
               return reply({ ok: true, value: pageValue(fresh.state, false, wanted, fresh) })
             }
-          } else {
+          } else if (statRevision !== undefined) {
             const hit = stateCache.get(wanted.sessionId, entry => entry.persistence === identity && entry.statRevision === statRevision)
             if (hit !== undefined) {
               hit.checkedAt = Date.now()

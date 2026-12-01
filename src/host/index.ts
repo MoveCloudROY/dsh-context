@@ -15,7 +15,9 @@ import { watchDetailChannel, createDetailGate, type DetailChannelGate } from './
 import { watchDeltaChannel } from './delta'
 import { DetailShadow } from './detailShadow'
 import type { TimelineState } from './foldState'
-import { observeOf } from './postRoute'
+import { observeOf, observeWithExternal } from './postRoute'
+import { ExternalRegistry } from './external/registry'
+import { watchExternalRoutes } from './external/routes'
 import { createFallbackActivityDefinition, createFallbackHeadersDefinition, createFallbackTimelineDefinition } from './fallback'
 import { watchFactsChannel } from './facts'
 import { watchHistoryChannel } from './history'
@@ -47,12 +49,16 @@ export function apply(ctx: Context, config: Config): void {
   const catalog = createCatalogService()
   const pricing = createCostSource(catalog)
   const harnessVersion = detectHarnessVersion(ctx)
+  const registry = new ExternalRegistry(config)
+  const observe = (c: Context) => observeWithExternal(c, registry)
   ctx.effect(() => () => { catalog.dispose() }, 'dsh-context: catalog cache')
+  ctx.effect(() => () => { registry.dispose() }, 'dsh-context: external registry')
+  watchExternalRoutes(ctx, registry, coldReads, config)
   watchVersionChannel(ctx, catalog)
   watchBalanceChannel(ctx, harnessVersion ?? '0.0.0')
   watchRecomChannel(ctx)
   watchSkillCatalog(ctx)
-  watchFleetChannel(ctx, coldReads)
+  watchFleetChannel(ctx, coldReads, { observe })
   watchAttachmentChannel(ctx, coldReads)
   if (harnessVersion !== undefined && !meetsBaseline(harnessVersion)) {
     ctx.sessionProjections.register(createFallbackTimelineDefinition(harnessVersion) as never)
@@ -65,17 +71,17 @@ export function apply(ctx: Context, config: Config): void {
   const gate = createDetailGate(ctx)
   const bounds = resolveBounds(config)
   const shadow = new DetailShadow(ctx, historyBounds(bounds), coldReads, () => observeOf(ctx))
-  watchDetailChannel(ctx, bounds, coldReads, gate, shadow, pricing)
+  watchDetailChannel(ctx, bounds, coldReads, gate, shadow, pricing, { observe })
   const deltaGate: DetailChannelGate = { ...gate, live: false }
   const ownerOf = attribution.ownerOf.bind(attribution)
-  const coldStates = createColdTimelineStates(ctx, bounds, { coldReads, resolve: ownerOf })
+  const coldStates = createColdTimelineStates(ctx, bounds, { coldReads, resolve: ownerOf, observe })
   watchDeltaChannel(ctx, bounds, coldReads, deltaGate, shadow, ownerOf, coldStates)
   const detailStateOf = (id: string): Promise<TimelineState | null> => shadow.stateOf(id)
   watchFactsChannel(ctx, bounds, { gates: gate, coldStates, detailState: detailStateOf, cost: pricing })
-  watchHistoryChannel(ctx, bounds, { coldReads, detailState: detailStateOf })
-  watchCommandPageChannel(ctx, resolveBounds(config), coldReads)
+  watchHistoryChannel(ctx, bounds, { coldReads, detailState: detailStateOf, observe })
+  watchCommandPageChannel(ctx, bounds, coldReads, { observe })
   const cache = createOverviewCache({ config })
-  watchHeadsChannel(ctx, { bounds, coldReads, cost: pricing, cache })
+  watchHeadsChannel(ctx, { bounds, coldReads, cost: pricing, cache, observe })
   gate.retain('contextTimeline', ctx.sessionProjections.register(createContextTimelineDefinition(config, () => gate.live, pricing)))
   ctx.sessionProjections.register(createContextHeadersDefinition(name => attribution.ownerOf(name)))
   ctx.sessionProjections.register(createContextActivityDefinition())

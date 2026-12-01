@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { CommandPage } from '../shared/types'
 import { type ColdReadGate, makeColdReadGate } from './coldRead'
-import { failure, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf } from './postRoute'
+import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf, type ObserveProvider } from './postRoute'
 import { makeFoldCache, type FoldCache } from './foldCache'
 import type { FoldBounds } from './config'
 import { applyTimeline } from './fold'
@@ -99,7 +99,7 @@ export function watchCommandPageChannel(
   ctx: Context,
   bounds: FoldBounds,
   coldReads: ColdReadGate = makeColdReadGate(),
-  options: { idleSweepMs?: number } = {},
+  options: { idleSweepMs?: number; observe?: ObserveProvider } = {},
 ): void {
   const cache = makeFoldCache<CachedState>(ctx, {
     maxEntries: STATE_CACHE_MAX,
@@ -111,7 +111,7 @@ export function watchCommandPageChannel(
     path: COMMANDS_ROUTE,
     label: 'dsh-context: command page route',
     handler: (c) => {
-      const observe = observeOf(c)
+      const observe = (options.observe ?? observeOf)(c)
       if (observe === undefined) return undefined
       return async (request: Request): Promise<Response> => {
         cache.touch()
@@ -121,7 +121,7 @@ export function watchCommandPageChannel(
         const sessionId = body !== null && typeof body === 'object' ? (body as { sessionId?: unknown }).sessionId : undefined
         const beforeSeq = body !== null && typeof body === 'object' ? (body as { beforeSeq?: unknown }).beforeSeq : undefined
         const limit = body !== null && typeof body === 'object' ? (body as { limit?: unknown }).limit : undefined
-        if (typeof sessionId !== 'string' || sessionId === '') {
+        if (!isRequestSessionId(sessionId)) {
           return failure('dsh-context/bad-request', 'missing sessionId')
         }
         if (beforeSeq !== undefined && (typeof beforeSeq !== 'number' || !Number.isFinite(beforeSeq) || beforeSeq < 0)) {

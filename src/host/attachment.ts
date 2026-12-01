@@ -3,8 +3,9 @@ import { basename, dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { attachmentOf, isImageName, leafNameOf } from '../shared/attachment'
 import type { AttachmentRef } from '../shared/attachment'
+import { isExternalSessionId } from '../shared/external'
 import { type ColdReadGate, makeColdReadGate } from './coldRead'
-import { failure, leaseOf, mountPostRoute, observeOf, readBody, reply } from './postRoute'
+import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBody, reply } from './postRoute'
 import { asRecord } from './record'
 
 export const ATTACHMENT_ROUTE = '/api/dsh-context/attachment'
@@ -215,12 +216,13 @@ export function watchAttachmentChannel(
       const body = asRecord(read.body)
       const sessionId = body?.sessionId
       const attachmentId = body?.attachmentId
-      if (typeof sessionId !== 'string' || sessionId === '') {
+      if (!isRequestSessionId(sessionId)) {
         return failure('dsh-context/bad-request', 'missing sessionId')
       }
       if (typeof attachmentId !== 'string' || attachmentId === '') {
         return failure('dsh-context/bad-request', 'missing attachmentId')
       }
+      if (isExternalSessionId(sessionId)) return reply({ ok: true, value: null })
       try {
         const observe = observeOf(ctx)
         if (observe === undefined) return reply({ ok: true, value: null })

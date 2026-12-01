@@ -66,6 +66,11 @@ export const Config = z.object({
   balanceSource: volatileField(z.union(['account', 'api']).default('account').loose()),
   promptPrefix: volatileField(z.string().default('').loose()),
   promptSuffix: volatileField(z.string().default('').loose()),
+  externalSources: volatileField(z.union(['on', 'off']).default('on').loose()),
+  externalClaudeDir: volatileField(z.string().default('').loose()),
+  externalCodexDir: volatileField(z.string().default('').loose()),
+  externalAntigravityDir: volatileField(z.string().default('').loose()),
+  externalPaseoDir: volatileField(z.string().default('').loose()),
 })
 
 export function resolveBounds(config: Config | undefined): FoldBounds {

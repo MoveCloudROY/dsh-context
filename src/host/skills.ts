@@ -1,9 +1,10 @@
 import { asRecord } from './record'
 import { stringOf } from '../shared/decode'
+import { isExternalSessionId } from '../shared/external'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SkillInfo } from '../shared/types'
 import { makeColdReadGate, type ColdReadGate } from './coldRead'
-import { mountPostRoute, reply } from './postRoute'
+import { failure, isRequestSessionId, mountPostRoute, reply } from './postRoute'
 
 export const SKILLS_ROUTE = '/api/dsh-context/skills'
 
@@ -118,7 +119,9 @@ export function watchSkillCatalog(ctx: Context, coldReads: ColdReadGate = makeCo
       let lease: unknown
       try {
         const body = asRecord(await request.json())
-        const sessionId = stringOf(body?.sessionId)
+        const id = body?.sessionId
+        if (id !== undefined && !isRequestSessionId(id)) return failure('dsh-context/bad-request', 'invalid sessionId')
+        const sessionId = isExternalSessionId(id) ? undefined : id
         const view = await sessionViewOf(ctx, sessionId, coldReads)
         const cwd = view.cwd ?? stringOf(body?.cwd)
         const resolved = await resolveRegistry(ctx, sessionId, view.agentPreset)

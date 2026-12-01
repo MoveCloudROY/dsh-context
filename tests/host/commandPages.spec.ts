@@ -505,7 +505,7 @@ describe('skills route: the session-addressed resolution', () => {
   })
 
   test('every observation gap leaves the body’s cwd as the only selector', async () => {
-    const bodies: unknown[] = [{ sessionId: 's1', cwd: '/repo/body' }, { sessionId: '', cwd: '/repo/body' }, { sessionId: 7, cwd: '/repo/body' }]
+    const bodies: unknown[] = [{ sessionId: 's1', cwd: '/repo/body' }, { cwd: '/repo/body' }]
     for (const query of [undefined, {}, { observeSession: 42 }, queryOf(null, { throws: true }), queryOf(null)]) {
       const log: unknown[] = []
       const captured = armed({ skills: registryOf([], log), ...(query === undefined ? {} : { sessionQuery: query }) })
@@ -516,6 +516,23 @@ describe('skills route: the session-addressed resolution', () => {
     const captured = armed({ skills: registryOf([], log) })
     for (const body of [{ cwd: '/repo/alpha' }, {}, { cwd: 42 }, { cwd: '' }, 'not a record']) await serve(captured, JSON.stringify(body))
     assert.deepEqual(log, [{ cwd: '/repo/alpha' }, {}, {}, {}, {}])
+  })
+
+  test('external IDs use the global registry and malformed IDs fail before any lookup', async () => {
+    const log: unknown[] = []
+    const observed: unknown[] = []
+    const get = vi.fn(() => ({}))
+    const captured = armed({ skills: registryOf(ROWS, log), sessionQuery: queryOf(null, { log: observed }), agents: { get } })
+    const result = await serve(captured, { sessionId: 'ext:codex:example' })
+    assert.equal((result.value as { skills: unknown[] }).skills.length, 2)
+    for (const sessionId of ['ext:codex:../key', '', 7, null]) {
+      assert.deepEqual(await serve(captured, { sessionId }), {
+        ok: false, error: { code: 'dsh-context/bad-request', message: 'invalid sessionId' },
+      })
+    }
+    assert.deepEqual(log, [{}])
+    assert.deepEqual(observed, [])
+    assert.equal(get.mock.calls.length, 0)
   })
 
   test('an absent, unusable, or throwing registry and a broken body answer typed values, never a transport throw', async () => {

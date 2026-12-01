@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { FoldBounds } from './config'
 import { asRecord } from './record'
-import { mountPostRoute, failure, readBody, reply } from './postRoute'
+import { mountPostRoute, failure, isRequestSessionId, readBody, reply } from './postRoute'
 import { createColdTimelineStates, type ColdTimelineStates } from './coldTimeline'
 import type { ColdReadGate } from './coldRead'
 import type { DetailChannelGate } from './detail'
@@ -11,6 +11,7 @@ import type { TimelineState } from './foldState'
 import { assemble, type AssembleSource } from '../shared/assemble'
 import { incrementOf } from '../shared/increment'
 import { contextDeltaOf, type ContextDelta } from '../shared/delta'
+import { isExternalSessionId } from '../shared/external'
 import type { ContextHeaders, HeaderRecord } from '../shared/types'
 
 export const DELTA_ROUTE = '/api/dsh-context/delta'
@@ -79,12 +80,12 @@ export function watchDeltaChannel(
         const sessionId = body?.sessionId
         const seq = seqOf(body?.seq)
         const baseSeq = seqOf(body?.baseSeq)
-        if (typeof sessionId !== 'string' || sessionId === '' || seq === undefined || baseSeq === undefined) {
+        if (!isRequestSessionId(sessionId) || seq === undefined || baseSeq === undefined) {
           return failure('dsh-context/bad-request', 'sessionId, seq and baseSeq are required')
         }
 
         try {
-          const session = getSession?.(sessionId)
+          const session = isExternalSessionId(sessionId) ? undefined : getSession?.(sessionId)
           if (session !== undefined && session !== null) {
             const state = await shadow.stateOf(sessionId)
             if (state === null) return reply({ ok: true, value: null })

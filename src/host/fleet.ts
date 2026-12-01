@@ -12,7 +12,8 @@ import type {
   FleetSummaryMember,
 } from '../shared/types'
 import { type ColdReadGate, makeColdReadGate } from './coldRead'
-import { failure, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf } from './postRoute'
+import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf, type ObserveProvider } from './postRoute'
+import { isExternalSessionId } from '../shared/external'
 import { makeFoldCache, type FoldCache } from './foldCache'
 import { asRecord } from './record'
 import { serviceIdentityOf } from './serviceIdentity'
@@ -511,13 +512,13 @@ function batchOf(body: unknown): FleetBatchRequest | null {
   const ids: string[] = []
   const seen = new Set<string>()
   for (const entry of batch.ids) {
-    if (typeof entry !== 'string' || entry === '' || seen.has(entry)) continue
+    if (!isRequestSessionId(entry) || seen.has(entry)) continue
     seen.add(entry)
     ids.push(entry)
     if (ids.length >= BATCH_MAX) break
   }
   if (ids.length === 0) return null
-  const rootId = typeof batch.rootId === 'string' && batch.rootId !== '' ? batch.rootId : undefined
+  const rootId = isRequestSessionId(batch.rootId) ? batch.rootId : undefined
   return { ids, mode: batch.mode === 'history' ? 'history' : 'preview', ...(rootId === undefined ? {} : { rootId }) }
 }
 
@@ -561,6 +562,7 @@ function knownCountsOf(bucket: CountBucket, ids: readonly string[]): Record<stri
 
 export interface FleetRouteOptions {
   idleSweepMs?: number
+  observe?: ObserveProvider
 }
 
 export function watchFleetChannel(
@@ -569,6 +571,7 @@ export function watchFleetChannel(
   options: FleetRouteOptions = {},
 ): void {
   const counts = new Map<string, CountBucket>()
+  const observer = options.observe ?? observeOf
   const cache = makeFoldCache<FoldEntry>(ctx, {
     maxEntries: FOLD_CACHE_MAX,
     maxBytes: FOLD_BYTES_MAX,
@@ -585,6 +588,7 @@ export function watchFleetChannel(
       const persistence = serviceIdentityOf(c.get('sessionPersistence'))
       const sessions = c.get('sessions') as { get(id: string): unknown } | undefined
       const liveCreatedAtOf = (rootId: string): number | undefined => {
+        if (isExternalSessionId(rootId)) return undefined
         try {
           const header = asRecord(asRecord(sessions?.get(rootId))?.header)
           return typeof header?.createdAt === 'number' && Number.isFinite(header.createdAt) ? header.createdAt : undefined
@@ -593,7 +597,7 @@ export function watchFleetChannel(
         }
       }
       const serveSummary = async (sessionId: string): Promise<Response> => {
-        const observe = observeOf(ctx)
+        const observe = observer(ctx)
         if (observe === undefined) return reply({ ok: true, value: null })
         const value = await coldReads.admit(async () => {
           const observation = await observe(sessionId, { projectionMode: 'none' }) as ObservationLike | null
@@ -626,7 +630,7 @@ export function watchFleetChannel(
         return reply({ ok: true, value: value ?? null })
       }
       const serveBatch = async (request: FleetBatchRequest): Promise<Response> => {
-        const observe = observeOf(ctx)
+        const observe = observer(ctx)
         if (observe === undefined) {
           return reply({ ok: true, value: { rows: {}, missing: request.ids, total: request.ids.length } })
         }
@@ -690,12 +694,12 @@ export function watchFleetChannel(
         }
         const sessionId = record?.sessionId
         const mode = detailModeOf(body)
-        if (typeof sessionId !== 'string' || sessionId === '') {
+        if (!isRequestSessionId(sessionId)) {
           return failure('dsh-context/bad-request', 'missing sessionId')
         }
         try {
           if (record?.summary === true) return await serveSummary(sessionId)
-          const observe = observeOf(ctx)
+          const observe = observer(ctx)
           if (observe === undefined) return reply({ ok: true, value: null })
           const value = await coldReads.admit(async () => {
             const observation = await observe(sessionId, { projectionMode: 'none' }) as ObservationLike | null

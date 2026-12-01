@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { describe, test, afterEach } from 'vitest'
+import { describe, test, afterEach, vi } from 'vitest'
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path, { basename, join } from 'node:path'
@@ -131,6 +131,17 @@ describe('watchAttachmentChannel gating', () => {
     assert.deepEqual(await call(armed({ sessionQuery: observing(null) }).captured, { sessionId: 's1', attachmentId: 'a' }), { ok: true, value: null })
     const skipped = armed({ sessionQuery: observing([USER_EVENT]) }, SKIP_GATE)
     assert.deepEqual(await call(skipped.captured, { sessionId: 's1', attachmentId: 'sha256:f1' }), { ok: true, value: null })
+  })
+
+  test('valid and malformed external IDs bypass native attachment observation', async () => {
+    const observeSession = vi.fn(() => Promise.resolve({ events: [USER_EVENT] }))
+    const { captured } = armed({ sessionQuery: { observeSession } })
+    const body = { sessionId: 'ext:codex:example', attachmentId: 'sha256:f1' }
+    assert.deepEqual(await call(captured, body), { ok: true, value: null })
+    assert.deepEqual(await call(captured, { ...body, sessionId: 'ext:codex:../key' }), {
+      ok: false, error: { code: 'dsh-context/bad-request', message: 'missing sessionId' },
+    })
+    assert.equal(observeSession.mock.calls.length, 0)
   })
 
   test('an id the session never cited resolves null (the authorization rule)', async () => {

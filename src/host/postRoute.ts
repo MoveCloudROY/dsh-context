@@ -1,5 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { isExternalSessionId } from '../shared/external'
 import { type ConnectionHostFace, registerPostRoute } from './connection'
+import type { ExternalRegistry } from './external/registry'
 
 type RouteFetch = (request: Request) => Response | Promise<Response>
 
@@ -23,6 +25,7 @@ interface ObserveFace {
 }
 
 export type ObserveSession = (id: string, options: unknown) => Promise<unknown>
+export type ObserveProvider = (ctx: Context) => ObserveSession | undefined
 
 export function reply(value: unknown): Response {
   return Response.json(value, { headers: { 'cache-control': 'no-store' } })
@@ -47,10 +50,19 @@ export async function readBody(request: Request): Promise<BodyRead> {
   }
 }
 
+export function isRequestSessionId(id: unknown): id is string {
+  return typeof id === 'string' && id !== '' && (!id.startsWith('ext:') || isExternalSessionId(id))
+}
+
 export function observeOf(ctx: Context): ObserveSession | undefined {
   const query = ctx.get('sessionQuery') as ObserveFace | undefined
   const observe = typeof query?.observeSession === 'function' ? query.observeSession.bind(query) : undefined
   return observe !== undefined ? (id, options) => observe(id, options) : undefined
+}
+
+export function observeWithExternal(ctx: Context, registry: ExternalRegistry): ObserveSession {
+  const observe = observeOf(ctx)
+  return (id, options) => isExternalSessionId(id) ? registry.observe(id) : observe?.(id, options) ?? Promise.resolve(null)
 }
 
 export function leaseOf(observation: unknown): () => void {

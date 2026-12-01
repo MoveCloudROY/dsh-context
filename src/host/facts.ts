@@ -7,8 +7,9 @@ import { type ColdReadGate } from './coldRead'
 import { buildTimelineHead, eventsOf, requestRowsOf, serveCommand, tailOf } from './foldWire'
 import { withCost, type CostSource } from './cost'
 import { surfaceWindowOf, type TimelineState } from './foldState'
-import { failure, mountPostRoute, readBody, reply } from './postRoute'
+import { failure, isRequestSessionId, mountPostRoute, readBody, reply } from './postRoute'
 import { asRecord } from './record'
+import { isExternalSessionId } from '../shared/external'
 import type { SurfaceNodeWindow } from '../shared/types'
 
 export const FACTS_ROUTE = '/api/dsh-context/facts'
@@ -63,7 +64,7 @@ function partsOf(body: unknown, caps: FactWindow): FactPartRequest | null {
   const data = asRecord(body)
   if (data === null) return null
   const sessionId = data.sessionId
-  if (typeof sessionId !== 'string' || sessionId === '') return null
+  if (!isRequestSessionId(sessionId)) return null
   const window = windowOf(data, caps)
   const requested = data.parts
   if (!Array.isArray(requested)) return { sessionId, parts: FACT_PARTS, window }
@@ -242,7 +243,8 @@ export function watchFactsChannel(ctx: Context, bounds: FoldBounds, deps: FactsC
         if (wanted === null) return failure('dsh-context/bad-request', 'missing sessionId')
         const wantedDetail = detailPartsRequested(wanted.parts)
         try {
-          const session = getSession?.(wanted.sessionId)
+          const external = isExternalSessionId(wanted.sessionId)
+          const session = external ? undefined : getSession?.(wanted.sessionId)
           if (session !== undefined && session !== null) {
             const state = stateOfLive(session)
             if (state === null || state === undefined) return reply({ ok: true, value: null })
@@ -257,7 +259,7 @@ export function watchFactsChannel(ctx: Context, bounds: FoldBounds, deps: FactsC
           }
           const entry = await coldStates.stateOf(wanted.sessionId)
           if (entry === null) return reply({ ok: true, value: null })
-          const kernel = kernelOfCold(c.get('sessionProjectionCache') as CachedSnapshotFace | undefined, entry.header)
+          const kernel = external ? {} : kernelOfCold(c.get('sessionProjectionCache') as CachedSnapshotFace | undefined, entry.header)
           return reply({
             ok: true,
             value: valueOf(entry.state, false, wanted, kernel, entry.state, bounds.maxArchiveNodes, deps.cost),

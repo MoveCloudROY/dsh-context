@@ -192,6 +192,11 @@ export interface PluginSettings {
   balanceSource: BalanceSource
   promptPrefix: string
   promptSuffix: string
+  externalSources?: 'on' | 'off'
+  externalClaudeDir?: string
+  externalCodexDir?: string
+  externalAntigravityDir?: string
+  externalPaseoDir?: string
 }
 
 export type SettingsField = keyof PluginSettings

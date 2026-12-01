@@ -27,3 +27,7 @@ export const SNAPSHOT_ROUTE = 'api/dsh-context/snapshot'
 export const OVERVIEW_ROUTE = 'api/dsh-context/overview'
 
 export const VERSION_ROUTE = 'api/dsh-context/version'
+
+export const EXTERNAL_SOURCES_ROUTE = 'api/dsh-context/external/sources'
+
+export const CONTENT_ROUTE = 'api/dsh-context/content'

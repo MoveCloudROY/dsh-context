@@ -7,7 +7,8 @@ import { buildTimelineDetail, buildTimelineHead } from './foldWire'
 import { withCost, withDetailCost, type CostSource } from './cost'
 import { DetailShadow, foldLog } from './detailShadow'
 import { makeFoldCache } from './foldCache'
-import { failure, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf } from './postRoute'
+import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf, type ObserveProvider } from './postRoute'
+import { isExternalSessionId } from '../shared/external'
 import type { ContextTimelineDetail, Snapshot } from '../shared/types'
 import type { TimelineState } from './foldState'
 
@@ -77,9 +78,10 @@ export function watchDetailChannel(
   gate: DetailChannelGate = createDetailGate(ctx),
   shadow: DetailShadow = new DetailShadow(ctx, bounds, coldReads, () => observeOf(ctx)),
   cost?: CostSource,
-  options: { idleSweepMs?: number } = {},
+  options: { idleSweepMs?: number; observe?: ObserveProvider } = {},
 ): DetailChannelGate {
   const payloads = makeFoldCache<ColdPayload>(ctx, { maxEntries: PAYLOAD_CACHE_MAX, idleMs: options.idleSweepMs })
+  const observer = options.observe ?? observeOf
   mountPostRoute({
     ctx,
     deps: ['connection', 'sessions'],
@@ -100,11 +102,11 @@ export function watchDetailChannel(
           ? (body as { sessionId?: unknown }).sessionId
           : undefined
         const headOnly = body !== null && typeof body === 'object' && (body as { head?: unknown }).head === true
-        if (typeof sessionId !== 'string' || sessionId === '') {
+        if (!isRequestSessionId(sessionId)) {
           return failure('dsh-context/bad-request', 'missing sessionId')
         }
         try {
-          const session = getSession(sessionId)
+          const session = isExternalSessionId(sessionId) ? undefined : getSession(sessionId)
           if (session !== undefined && session !== null) {
             const state = gate.stateOf(session, 'contextTimeline') as TimelineState | undefined
             if (state === undefined) return reply({ ok: true, value: null })
@@ -113,7 +115,7 @@ export function watchDetailChannel(
             if (detailState === null) return reply({ ok: true, value: null })
             return reply({ ok: true, value: withDetailCost(cost, buildTimelineDetail(detailState, bounds)) })
           }
-          const observe = observeOf(ctx)
+          const observe = observer(ctx)
           if (observe === undefined) return reply({ ok: true, value: null })
           const value = await coldReads.admit(async () => {
             const observation = await observe(sessionId, { projectionMode: 'none' })

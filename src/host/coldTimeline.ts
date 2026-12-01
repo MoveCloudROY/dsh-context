@@ -8,7 +8,7 @@ import { stateBytesOf, type TimelineState } from './foldState'
 import { makeFoldCache } from './foldCache'
 import { createContextHeadersDefinition, headerRecordsOf } from './headers'
 import { asRecord } from './record'
-import { leaseOf, observeOf, revisionOf } from './postRoute'
+import { leaseOf, observeOf, revisionOf, type ObserveProvider } from './postRoute'
 import { serviceIdentityOf } from './serviceIdentity'
 
 export interface ColdTimelineStateEntry {
@@ -21,6 +21,7 @@ export interface ColdTimelineStatesOptions {
   coldReads?: ColdReadGate
   idleSweepMs?: number
   resolve?: (name: string) => string | undefined
+  observe?: ObserveProvider
 }
 
 export interface ColdTimelineStates {
@@ -61,6 +62,7 @@ function headersOfEvents(events: readonly unknown[], resolve?: (name: string) =>
 
 export function createColdTimelineStates(ctx: Context, bounds: FoldBounds, options: ColdTimelineStatesOptions = {}): ColdTimelineStates {
   const coldReads = options.coldReads ?? makeColdReadGate()
+  const observer = options.observe ?? observeOf
   const cache = makeFoldCache<CachedEntry>(ctx, {
     maxEntries: STATE_CACHE_MAX,
     maxBytes: STATE_CACHE_BYTES,
@@ -73,7 +75,7 @@ export function createColdTimelineStates(ctx: Context, bounds: FoldBounds, optio
     },
     async stateOf(sessionId, { trustedOnly = false } = {}): Promise<ColdTimelineStateEntry | null> {
       cache.touch()
-      const observe = observeOf(ctx)
+      const observe = observer(ctx)
       if (observe === undefined) return null
       const read = async (): Promise<ColdTimelineStateEntry | null> => {
         const observation = await observe(sessionId, { projectionMode: 'none' })
