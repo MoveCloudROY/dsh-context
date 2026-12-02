@@ -10,7 +10,8 @@ import { surfaceWindowOf, type TimelineState } from './foldState'
 import { failure, isRequestSessionId, mountPostRoute, readBody, reply } from './postRoute'
 import { asRecord } from './record'
 import { isExternalSessionId } from '../shared/external'
-import type { SessionCostUsage, SurfaceNodeWindow, TokenUsage } from '../shared/types'
+import { tokenUsageOfCost } from '../shared/pricing'
+import type { SessionCostUsage, SurfaceNodeWindow } from '../shared/types'
 
 export const FACTS_ROUTE = '/api/dsh-context/facts'
 
@@ -118,20 +119,8 @@ function kernelOfCold(cache: CachedSnapshotFace | undefined, header: unknown): K
 }
 
 function kernelOfExternal(cost: SessionCostUsage | undefined): KernelFacts {
-  let tokenUsage: TokenUsage | undefined
-  for (const models of Object.values(cost ?? {})) {
-    for (const periods of Object.values(models)) {
-      for (const bucket of [periods.peak, periods.off]) {
-        if (bucket === undefined) continue
-        tokenUsage ??= { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
-        tokenUsage.uncachedInputTokens += bucket.uncached
-        tokenUsage.outputTokens += bucket.output
-        tokenUsage.cacheReadTokens += bucket.cacheRead
-        tokenUsage.cacheWriteTokens += bucket.cacheWrite
-      }
-    }
-  }
-  return tokenUsage === undefined ? {} : { values: { tokenUsage } }
+  const tokenUsage = tokenUsageOfCost(cost)
+  return tokenUsage === null ? {} : { values: { tokenUsage } }
 }
 
 function windowFloorOf(items: readonly { seq: number }[], tail: number, floor: number | undefined): number | undefined {

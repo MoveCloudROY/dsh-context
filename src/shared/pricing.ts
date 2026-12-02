@@ -1,4 +1,4 @@
-import type { SessionCostUsage } from './types'
+import type { SessionCostUsage, TokenUsage } from './types'
 import { isDeepSeekProvider, modelsDevProviderOf } from './providers'
 import { asRecord } from './decode'
 import {
@@ -552,4 +552,21 @@ export function calculateSessionCost(usage: SessionCostUsage | null | undefined,
     }
   }
   return any ? total : null
+}
+
+export function tokenUsageOfCost(cost: SessionCostUsage | null | undefined): TokenUsage | null {
+  let usage: TokenUsage | null = null
+  for (const models of Object.values(cost ?? {})) {
+    for (const periods of Object.values(models)) {
+      for (const bucket of [periods.peak, periods.off]) {
+        if (bucket === undefined) continue
+        usage ??= { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+        usage.uncachedInputTokens += bucket.uncached
+        usage.outputTokens += bucket.output
+        usage.cacheReadTokens += bucket.cacheRead
+        usage.cacheWriteTokens += bucket.cacheWrite
+      }
+    }
+  }
+  return usage
 }

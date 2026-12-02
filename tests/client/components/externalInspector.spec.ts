@@ -273,3 +273,42 @@ test('opens cross-harness Fleet members in the inspector and retains native navi
   await m.unmount()
   ctx.dispose()
 })
+
+test('synthesizes token usage from folded cost only for external sessions without a projection', async () => {
+  const { useContextSession } = await import('../../../src/client/sessionData')
+  const { resetTimelineDetailStores } = await import('../../../src/client/timelineSource')
+  const { richTimeline } = await import('./contextViewHarness')
+  const cost = {
+    openai: {
+      'gpt-5': {
+        peak: { uncached: 100, output: 40, cacheRead: 200, cacheWrite: 10 },
+        off: { uncached: 50, output: 10, cacheRead: 300, cacheWrite: 5 },
+      },
+    },
+  }
+  const head = richTimeline({ cost, detailRev: 1 })
+  vi.stubGlobal('fetch', (route: RequestInfo) => String(route).endsWith('/facts')
+    ? Promise.resolve(Response.json({
+      ok: true,
+      value: { rev: 1, parts: { head, series: head.requests } },
+    }))
+    : Promise.resolve(Response.json({ ok: true, value: null })))
+  let observed: unknown = 'pending'
+  function Probe(props: { sessionId: string; useProjection?: (key: string) => unknown }) {
+    observed = useContextSession(props).usage
+    return h('div', null, observed === null ? 'none' : 'some')
+  }
+  const ext = await mount(h(Probe, { sessionId: 'ext:codex:usage' }))
+  await until(() => text(ext.container) === 'some', 'external usage did not synthesize')
+  expect(observed).toEqual({ uncachedInputTokens: 150, outputTokens: 50, cacheReadTokens: 500, cacheWriteTokens: 15 })
+  const projected = { uncachedInputTokens: 1, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 4 }
+  await ext.update(h(Probe, { sessionId: 'ext:codex:usage', useProjection: key => key === 'tokenUsage' ? projected : undefined }))
+  expect(observed).toEqual(projected)
+  await ext.unmount()
+
+  const native = await mount(h(Probe, { sessionId: 'native-no-proj' }))
+  await flush()
+  expect(observed).toBeNull()
+  await native.unmount()
+  resetTimelineDetailStores()
+})
