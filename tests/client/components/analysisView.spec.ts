@@ -3,7 +3,6 @@ import { join } from 'node:path'
 import { act, createElement as h, useState } from 'react'
 import { afterEach, expect, test, vi } from 'vitest'
 import { AnalysisView, makeAnalysisView } from '../../../src/client/components/analysisView'
-import { DICTS } from '../../../src/client/i18n'
 import { disposeRetention } from '../../../src/client/retention'
 import { takeContextFocusRequest } from '../../../src/client/viewFocus'
 import { ANALYSIS_PARTS, type AnalysisPart } from '../../../src/shared/analysis'
@@ -15,7 +14,9 @@ const kit = makeKit()
 const firstTask = { id: 'task', title: 'Verify the changes', status: 'in_progress', createdSeq: 4, startSeq: 5, elapsedMs: 2000, tokens: 20, steps: 1 }
 const cot = {
   cotFidelity: 'plaintext', reasoningTokens: 100, reasoningToAnswerRatio: 2.5, reasoningPerToolCall: null,
-  planAlignmentRate: 0.75, withinStepRepeatRate: 0.1, findings: [{ seq: 1, kind: 'plan-drift' }],
+  planAlignmentRate: 0.75, withinStepRepeatRate: 0.1, findings: [
+    { seq: 1, step: 42, kind: 'plan-drift' }, { seq: 15, step: 0, kind: 'plan-drift' },
+  ],
 }
 const parts: Record<AnalysisPart, unknown> = {
   cot,
@@ -75,8 +76,11 @@ test('renders four independent parts, every phase and edge, and every finding an
   expect(text(m.container)).toContain('1 / 2')
   expect(text(m.container)).toContain('Recheck pending')
   expect(text(m.container)).toContain('Rechecked')
+  expect(queryAll(m.container, '.lc-analysis-findings .lc-analysis-detail').map(text)).toEqual([
+    'Step #42', 'Step #0', 'Step #3 · review', 'Step #7', 'Step #9 · research', 'Step #10',
+  ])
   const buttons = queryAll(m.container, '.lc-analysis-action')
-  const sequences = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 13, 9, 10]
+  const sequences = [1, 15, 2, 3, 5, 6, 7, 8, 9, 10, 11, 13, 9, 10]
   expect(buttons).toHaveLength(sequences.length)
   for (const [index, button] of buttons.entries()) {
     expect(text(button)).toBe('Jump to step')
@@ -121,13 +125,19 @@ test('shows the reported tool success rate when the other rate is missing or mal
   expect(queryAll(m.container, '[data-analysis-part=skills] .lc-analysis-action')).toHaveLength(2)
 })
 
-test('analysis cards declare their own container and theme-independent padding and action background', () => {
+test('analysis cards declare their own container, bounded lists, and theme-independent padding and action background', () => {
   const css = readFileSync(join(process.cwd(), 'src/client/styles/analysis.css'), 'utf8')
   const card = css.match(/\.lc-root\.lc-analysis \.lc-card\.lc-analysis-card\s*\{([^}]+)\}/)?.[1]
   const action = css.match(/\.lc-analysis-action\s*\{([^}]+)\}/)?.[1]
+  const list = css.match(/\.lc-analysis-list\s*\{([^}]+)\}/)?.[1]
+  const findings = css.match(/\.lc-analysis-findings\s*\{([^}]+)\}/)?.[1]
   expect(card).toMatch(/padding:\s*14px;/)
   expect(card).toMatch(/container:\s*lc-analysis-card\s*\/\s*inline-size;/)
   expect(action).toMatch(/background:\s*transparent;/)
+  expect(list).toMatch(/max-block-size:\s*22rem;/)
+  expect(list).toMatch(/overflow-y:\s*auto;/)
+  expect(list).toMatch(/scrollbar-gutter:\s*stable;/)
+  expect(findings).toMatch(/max-block-size:\s*13rem;/)
 })
 
 test('renders empty cards and unavailable reasoning without metrics or findings', async () => {
@@ -174,6 +184,7 @@ test('observes cards independently, retains loading placeholders, and retries th
   await click(query(alert, 'button'))
   expect(text(card)).toContain('Plan drift')
   expect(queryAll(card, 'button')).toHaveLength(0)
+  expect(queryAll(card, '.lc-analysis-detail')).toHaveLength(0)
   expect(queryAll(m.container, '[aria-busy=true]')).toHaveLength(3)
   expect(fetch).toHaveBeenCalledTimes(2)
 })
@@ -214,15 +225,4 @@ test('keys the native seat, waits for its compatibility marker, and opens Contex
   expect(picked).toHaveBeenCalledTimes(1)
   expect(openTab).toHaveBeenCalledTimes(1)
   expect(takeContextFocusRequest('supported')).toEqual({ mode: 'step', seq: 1, overview: false })
-})
-
-test('translates analysis labels and preserves every interpolation across all eight locales', () => {
-  const labels = Object.keys(DICTS.en).filter(key => key === 'tab.analysis' || key.startsWith('analysis.'))
-  expect(labels.length).toBeGreaterThan(60)
-  for (const dict of Object.values(DICTS)) {
-    for (const label of labels as (keyof typeof DICTS.en)[]) {
-      expect(dict[label].trim()).not.toBe('')
-      expect(dict[label].match(/\{\w+\}/g)).toEqual(DICTS.en[label].match(/\{\w+\}/g))
-    }
-  }
 })

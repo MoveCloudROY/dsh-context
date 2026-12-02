@@ -843,6 +843,7 @@ export const DICT_FR = {
   'analysis.cotUnavailable': 'Cette session ne contient aucun raisonnement observable.',
   'analysis.jump': 'Aller à l’étape',
   'analysis.findings': 'Constats',
+  'analysis.findingStep': 'Étape nº {n}',
   'analysis.loading': 'Chargement de l’analyse',
   'analysis.loadFailed': 'Impossible de charger l’analyse.',
   'analysis.empty': 'Aucune donnée d’analyse.',

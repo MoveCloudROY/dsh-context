@@ -843,6 +843,7 @@ export const DICT_JA = {
   'analysis.cotUnavailable': 'このセッションには観測可能な推論がありません。',
   'analysis.jump': 'ステップへ移動',
   'analysis.findings': '検出結果',
+  'analysis.findingStep': '手順 #{n}',
   'analysis.loading': '分析を読み込み中',
   'analysis.loadFailed': '分析を読み込めませんでした。',
   'analysis.empty': '分析データがありません。',

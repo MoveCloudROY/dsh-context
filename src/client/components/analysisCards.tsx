@@ -35,16 +35,19 @@ function Row({ title, details, seq, t, jump }: CardContext & {
   </li>
 }
 
-type Finding = { kind: string; seq: number; detail?: string }
+type Finding = { kind: string; seq: number; step?: number; detail?: string }
 
 function Findings({ items, ...ctx }: CardContext & { items: readonly Finding[] }): ReactElement | null {
   if (items.length === 0) return null
   return <div>
     <h3>{ctx.t('analysis.findings')}</h3>
-    <ul className="lc-analysis-list lc-analysis-findings">{items.map(({ kind, seq, detail }, index) => (
-      <Row key={`${seq}/${kind}/${index}`} {...ctx} seq={seq} title={ctx.t(`analysis.finding.${kind}`)}
-        {...(detail === undefined ? {} : { details: [detail] })} />
-    ))}</ul>
+    <ul className="lc-analysis-list lc-analysis-findings">{items.map(({ kind, seq, step, detail }, index) => {
+      const position = step ?? seq
+      const details = Number.isSafeInteger(position) ? [ctx.t('analysis.findingStep', { n: position })] : []
+      if (detail !== undefined) details.push(detail)
+      return <Row key={`${seq}/${kind}/${index}`} {...ctx} seq={seq} title={ctx.t(`analysis.finding.${kind}`)}
+        details={details.length === 0 ? undefined : details} />
+    })}</ul>
   </div>
 }
 

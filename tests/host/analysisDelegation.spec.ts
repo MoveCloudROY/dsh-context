@@ -243,6 +243,80 @@ describe('analyzeDelegation', () => {
     assertJson(result)
   })
 
+  it('parses quoted multiline Paseo chains and joins each launch to its child', () => {
+    const result = analyzeDelegation(trace(
+      call(10, 'chain', 'bash', { command: [
+        'cd "/project" && echo "skip; paseo run fake" && paseo run --title ' + '\\',
+        '  "m1a-claude-adapter" "Review A; continue && verify" 2>&1 & ',
+        'paseo run --title="Worker B" "Review B" ; ',
+        'paseo run --title ' + '\\\r\n' + " 'Waiting C' 'Review C' && echo done # ; paseo run fake",
+      ].join('\n') }),
+      reply(20, 'chain', [
+        'Created At: 2026-11-24T19:44:50Z',
+        'Completed At: 2026-11-24T19:44:53Z',
+        'Command exited with code 0.',
+        '',
+        'Command output:',
+        '{"other":"shell output"}',
+        '{',
+        '  "agentId": "ext:paseo:worker-b",',
+        '  "status": "completed",',
+        '  "title": "Worker B"',
+        '}',
+        '{"agentId":"paseo-a","status":"running","title":"m1a-claude-adapter"}[exit code: 0]',
+      ].join('\n')),
+      paseoMessage(25, 'paseo-a', 'Review result'),
+      paseoMessage(26, 'paseo-a', 'Completed', 'finished'),
+      call(30, 'pending', 'bash', { command: 'paseo run --title "Pending D" "Review D"' }),
+      call(31, 'repeat', 'bash', { command: 'paseo run --title "Worker B" "Review again"' }),
+      reply(32, 'repeat', '{"agentId":"\\"ext:paseo:worker-b\\"","status":"completed"}'),
+      event('subagent/catalog', 11, { childId: 'ext:claude:worker-a', childCreatedAt: 11, dispatchedAt: 11, mode: 'external', label: '"m1a-claude-adapter"' }),
+      event('subagent/catalog', 12, { childId: '"ext:paseo:worker-b"', childCreatedAt: 12, dispatchedAt: 12, mode: 'external', label: 'Different title' }),
+      event('subagent/catalog', 23, { childId: 'ext:codex:worker-c', childCreatedAt: 23, dispatchedAt: 23, mode: 'external', label: 'Waiting C' }),
+      event('subagent/catalog', 31, { childId: 'ext:codex:worker-d', childCreatedAt: 31, dispatchedAt: 31, mode: 'external', label: 'Pending D' }),
+    ))
+    expect(result.branchCount).toBe(4)
+    expect(result.branches).toMatchObject([
+      { childId: 'ext:claude:worker-a', label: 'm1a-claude-adapter', callId: 'chain', status: 'completed', finishedAt: 26 },
+      { childId: 'ext:paseo:worker-b', label: 'Worker B', callId: 'chain', status: 'completed', finishedAt: 20 },
+      { childId: 'ext:codex:worker-c', label: 'Waiting C', callId: 'chain', status: 'pending' },
+      { childId: 'ext:codex:worker-d', label: 'Pending D', callId: 'pending', status: 'pending' },
+    ])
+  })
+
+  it('keeps separate children when the same Paseo title is reused after a delayed catalog', () => {
+    const result = analyzeDelegation(trace(
+      call(10, 'first', 'bash', { command: 'paseo run --no-wait --title "Reviewer" "Review the first patch"' }),
+      reply(11, 'first', 'started background job first'),
+      call(20, 'second', 'bash', { command: 'paseo run --no-wait --title "Reviewer" "Review the second patch"' }),
+      reply(21, 'second', 'started background job second'),
+      event('subagent/catalog', 12, { childId: 'ext:codex:one', childCreatedAt: 12, dispatchedAt: 12, mode: 'external', label: 'Reviewer' }),
+      event('subagent/catalog', 22, { childId: 'ext:codex:two', childCreatedAt: 22, dispatchedAt: 22, mode: 'external', label: 'Reviewer' }),
+    ))
+    expect(result.branches).toMatchObject([
+      { childId: 'ext:codex:one', callId: 'first' },
+      { childId: 'ext:codex:two', callId: 'second' },
+    ])
+  })
+
+  it('attributes chained Paseo sends and launches to their own replies', () => {
+    const result = analyzeDelegation(trace(
+      call(1, 'start', 'bash', { command: 'paseo run "Review changes"' }),
+      reply(2, 'start', '{"agentId":"reviewer","status":"completed"}'),
+      assistant(3, 'I reviewed the result'),
+      call(4, 'chain', 'bash', { command: 'paseo send reviewer "Fix the first issue" && paseo run --title "Builder" "Build the change"' }),
+      reply(8, 'chain', '{"agentId":"reviewer","status":"completed"}\n{"agentId":"builder","status":"completed","title":"Builder"}'),
+      assistant(9, 'I verified the result'),
+    ))
+    expect(result.branches).toMatchObject([
+      { childId: 'ext:paseo:reviewer', status: 'completed', finishedAt: 2 },
+      { childId: 'ext:paseo:builder', status: 'completed', finishedAt: 8 },
+    ])
+    expect(result.reviewLoops).toEqual([
+      { childId: 'ext:paseo:reviewer', dispatchSeq: 0, reviewSeq: 2, fixSeq: 3, returnSeq: 4, fixMs: 4, recheckSeq: 5, marginalMs: 5 },
+    ])
+  })
+
   it('uses legacy team lifecycle, task ownership, and mailbox evidence without fabricating output', () => {
     const result = analyzeDelegation(trace(
       event('team/member', 10, { teamId: 'lead', member: { id: 'worker', name: 'builder', phase: 'provisioning' } }),

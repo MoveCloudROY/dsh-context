@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { readHeads, useSessionsSnapshot, type AgentHeads } from './agentHeads'
 import type { AgentForest, AgentSelfStats } from './agentTree'
 import { agentForestOf, sessionTitlesOf, sessionsFaceOf } from './agentTree'
-import { detailBytes, FleetDetailCache, type FleetBatch } from './fleetDetail'
+import { detailBytes, fleetFamilySnapshotOf, FleetDetailCache, type FleetBatch } from './fleetDetail'
 import { lruTrim } from './boundedCache'
 import { teamOf, type FleetTeam } from './fleetTeam'
 import { retentionOf } from './retention'
@@ -63,38 +63,6 @@ function headNeedsRefresh(head: ContextTimeline): boolean {
   return head.costRead === undefined || !head.costRead.ready
 }
 
-function externalSnapshotOf(
-  native: unknown,
-  current: FleetFamilyRow,
-  summary: FleetSummary | undefined,
-): { byId: Record<string, unknown> } {
-  const byId = asRecord(asRecord(native)?.byId)
-  const rows = new Map<string, FleetFamilyRow>()
-  for (const row of summary?.family ?? []) rows.set(row.id, row)
-  if (summary !== undefined) {
-    for (const member of summary.members) {
-      if (rows.has(member.id) || member.id === current.id) continue
-      rows.set(member.id, {
-        id: member.id,
-        title: member.label ?? member.name,
-        updatedAt: member.createdAt ?? 0,
-        parentId: summary.rootId,
-      })
-    }
-  }
-  rows.set(current.id, { ...rows.get(current.id), ...current })
-  return {
-    byId: Object.fromEntries([...rows.values()].map(({ id, title, updatedAt, parentId }) => [
-      id, {
-        title,
-        updatedAt,
-        ...asRecord(byId?.[id]),
-        ...(parentId === undefined ? {} : { parentId, origin: 'subagent' }),
-      },
-    ])),
-  }
-}
-
 export function useFleetModel(
   ctx: ClientCtx,
   heads: AgentHeads,
@@ -108,7 +76,7 @@ export function useFleetModel(
   const face = useMemo(() => (active ? sessionsFaceOf(ctx) : null), [ctx, active])
   const nativeSnapshot = useSessionsSnapshot(face, coalesceMs)
   const snapshot = useMemo(
-    () => externalRow === undefined ? nativeSnapshot : externalSnapshotOf(nativeSnapshot, externalRow, summary),
+    () => externalRow === undefined ? nativeSnapshot : fleetFamilySnapshotOf(summary, externalRow, nativeSnapshot),
     [nativeSnapshot, externalRow, summary],
   )
 

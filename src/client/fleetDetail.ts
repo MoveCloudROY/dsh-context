@@ -270,12 +270,48 @@ export function makeFleetSummaryFetcher(
   signal?: AbortSignal,
 ): (() => Promise<FleetSummary | null>) | undefined {
   if (sessionId === '') return undefined
-  return () => postRoute(
+  return () => readFleetSummary(sessionId, signal)
+}
+
+export function readFleetSummary(sessionId: string, signal?: AbortSignal): Promise<FleetSummary | null> {
+  return postRoute(
     FLEET_ROUTE,
     { sessionId, summary: true },
     fleetSummaryOf,
     { label: 'fleet-summary', ...(signal === undefined ? {} : { signal }) },
   )
+}
+
+export function fleetFamilySnapshotOf(
+  summary: FleetSummary | undefined,
+  current?: FleetFamilyRow,
+  native?: unknown,
+): { byId: Record<string, unknown> } {
+  const byId = asRecord(asRecord(native)?.byId)
+  const rows = new Map<string, FleetFamilyRow>()
+  for (const row of summary?.family ?? []) rows.set(row.id, row)
+  if (summary !== undefined) {
+    for (const member of summary.members) {
+      if (rows.has(member.id) || member.id === current?.id) continue
+      rows.set(member.id, {
+        id: member.id,
+        title: member.label ?? member.name,
+        updatedAt: member.createdAt ?? 0,
+        parentId: summary.rootId,
+      })
+    }
+  }
+  if (current !== undefined) rows.set(current.id, { ...rows.get(current.id), ...current })
+  return {
+    byId: Object.fromEntries([...rows.values()].map(({ id, title, updatedAt, parentId }) => [
+      id, {
+        title,
+        updatedAt,
+        ...asRecord(byId?.[id]),
+        ...(parentId === undefined ? {} : { parentId, origin: 'subagent' }),
+      },
+    ])),
+  }
 }
 
 export function makeFleetBatchFetcher(

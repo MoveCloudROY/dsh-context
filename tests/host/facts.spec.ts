@@ -480,6 +480,45 @@ describe('cold sessions', () => {
     assert.equal(disposed(), true)
   })
 
+  test('serves full external token usage across providers, models and pricing periods', async () => {
+    const events = [
+      header(0, { model: 'deepseek-v4-flash', provider: 'deepseek' }),
+      assistantMessage(1, {
+        turn: 1, step: 0, time: Date.parse('2026-11-30T02:00:00Z'),
+        usage: { inputTokens: 3, outputTokens: 1, cacheReadTokens: 10 },
+      }),
+      assistantMessage(2, {
+        turn: 1, step: 1, time: Date.parse('2026-11-30T16:00:00Z'),
+        usage: { inputTokens: 4, outputTokens: 2, cacheWriteTokens: 9 },
+      }),
+      header(3, { model: 'deepseek-v4-pro', provider: 'deepseek', reason: 'change' }),
+      assistantMessage(4, { turn: 1, step: 2, usage: { inputTokens: 2, outputTokens: 5 } }),
+      header(5, { model: 'gemini', provider: 'google', reason: 'change' }),
+      assistantMessage(6, { turn: 1, step: 3, usage: { inputTokens: 7, outputTokens: 6, cacheReadTokens: 2 } }),
+    ]
+    let nativeReads = 0
+    const cache = { cachedSnapshot: () => { nativeReads++ } }
+    const { fake } = coldCtx({ events, revision: 'r1', header: { id: 'fixture' }, cache })
+    watchFactsChannel(fake.ctx, BOUNDS, { coldReads: OPEN_GATE })
+    for (const source of ['claude', 'codex', 'antigravity']) {
+      const sessionId = 'ext:' + source + ':fixture'
+      const body = await call(fake.captured, { sessionId, parts: ['series', 'stats'], window: { requestsTail: 1 } })
+      const value = body.value as { live: boolean; parts: { series: unknown[]; stats: unknown } }
+      assert.equal(value.live, false)
+      assert.equal(value.parts.series.length, 1)
+      assert.deepEqual(value.parts.stats, {
+        tokenUsage: { uncachedInputTokens: 16, outputTokens: 14, cacheReadTokens: 12, cacheWriteTokens: 9 },
+      })
+      const head = (await call(fake.captured, { sessionId, parts: ['head'] })).value as { parts: Record<string, unknown> }
+      assert.deepEqual(Object.keys(head.parts), ['head'])
+    }
+    const stub = coldCtx({ events: [], revision: 'r1', cache })
+    watchFactsChannel(stub.fake.ctx, BOUNDS, { coldReads: OPEN_GATE })
+    const body = await call(stub.fake.captured, { sessionId: 'ext:paseo:fixture', parts: ['stats'] })
+    assert.deepEqual((body.value as { parts: unknown }).parts, {})
+    assert.equal(nativeReads, 0)
+  })
+
   test('rejects a non-array cold log without a revision', async () => {
     const { fake } = coldCtx({ events: { not: 'events' } })
     watchFactsChannel(fake.ctx, BOUNDS, { coldReads: OPEN_GATE })

@@ -843,6 +843,7 @@ export const DICT_DE = {
   'analysis.cotUnavailable': 'Für diese Sitzung liegt keine beobachtbare Denkspur vor.',
   'analysis.jump': 'Zum Schritt',
   'analysis.findings': 'Befunde',
+  'analysis.findingStep': 'Schritt #{n}',
   'analysis.loading': 'Analyse wird geladen',
   'analysis.loadFailed': 'Analyse konnte nicht geladen werden.',
   'analysis.empty': 'Keine Analysedaten verfügbar.',

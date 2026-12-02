@@ -83,7 +83,7 @@ type Outcome = Point & { failed: boolean; terminal: boolean; output?: number; to
 type Branch = Dispatch & { callId?: string; result?: Outcome; ackAt?: number; synchronous?: true; aliases: string[]; fixes: Fix[] }
 type Launch = Dispatch & { callId: string; async: boolean; requestedName?: string; result?: Reply }
 type Fix = Point & { target: string; synchronous: boolean; result?: Reply }
-type Reply = Point & { text: string; failed: boolean }
+type Reply = Point & { text: string; failed: boolean; unmatched?: true }
 type ChildRun = { lastTime?: number; result?: Outcome; brief?: number; tokens?: number; output?: number }
 
 const BRANCH_LIMIT = 256
@@ -101,6 +101,7 @@ const REVIEW_COMMANDS = [
 const SHELL_TOOLS = new Set(['bash', 'Bash', 'pwsh', 'exec_command'])
 const READ_SHELL = /^(cat|head|tail|sed)\s+(.+)$/su
 const SHELL_WORDS = /(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\|;&<>])+/gu
+const SHELL_CHAIN = new RegExp('#[^\\r\\n]*|' + SHELL_WORDS.source + '|[<>]&|&>|&&|[;&\\r\\n]', 'gu')
 const PASEO_VALUE_OPTIONS = new Set([
   '--title', '--provider', '--model', '--thinking', '--mode', '--new-workspace', '--worktree-mode', '--worktree-slug',
   '--new-branch', '--base', '--branch', '--pr-number', '--forge', '--workspace', '--image', '--cwd', '--env', '--label',
@@ -148,7 +149,7 @@ function textTokens(text: string): number {
 function shellOf(name: string, args: Fields | null): string {
   if (!SHELL_TOOLS.has(name)) return ''
   const command = stringOf(args?.command) ?? stringOf(args?.cmd) ?? ''
-  return command.trim().replace(/^cd\s+(?:'[^']*'|"[^"]*"|[^\s;&]+)\s*&&\s*/u, '')
+  return command.replace(/\\\r?\n/gu, ' ').trim().replace(/^cd\s+(?:'[^']*'|"[^"]*"|[^\s;&]+)\s*&&\s*/u, '')
 }
 
 function unquote(word: string): string {
@@ -168,7 +169,7 @@ function paseoOf(command: string): PaseoCall | undefined {
   let cursor = 0
   for (let index = 0; index < words.length; index++) {
     const match = words[index]
-    if (/[|;&<>#]/u.test(tail.slice(cursor, match.index)) || match[0].startsWith('#')) break
+    if (/[|;&<>#\r\n]/u.test(tail.slice(cursor, match.index)) || match[0].startsWith('#')) break
     cursor = match.index + match[0].length
     const word = unquote(match[0])
     if (flags && word === '--') {
@@ -199,8 +200,21 @@ function paseoOf(command: string): PaseoCall | undefined {
     value,
     text: action === 'run' ? value : options.get('--prompt') ?? positional.at(1) ?? '',
     async: options.has('--no-wait'),
-    ...(title === undefined ? {} : { title }),
+    ...(title === undefined ? {} : { title: unquote(title) }),
   }
+}
+
+function* paseoCallsOf(shell: string): Generator<PaseoCall> {
+  if (!shell.includes('paseo')) return
+  let start = 0
+  for (const { 0: token, index } of shell.matchAll(SHELL_CHAIN)) {
+    if (token !== '&&' && token !== ';' && token !== '&' && token !== '\n' && token !== '\r') continue
+    const call = paseoOf(shell.slice(start, index).trimStart())
+    if (call !== undefined) yield { ...call, async: call.async || token === '&' }
+    start = index + token.length
+  }
+  const call = paseoOf(shell.slice(start).trimStart())
+  if (call !== undefined) yield call
 }
 
 function readPaths(name: string, args: Fields | null, shell = shellOf(name, args)): string[] {
@@ -247,7 +261,13 @@ function catalogOf(event: Event): Catalog | undefined {
   const dispatchedAt = integerOf(data.dispatchedAt)
   const name = stringOf(data.name) ?? label
   const source = mode === 'external' && dispatchedAt !== undefined ? 'paseo' : parseExternalSessionId(id)?.source ?? 'dsh'
-  return { id, seq, time: dispatchedAt ?? createdAt, source, ...(name === undefined ? {} : { label: name }) }
+  return {
+    id: source === 'paseo' ? unquote(id) : id,
+    seq,
+    time: dispatchedAt ?? createdAt,
+    source,
+    ...(name === undefined ? {} : { label: source === 'paseo' ? unquote(name) : name }),
+  }
 }
 
 function launchOf(point: Point, callId: string, name: string, args: Fields | null, paseo: PaseoCall | undefined): Launch | undefined {
@@ -360,8 +380,9 @@ function remember<T>(pending: Map<string, T>, id: string, value: T): void {
 }
 
 function collect(events: readonly unknown[], inherited: number) {
-  const launches = new Map<string, Launch>()
-  const fixes = new Map<string | number, Fix>()
+  const dispatches = new Map<string, (Launch | Fix)[]>()
+  const launches: Launch[] = []
+  const fixes: Fix[] = []
   const catalogs = new Map<string, Catalog>()
   const returns = new Map<string, Outcome[]>()
   const jobs = new Map<string, Outcome>()
@@ -381,12 +402,17 @@ function collect(events: readonly unknown[], inherited: number) {
   function toolOf(point: Point, id: string, name: string, data: Fields): Tool {
     const args = commandArgsRecordOf(data.arguments)
     const shell = shellOf(name, args)
-    if (point.seq >= inherited) {
-      const paseo = paseoOf(shell)
-      const launch = launches.get(id) ?? launchOf(point, id, name, args, paseo)
-      const fix = fixes.get(id) ?? fixOf(point, name, args, paseo)
-      if (launch !== undefined) launches.set(id, launch)
-      if (fix !== undefined) fixes.set(id, fix)
+    if (point.seq >= inherited && !dispatches.has(id)) {
+      const calls = [...paseoCallsOf(shell)]
+      const actions: (Launch | Fix)[] = []
+      for (const paseo of calls.length === 0 ? [undefined] : calls) {
+        const action = launchOf(point, id, name, args, paseo) ?? fixOf(point, name, args, paseo)
+        if (action === undefined) continue
+        actions.push(action)
+        if ('source' in action) launches.push(action)
+        else fixes.push(action)
+      }
+      if (actions.length > 0) dispatches.set(id, actions)
     }
     return {
       point,
@@ -420,23 +446,20 @@ function collect(events: readonly unknown[], inherited: number) {
       if (type === 'tool/ptc-dispatch') markTransport(data)
       const name = type === 'tool/ptc-dispatch' ? stringOf(data.name) : undefined
       const call = pending.get(id) ?? (name === undefined ? undefined : toolOf(point, id, name, data))
-      const launch = launches.get(id)
-      const fix = fixes.get(id)
-      const started = call?.point ?? launch ?? fix
+      const actions = dispatches.get(id)
+      const started = call?.point ?? actions?.[0]
       if (started === undefined) return
       const text = textOf(message?.content ?? data.content)
       const failed = isFailure(text, message?.isError === true || (type === 'tool/ptc-dispatch' && data.isError === true))
       pending.delete(id)
       if (!failed && call !== undefined) for (const path of call.paths) if (!reads.has(path)) reads.set(path, point)
       if (!own || started.seq < inherited) return
-      const reply = { ...point, text, failed }
-      if (launch !== undefined) launch.result = reply
-      if (fix !== undefined) fix.result = reply
+      if (actions !== undefined) recordReplies(actions, { ...point, text, failed })
       if (call === undefined) return
       if (call.review) reviews.push(point)
       const window = { start: call.point.time, end: time }
       if (call.wait && !failed) waits.push(window)
-      else if (launch === undefined && fix === undefined && call.transport !== true) work.push(window)
+      else if (actions === undefined && call.transport !== true) work.push(window)
       return
     }
     if (!own) return
@@ -478,7 +501,7 @@ function collect(events: readonly unknown[], inherited: number) {
       if (sender === undefined || target === undefined) return
       const text = textOf(message?.content)
       if (target === data.teamId) addReturn(sender, { ...point, failed: false, terminal: false, output: textTokens(text) })
-      if (sender === data.teamId && FIX_TEXT.test(text)) fixes.set(seq, { ...point, target, synchronous: false })
+      if (sender === data.teamId && FIX_TEXT.test(text)) fixes.push({ ...point, target, synchronous: false })
     } else if (type === 'user/message' || type === 'developer/message') {
       const returned = returnedOf(event)
       if (returned !== undefined) addReturn(returned.id, returned.result)
@@ -489,16 +512,39 @@ function collect(events: readonly unknown[], inherited: number) {
       if (id !== undefined) jobs.set(id, { seq, time: integerOf(data.finishedAt) ?? time, failed: data.status !== 'completed', terminal: true })
     }
   })
-  return { launches: launches.values(), fixes: fixes.values(), catalogs, returns, jobs, reads, waits, work, reviews }
+  return { launches, fixes, catalogs, returns, jobs, reads, waits, work, reviews }
 }
 
 type Parent = ReturnType<typeof collect> & { intervals: Interval[] }
 
+function paseoText(raw: string): string {
+  return raw.trim().replace(/^Chunk ID:[^]*?\n(?:Final output|Output):\s*/u, '')
+    .replace(/^(?:(?:Created|Completed) At: [^\r\n]+\r?\n)+/u, '')
+    .replace(/^Command exited with code \d+\.\s+Command output:\s*/u, '')
+    .replace(/\[exit code: \d+\]\s*$/u, '').trim()
+}
+
 function paseoResult(raw: string): Fields | null {
-  const text = raw.trim().replace(/^Chunk ID:[^]*?\n(?:Final output|Output):\s*/u, '')
-    .replace(/\n\[exit code: \d+\]\s*$/u, '').trim()
+  const text = paseoText(raw)
   const row = /^(\S+)[ \t]{2,}(created|running|completed|permission|timeout|error)(?=[ \t]|$)/mu.exec(text)
   return parseCallArgs(text) ?? (row === null ? null : { agentId: row[1], status: row[2] })
+}
+
+function recordReplies(actions: readonly (Launch | Fix)[], reply: Reply): void {
+  if (actions.length === 1) {
+    actions[0].result = reply
+    return
+  }
+  const responses = [...paseoText(reply.text).matchAll(/^\{(?:[^\r\n]*\}|\r?\n[^]*?^\})[ \t]*\r?$/gmu)].flatMap(([text]) => {
+    const data = paseoResult(text)
+    const id = stringOf(data?.agentId)
+    return id === undefined ? [] : [{ text, id: knownId('paseo', unquote(id)), title: unquote(stringOf(data?.title) ?? '') }]
+  })
+  for (const action of actions) {
+    const matches = responses.filter(({ id, title }) => 'source' in action ? title === action.label : id === action.target)
+    action.result = matches.length === 1 ? { ...reply, text: matches[0].text, failed: false }
+      : { ...reply, text: '', failed: false, unmatched: true }
+  }
 }
 
 function identitiesOf(launch: Launch, text: string): string[] {
@@ -518,12 +564,12 @@ function identitiesOf(launch: Launch, text: string): string[] {
     : launch.source === 'paseo' ? stringOf(paseo?.agentId)
       ?? /^\s*(?:Agent ID:\s*|Created agent\s+)([\w.-]+)\b/mu.exec(text)?.[1]
       : /^started subagent\s+(\S+)\s*$/u.exec(text.trim())?.[1]
-  return id === undefined ? [] : [knownId(launch.source, id)]
+  return id === undefined ? [] : [knownId(launch.source, launch.source === 'paseo' ? unquote(id) : id)]
 }
 
 function launchOutcome(launch: Launch): Outcome | undefined {
   const result = launch.result
-  if (result === undefined) return
+  if (result === undefined || result.unmatched === true) return
   const text = result.text.trim()
   if (result.failed) return { seq: result.seq, time: result.time, failed: true, terminal: true }
   if (launch.async || /^started (?:background )?subagent\b/u.test(text) || /^Async agent launched\b/u.test(text)
@@ -566,11 +612,24 @@ function nextCatalog([rows, skips]: CatalogGroup, start: number, claimed: Readon
   return next
 }
 
+function nextPaseoLaunches(launches: readonly Launch[]): Map<Launch, number> {
+  const next = new Map<Launch, number>()
+  const last = new Map<string, Launch>()
+  for (const launch of launches) {
+    if (launch.source !== 'paseo' || launch.label === undefined) continue
+    const previous = last.get(launch.label)
+    if (previous !== undefined) next.set(previous, launch.time)
+    last.set(launch.label, launch)
+  }
+  return next
+}
+
 function branchesOf(parent: Parent): Branch[] {
   const { catalogs, launches } = parent
   const branches: Branch[] = []
   const claimed = new Set<string>()
   const groups = catalogGroups(catalogs.values())
+  const nextLaunches = nextPaseoLaunches(launches)
   for (const launch of launches) {
     const text = launch.result?.text ?? ''
     const ids = launch.result?.failed === true ? [] : identitiesOf(launch, text)
@@ -579,27 +638,31 @@ function branchesOf(parent: Parent): Branch[] {
     const job = parent.jobs.get(launch.callId) ?? (backgroundJob === undefined ? undefined : parent.jobs.get(backgroundJob))
     const outcome = result ?? job
     const end = launch.result?.time
+    const namedPaseo = launch.source === 'paseo' && launch.label !== undefined
+    const replyTime = end ?? -Infinity
     const list: (string | undefined)[] = ids.length === 0 ? [undefined] : ids
     for (const alias of list) {
       const direct = alias === undefined ? undefined : catalogs.get(alias)
       let match = direct
-      if (match === undefined && end !== undefined && (launch.result?.failed !== true || launch.requestedName !== undefined)) {
+      if (match === undefined && (namedPaseo || end !== undefined)
+        && (launch.result?.failed !== true || launch.requestedName !== undefined)) {
         const name = launch.requestedName ?? (launch.source === 'dsh' ? alias : launch.label)
         const group = groups.get(name === undefined ? launch.source : `${launch.source}:${name}`)
         if (group !== undefined) {
           const [rows] = group
           const index = nextCatalog(group, timeIndex(rows, launch.time), claimed)
           const first = rows.at(index)
-          if (first !== undefined && first.time <= end) {
+          if (first !== undefined) {
+            const limit = namedPaseo && first.time > replyTime ? (nextLaunches.get(launch) ?? Infinity) - 1 : replyTime
             const second = rows.at(nextCatalog(group, index + 1, claimed))
-            if (second === undefined || second.time > end) match = first
+            if (first.time <= limit && (second === undefined || second.time > limit)) match = first
           }
         }
       }
       const id = match?.id ?? (launch.source === 'dsh' ? undefined : alias)
-      if (match?.id !== undefined) {
-        if (claimed.has(match.id)) continue
-        claimed.add(match.id)
+      if (id !== undefined && (match !== undefined || launch.source === 'paseo')) {
+        if (claimed.has(id)) continue
+        claimed.add(id)
       }
       const label = launch.label ?? match?.label
       const brief = launch.brief ?? match?.brief
@@ -892,7 +955,7 @@ export function analyzeDelegation(events: readonly unknown[], options: Delegatio
 
   for (const fix of parent.fixes) {
     const resolved = fix.synchronous ? stringOf(paseoResult(fix.result?.text ?? '')?.agentId) : undefined
-    const branch = aliases.get(resolved === undefined ? fix.target : knownId('paseo', resolved))
+    const branch = aliases.get(resolved === undefined ? fix.target : knownId('paseo', unquote(resolved)))
     if (branch == null || fix.time < branch.time || fix.result?.failed === true) continue
     branch.fixes.push(fix)
   }

@@ -3,9 +3,11 @@ import type {
   ContextTimeline, CostPriceFace, CostPriceMiss, SessionCostRead,
   SessionCostUsage, TimelineCounts,
 } from '../../shared/types'
+import { isExternalSessionId } from '../../shared/external'
 import { billedTokensOf, formatCost, formatPriceRate, mergeCostUsage, toCurrency, type CostCurrency } from '../cost'
 import { sessionsFaceOf, subagentCostFoldOf } from '../agentTree'
 import { readHeads, useSessionsSnapshot } from '../agentHeads'
+import { fleetFamilySnapshotOf, readFleetSummary } from '../fleetDetail'
 import { subscribeInvalidations } from '../invalidation'
 import type { AgentHeads } from '../agentHeads'
 import type { Translate } from '../i18n'
@@ -62,31 +64,56 @@ export interface SubagentStats {
   costRead: SessionCostRead | null
 }
 
+const EMPTY_HEADS: ReadonlyMap<string, ContextTimeline> = new Map()
+
 export function makeSubagentCost(
   ctx: ClientCtx,
   heads: AgentHeads,
 ): (sessionId: string | undefined) => SubagentStats {
   return function useSubagentCost(sessionId: string | undefined): SubagentStats {
+    const externalId = isExternalSessionId(sessionId) ? sessionId : undefined
     const face = useMemo(() => sessionsFaceOf(ctx), [])
-    const snapshot = useSessionsSnapshot(face, 250)
-    const [landed, setLanded] = useState<ReadonlyMap<string, ContextTimeline>>(new Map())
+    const nativeSnapshot = useSessionsSnapshot(externalId === undefined ? face : null, 250)
+    const [externalFamily, setExternalFamily] = useState<{ id: string; snapshot: ReturnType<typeof fleetFamilySnapshotOf> } | null>(null)
+    const [nativeHeads, setNativeHeads] = useState(EMPTY_HEADS)
+    const [externalHeads, setExternalHeads] = useState(EMPTY_HEADS)
+    const snapshot = externalId === undefined
+      ? nativeSnapshot
+      : externalFamily?.id === externalId ? externalFamily.snapshot : null
+    const landed = externalId === undefined ? nativeHeads : externalHeads
+    const setLanded = externalId === undefined ? setNativeHeads : setExternalHeads
+    useEffect(() => {
+      setExternalFamily(null)
+      setExternalHeads(EMPTY_HEADS)
+      if (externalId === undefined) return
+      const controller = new AbortController()
+      void readFleetSummary(externalId, controller.signal).then((summary) => {
+        if (controller.signal.aborted || summary === null) return
+        setExternalFamily({ id: externalId, snapshot: fleetFamilySnapshotOf(summary) })
+      }).catch(() => {})
+      return () => { controller.abort() }
+    }, [externalId])
     const fold = useMemo(
       () => subagentCostFoldOf(snapshot, sessionId, landed),
       [snapshot, sessionId, landed],
     )
     useEffect(() => subscribeInvalidations((event) => {
       if (event.kind !== 'pricing') return
-      setLanded((prev) => {
+      const dropUnready = (prev: ReadonlyMap<string, ContextTimeline>): ReadonlyMap<string, ContextTimeline> => {
         for (const head of prev.values()) {
-          if (head.costRead?.ready !== true) return new Map()
+          if (head.costRead?.ready !== true) return EMPTY_HEADS
         }
         return prev
-      })
+      }
+      setNativeHeads(dropUnready)
+      setExternalHeads(dropUnready)
     }), [])
     useEffect(() => {
       const cold = fold.cold
       if (cold.length === 0) return
+      let disposed = false
       const land = (head: ContextTimeline | null | undefined, id: string): void => {
+        if (externalId !== undefined && disposed) return
         /* v8 ignore next 1 */
         if (head !== null && head !== undefined) setLanded(prev => prev.get(id) === head ? prev : new Map(prev).set(id, head))
       }
@@ -94,11 +121,12 @@ export function makeSubagentCost(
         void readHeads(heads, cold).then((reads) => {
           for (const id of cold) land(reads.get(id), id)
         }).catch(() => {})
-        return
+      } else {
+        const [only] = cold
+        void heads.headOf(only).then((head) => { land(head, only) }).catch(() => {})
       }
-      const [only] = cold
-      void heads.headOf(only).then((head) => { land(head, only) }).catch(() => {})
-    }, [fold, heads])
+      return () => { disposed = true }
+    }, [externalId, fold, heads, setLanded])
     return { usage: fold.usage, count: fold.count, costRead: fold.costRead }
   }
 }

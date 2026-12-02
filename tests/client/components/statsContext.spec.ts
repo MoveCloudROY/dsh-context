@@ -10,62 +10,19 @@ import { DICT_EN } from '../../../src/client/i18n'
 import { nameColorOf } from '../../../src/client/nameColor'
 import { makeAgentHeads } from '../../../src/client/agentHeads'
 import { invalidate, resetInvalidations } from '../../../src/client/invalidation'
-import type { ContextTimeline, CostPriceFace, SessionCostRead, SessionCostUsage } from '../../../src/shared/types'
+import type { SessionCostRead, SessionCostUsage } from '../../../src/shared/types'
 import { TestClientCtx, asClientCtx } from '../helpers/harness'
 import { click, flush, makeKit, mount, query, queryAll, text } from '../helpers/kit'
+import {
+  COST, FACE_FLASH, FACE_GLM, FakeSessions, NO_COUNTS, NO_FILES, OWN_READ, SUB_READ,
+  chipsOf, costCellsOf, costTipOf, deferred, head, makeSeat, visibleChipsOf,
+} from './statsContextHarness'
 
 const kit = makeKit()
 const kitZh = makeKit('zh')
 const NO_SUB = (): SubagentStats => ({ usage: null, count: 0, costRead: null })
 const StatsContext = makeStatsContext(kit, NO_SUB)
 const StatsContextZh = makeStatsContext(kitZh, NO_SUB)
-
-const COST: SessionCostUsage = {
-  'deepseek-official': { 'deepseek-v4-flash': { peak: { uncached: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0 } } },
-}
-
-const FACE_FLASH: CostPriceFace = {
-  provider: 'deepseek',
-  model: 'deepseek-v4-flash',
-  rate: { hit: 0.003, miss: 0.15, write: 0.15, out: 0.6 },
-  via: 'direct',
-  confidence: 'high',
-}
-
-const FACE_GLM: CostPriceFace = {
-  provider: 'zhipuai',
-  model: 'glm-5.3-flash',
-  rate: { hit: 0.015, miss: 0.075, write: 0, out: 0.25 },
-  via: 'direct',
-  confidence: 'high',
-}
-
-const OWN_READ: SessionCostRead = { usd: 0.3, ready: true, faces: [FACE_FLASH] }
-
-const SUB_READ: SessionCostRead = { usd: 0.15, ready: true, faces: [FACE_GLM] }
-
-const NO_FILES = { reads: 0, writes: 0, searches: 0, images: 0 }
-const NO_COUNTS = { turns: 0, steps: 0, injects: 0, compactions: 0, prunes: 0 }
-
-function visibleChipsOf(row: HTMLElement): HTMLElement[] {
-  return queryAll(row, '.lc-ledger-chip').filter(el => el.closest('.lc-ledger-gauge') === null)
-}
-
-function chipsOf(row: HTMLElement): string[] {
-  return visibleChipsOf(row)
-    .map(el => (el.querySelector('.lc-ledger-chip-label')?.textContent ?? '') + (el.querySelector('b')?.textContent ?? ''))
-}
-
-function costCellsOf(container: HTMLElement): string[] {
-  return queryAll(container, '.lc-ledger-team .lc-strip-cell').map(el =>
-    (el.querySelector('i')?.textContent ?? '') + (el.querySelector('.lc-strip-pair')?.textContent ?? ''),
-  )
-}
-
-function costTipOf(container: HTMLElement, scope: 'team' | 'own' | 'sub'): string {
-  const index = scope === 'team' ? 0 : scope === 'own' ? 1 : 2
-  return text(queryAll(container, '.lc-ledger-team .lc-stat-tip')[index])
-}
 
 describe('StatsContext', () => {
   function stubWidths(chipWidth: number, moreWidth: number, rowWidth: number): () => void {
@@ -84,15 +41,16 @@ describe('StatsContext', () => {
   type StatsProps = Parameters<typeof StatsContext>[0]
 
   test('each lane folds its chip tail at the measured width and spells out every chip when wide', async () => {
+    const onMore = vi.fn()
     const lanes: { selector: string; props: Partial<StatsProps>; cases: (readonly [number, string[]])[] }[] = [
       {
         selector: '.lc-ledger-out-chips',
-        props: { tools: [['read', 8], ['bash', 3], ['grep', 2]] },
+        props: { tools: [['read', 8], ['bash', 3], ['grep', 2]], onToolMore: onMore },
         cases: [[260, ['read8', 'bash3', '+1 more']], [320, ['read8', 'bash3', 'grep2']], [900, ['read8', 'bash3', 'grep2']]],
       },
       {
         selector: '.lc-ledger-in-body2',
-        props: { commands: { runs: 9, top: [['python3', 3], ['git', 2], ['grep', 2], ['node', 1], ['npm', 1]] } },
+        props: { commands: { runs: 9, top: [['python3', 3], ['git', 2], ['grep', 2], ['node', 1], ['npm', 1]] }, onCommandMore: onMore },
         cases: [[260, ['python33', 'git2', '+3 more']], [900, ['python33', 'git2', 'grep2', 'node1', 'npm1']]],
       },
     ]
@@ -102,13 +60,16 @@ describe('StatsContext', () => {
         try {
           const m = await mount(h(StatsContext, { counts: NO_COUNTS, files: NO_FILES, tools: [], locale: 'en', ...lane.props }))
           await flush()
-          assert.deepEqual(chipsOf(query(m.container, lane.selector)), expected)
+          const row = query(m.container, lane.selector)
+          assert.deepEqual(chipsOf(row), expected)
+          if (rowWidth === 260) await click(query(row, '.lc-ledger-chip-more[role=button]'))
           await m.unmount()
         } finally {
           restore()
         }
       }
     }
+    assert.equal(onMore.mock.calls.length, 2)
   })
 
   test('a changed tally re-fits the row to the same run', async () => {
@@ -646,48 +607,77 @@ describe('StatsContext — the subagent split (injected seat)', () => {
 })
 
 describe('StatsContext — the real subagent-cost seat (makeSubagentCost)', () => {
-  function head(cost?: SessionCostUsage, costRead?: SessionCostRead): ContextTimeline {
-    return {
-      ok: true,
-      contextWindow: 1000,
-      current: { system: 10, tools: 10, user: 80, inject: 0, skill: 0, assistant: 0, tool: 0, total: 100 },
-      requests: [],
-      events: [],
-      nodes: [],
-      droppedNodes: 0,
-      archive: [],
-      ...(cost !== undefined ? { cost } : {}),
-      ...(costRead !== undefined ? { costRead } : {}),
-    }
-  }
-
-  class FakeSessions {
-    private listeners = new Set<() => void>()
-    state: unknown
-    constructor(byId: Record<string, unknown>) {
-      this.state = { byId }
-    }
-    readonly list = {
-      getSnapshot: (): unknown => this.state,
-      subscribe: (fn: () => void): (() => void) => {
-        this.listeners.add(fn)
-        return () => { this.listeners.delete(fn) }
-      },
-    }
-    setState(byId: Record<string, unknown>): void {
-      this.state = { byId }
-      for (const fn of this.listeners) fn()
-    }
-  }
-
-  function makeSeat(byId: Record<string, unknown>): { seat: (sessionId: string | undefined) => SubagentStats; face: FakeSessions } {
-    const face = new FakeSessions(byId)
-    const ctx = new TestClientCtx({ services: { sessions: face } })
-    return { seat: makeSubagentCost(asClientCtx(ctx), makeAgentHeads()), face }
-  }
-
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  const root = 'ext:claude:root'
+  const child = 'ext:codex:child'
+  const grandchild = 'ext:antigravity:grandchild'
+  const sibling = 'ext:paseo:sibling'
+  const member = 'ext:claude:member'
+  const row = (id: string, parentId?: string) => ({ id, parentId, updatedAt: 1 })
+  const summary = { rootId: root, detail: { messages: [] }, members: [{ id: child }, { id: member }] }
+  const family = [row('ancestor'), row(root, 'ancestor'), row(sibling, 'ancestor'), row(child, root), row(grandchild, child)]
+  const reply = (value: unknown) => Response.json({ ok: true, value })
+  const statsProps = { counts: NO_COUNTS, files: NO_FILES, tools: [], locale: 'en' }
+
+  test('external stats bill the full descendant subtree, including members reported outside the family rows', async () => {
+    const read = vi.fn(async (route: string, init: RequestInit) => {
+      if (route.endsWith('/fleet')) return reply({ ...summary, family })
+      const { ids } = JSON.parse(String(init.body)) as { ids: string[] }
+      return reply(Object.fromEntries(ids.map(id => [id, { head: head(COST, OWN_READ) }])))
+    })
+    vi.stubGlobal('fetch', read)
+    const { seat } = makeSeat({ misleading: { parentId: root, origin: 'subagent' } })
+    const Stats = makeStatsContext(kit, seat)
+    const m = await mount(h(Stats, { ...statsProps, sessionId: root, cost: COST, costRead: OWN_READ }))
+    assert.deepEqual(costCellsOf(m.container), ['Fleet?4.0M/$1.20', 'Current Agent?1.0M/$0.30', 'Subagents × 3?3.0M/$0.90'])
+    assert.deepEqual(read.mock.calls.map(([route, init]) => [route.split('/').at(-1), JSON.parse(String(init.body))]), [
+      ['fleet', { sessionId: root, summary: true }], ['heads', { ids: [child, member, grandchild] }],
+    ])
+  })
+
+  test('external summary requests abort on session change and unmount, and late replies are ignored', async () => {
+    const requests: { signal: AbortSignal | null | undefined; response: ReturnType<typeof deferred<Response>> }[] = []
+    vi.stubGlobal('fetch', (_route: string, { signal }: RequestInit) => {
+      const response = deferred<Response>()
+      requests.push({ signal, response })
+      return response.promise
+    })
+    const Stats = makeStatsContext(kit, makeSeat({}).seat)
+    const render = (sessionId: string) => h(Stats, { ...statsProps, sessionId })
+    const m = await mount(render(root))
+    await m.update(render(sibling))
+    assert.equal(requests[0].signal?.aborted, true)
+    await act(async () => { requests[0].response.resolve(reply({ ...summary, family })) })
+    assert.equal(requests.length, 2)
+    assert.equal(costCellsOf(m.container)[2], 'Subagents × 0?—/—')
+    await m.unmount()
+    assert.equal(requests[1].signal?.aborted, true)
+    await act(async () => { requests[1].response.resolve(reply({ ...summary, family })) })
+  })
+
+  test('external stats clear on null or failed summaries and ignore heads from the previous session', async () => {
+    const late = deferred<Response>()
+    const fetch = vi.fn(async (route: string, init: RequestInit) => {
+      if (route.endsWith('/detail')) return late.promise
+      const { sessionId } = JSON.parse(String(init.body)) as { sessionId: string }
+      if (sessionId === root) return reply({ ...summary, members: [], family: [row(root), row(child, root)] })
+      if (sessionId === sibling) return reply(null)
+      throw new Error('offline')
+    })
+    vi.stubGlobal('fetch', fetch)
+    const Stats = makeStatsContext(kit, makeSeat({}).seat)
+    const render = (sessionId: string) => h(Stats, { ...statsProps, sessionId })
+    const m = await mount(render(root))
+    assert.equal(costCellsOf(m.container)[2], 'Subagents × 1?0/—')
+    await m.update(render(sibling))
+    assert.equal(costCellsOf(m.container)[2], 'Subagents × 0?—/—')
+    await act(async () => { late.resolve(reply({ head: head(COST, OWN_READ) })) })
+    await m.update(render(member))
+    assert.equal(costCellsOf(m.container)[2], 'Subagents × 0?—/—')
+    assert.equal(fetch.mock.calls.length, 4)
   })
 
   test('warm rows fold live; cold rows fetch once and land; snapshot ticks never refetch', async () => {
@@ -887,21 +877,6 @@ describe('StatsContext — the real subagent-cost seat (makeSubagentCost)', () =
 
 
 describe('makeSubagentCost — batch head channel', () => {
-  class FakeSessions {
-    private listeners = new Set<() => void>()
-    state: unknown
-    constructor(byId: Record<string, unknown>) {
-      this.state = { byId }
-    }
-    readonly list = {
-      getSnapshot: (): unknown => this.state,
-      subscribe: (fn: () => void): (() => void) => {
-        this.listeners.add(fn)
-        return () => { this.listeners.delete(fn) }
-      },
-    }
-  }
-
   afterEach(() => { vi.unstubAllGlobals() })
 
   function coldChild(id: string): unknown {
@@ -964,18 +939,15 @@ describe('StatsContext chip width cache', () => {
       const entry = PipeRO.all.find(e => e.el === row)
       assert.ok(entry !== undefined, 'the row width observer never attached')
       Object.defineProperty(row, 'clientWidth', { value: 260, configurable: true })
-      entry.fire()
-      await flush()
+      await act(async () => { entry.fire() })
       assert.deepEqual(chipsOf(row), ['read8', 'bash3', '+1 more'], 'the first measured fit folds')
-      entry.fire()
-      await flush()
+      await act(async () => { entry.fire() })
       assert.deepEqual(chipsOf(row), ['read8', 'bash3', '+1 more'], 'an unchanged width keeps the fitted row')
       restore()
       const wider = stubLane(100, 40, 320)
       Object.defineProperty(row, 'clientWidth', { value: 320, configurable: true })
       try {
-        entry.fire()
-        await flush()
+        await act(async () => { entry.fire() })
         assert.deepEqual(chipsOf(row), ['read8', 'bash3', 'grep2'], 'the cached width table serves the wider row')
       } finally {
         wider()
@@ -983,8 +955,7 @@ describe('StatsContext chip width cache', () => {
       const shifted = stubLane(170, 40, 320)
       Object.defineProperty(row, 'clientWidth', { value: 321, configurable: true })
       try {
-        entry.fire()
-        await flush()
+        await act(async () => { entry.fire() })
         assert.deepEqual(chipsOf(row), ['read8', '+2 more'], 'a shifted first chip re-measures the whole table')
       } finally {
         shifted()

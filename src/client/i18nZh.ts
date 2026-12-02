@@ -841,6 +841,7 @@ export const DICT_ZH = {
   'analysis.cotUnavailable': '此会话没有可观察的推理内容。',
   'analysis.jump': '跳转到步骤',
   'analysis.findings': '发现',
+  'analysis.findingStep': '步骤 #{n}',
   'analysis.loading': '正在加载分析',
   'analysis.loadFailed': '分析加载失败。',
   'analysis.empty': '暂无分析数据。',

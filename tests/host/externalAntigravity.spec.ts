@@ -85,7 +85,7 @@ describe('Antigravity transcripts', () => {
     await mkdir(join(root, 'empty-dir'))
     await writeFile(join(root, 'auth.json'), '{"token":"fixture"}')
     const [session] = await adapter.discover({ root: '' })
-    expect(adapter).toMatchObject({ harness: 'antigravity', version: 1 })
+    expect(adapter).toMatchObject({ harness: 'antigravity', version: 2 })
     expect(session).toMatchObject({ ref: transcript, meta: {
       id: 'ext:antigravity:conversation-1', createdAt: startMs, fidelity: 'full', cotFidelity: 'plaintext',
     } })
@@ -199,7 +199,7 @@ describe('Antigravity transcripts', () => {
 
   it('keeps tool associations across skipped rows and preserves background and error states', async () => {
     const rows = [
-      row('GENERIC', 0, { content: 'Initial context' }),
+      row('GENERIC', 0, { created_at: 'unreported', content: 'Initial context' }),
       row('PLANNER_RESPONSE', 1, { tool_calls: [null, { name: '' }, { name: 'run_command' }, { name: 'custom', args: { a: 'null', b: 1, c: '"partial', d: 'bare' } }] }),
       row('GENERIC', 3, { content: 'Malformed call result' }),
       row('GENERIC', 4, { status: 'RUNNING', content: 'Background task' }),
@@ -213,10 +213,12 @@ describe('Antigravity transcripts', () => {
     ]
     await writeSession(jsonl(rows).trimEnd() + '\n{\n[1,2]\nnull\n{"type":')
     const events = await eventsOf(await discovered())
+    expect(events[0]).toMatchObject({ type: 'developer/message', timestamp: startMs })
     expect(events.filter(event => event.type === 'developer/message')).toHaveLength(4)
     expect(events.filter(event => event.type === 'tool/result')).toHaveLength(3)
-    expect(events.find(event => event.type === 'tool/call' && event.seq === 3)?.data)
-      .toMatchObject({ step: 1, name: 'custom', arguments: '{"a":null,"b":1,"c":"partial","d":"bare"}' })
+    expect(events.filter(event => event.type === 'tool/call').map(event => event.data)).toContainEqual(
+      expect.objectContaining({ step: 1, name: 'custom', arguments: '{"a":null,"b":1,"c":"partial","d":"bare"}' }),
+    )
     const log = projectionEvents(events)
     expect(driveTimeline(log).state.commands).toMatchObject([{ cmd: 'ls', status: 'running', background: true }])
     expect(events.at(-1)).toMatchObject({ timestamp: startMs, type: 'user/message', data: { id: 'antigravity:11' } })
@@ -231,10 +233,55 @@ describe('Antigravity transcripts', () => {
     expect(driveTimeline(projectionEvents(await eventsOf(session))).state.commands).toMatchObject([
       { cmd: 'bad command', status: 'failed' },
     ])
-    await expect(adapter.readContent(session, { seq: 0, maxChars: 150 })).resolves.toEqual({
+    await expect(adapter.readContent(session, { nodeId: 'antigravity:1', maxChars: 150 })).resolves.toEqual({
       blocks: [{ kind: 'tool-call', text: '{"name":"run_command","args":{"CommandLine":"bad command"}}' }],
       truncated: false,
     })
+  })
+
+  it('cleans user prompts in the fold and recovered content while preserving an empty wrapper', async () => {
+    const wrap = (prompt: string) => '<USER_REQUEST>\r\n' + prompt + '\r\n</USER_REQUEST>\r\n'
+      + '<ADDITIONAL_METADATA>\r\nWorkspace details\r\n</ADDITIONAL_METADATA>\r\n'
+      + '<USER_SETTINGS_CHANGE>Updated settings</USER_SETTINGS_CHANGE>'
+    const empty = wrap('  ')
+    const compact = row('USER_INPUT', 0, { content: wrap('Update the project'), truncated_fields: ['content'] })
+    const path = await writeSession([compact, row('USER_INPUT', 1, { content: empty })])
+    await writeFile(join(dirname(path), 'transcript_full.jsonl'), jsonl([
+      { ...compact, content: wrap('Update the project\nRun the tests'), truncated_fields: [] },
+    ]))
+    const session = await discovered()
+    const events = await eventsOf(session)
+    expect(driveTimeline(projectionEvents(events)).state.surface[0]).toMatchObject({ cat: 'user', text: 'Update the project' })
+    expect(events[1].data).toMatchObject({ content: [{ type: 'text', text: empty }] })
+    await expect(adapter.readContent(session, { seq: 0, maxChars: 100 })).resolves.toEqual({
+      blocks: [{ kind: 'text', text: 'Update the project\nRun the tests' }], truncated: false,
+    })
+  })
+
+  it('times tool settlement, a missing result before the next planner step, and an incomplete final step', async () => {
+    const at = (seconds: number) => new Date(startMs + seconds * 1000).toISOString()
+    const tool_calls = [{ name: 'custom' }, { name: 'custom' }]
+    await writeSession([
+      row('USER_INPUT', 0, { content: 'Run the checks' }),
+      row('PLANNER_RESPONSE', 1, { created_at: at(2), model: 'gemini', tool_calls }),
+      row('GENERIC', 2, { created_at: at(3), content: 'Created At: ' + at(2) + '\nCompleted At: ' + at(6) }),
+      row('GENERIC', 3, { created_at: at(4), content: 'Created At: ' + at(2) + '\nCompleted At: ' + at(5) }),
+      row('PLANNER_RESPONSE', 4, { created_at: at(8), tool_calls }),
+      row('GENERIC', 5, { created_at: at(10), content: 'First complete' }),
+      row('PLANNER_RESPONSE', 6, { created_at: at(13), tool_calls }),
+      row('USER_INPUT', 7, { created_at: at(14), content: 'Run the follow-up' }),
+      row('PLANNER_RESPONSE', 8, { created_at: at(19), tool_calls }),
+    ])
+    const events = await eventsOf(await discovered())
+    expect(events.filter(event => event.type.startsWith('step/')).map(({ type, timestamp, data }) => [type, timestamp - startMs, data])).toEqual([
+      ['step/start', 0, { turn: 1, step: 1 }], ['step/end', 6000, { turn: 1, step: 1 }],
+      ['step/start', 6000, { turn: 1, step: 4 }], ['step/end', 10000, { turn: 1, step: 4 }],
+      ['step/start', 10000, { turn: 1, step: 6 }], ['step/end', 13000, { turn: 1, step: 6 }],
+      ['step/start', 14000, { turn: 2, step: 8 }], ['step/end', 19000, { turn: 2, step: 8 }],
+    ])
+    const { state } = driveTimeline(projectionEvents(events))
+    expect(state.requests.map(request => request.activeMs)).toEqual([6000, 4000, 3000, 5000])
+    expect(state.timing).toMatchObject({ wallMs: 18_000, toolsMs: 9000, toolBusyMs: 6000, toolCalls: 3 })
   })
 
   it('extracts native child identities from invocation and swarm results', async () => {
@@ -327,7 +374,7 @@ describe('Antigravity transcripts', () => {
     const path = await writeSession(jsonl([compact]) + '{broken')
     const full = join(dirname(path), 'transcript_full.jsonl')
     const session = await discovered()
-    const query = { seq: 0, maxChars: 1000 }
+    const query = { nodeId: 'antigravity:1', maxChars: 1000 }
     const compactResult = { blocks: [{ kind: 'reasoning', text: 'small' }, { kind: 'text', text: 'cut' },
       { kind: 'tool-call', text: '{"name":"custom","args":{}}' }], truncated: true }
     await expect(adapter.readContent(session, query)).resolves.toEqual(compactResult)
@@ -340,7 +387,7 @@ describe('Antigravity transcripts', () => {
     await expect(adapter.readContent(session, query)).resolves.toEqual({ blocks: [
       { kind: 'reasoning', text: 'small' }, { kind: 'text', text: 'recovered' },
     ], truncated: true })
-    await expect(adapter.readContent(session, { seq: 1, maxChars: 1000 })).resolves.toEqual({ blocks: [
+    await expect(adapter.readContent(session, { nodeId: 'antigravity:1:0', maxChars: 1000 })).resolves.toEqual({ blocks: [
       { kind: 'tool-call', text: '{"name":"custom","args":{}}' },
     ], truncated: true })
     await rm(full)

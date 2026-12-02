@@ -843,6 +843,7 @@ export const DICT_RU = {
   'analysis.cotUnavailable': 'В этом сеансе нет доступных рассуждений.',
   'analysis.jump': 'Перейти к шагу',
   'analysis.findings': 'Результаты',
+  'analysis.findingStep': 'Шаг № {n}',
   'analysis.loading': 'Загрузка анализа',
   'analysis.loadFailed': 'Не удалось загрузить анализ.',
   'analysis.empty': 'Нет данных для анализа.',

@@ -10,6 +10,7 @@ const SOURCE = 'antigravity'
 const TRANSCRIPT = 'transcript.jsonl'
 const FULL_TRANSCRIPT = 'transcript_full.jsonl'
 const TOOL_TIMES = /^(?:Created|Completed) At: [^\r\n]+\r?\n/
+const USER_REQUEST = /^\s*<USER_REQUEST>([^]*?)<\/USER_REQUEST>(?=\s*(?:<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>|$))/u
 const CONTENT_FIELDS = ['content', 'thinking', 'tool_calls'] as const
 const MAX_LINE_CHARS = 8 * 1024 * 1024
 const OPEN_FLAGS: { readonly O_NOFOLLOW?: number; readonly O_NONBLOCK?: number } = constants
@@ -28,6 +29,14 @@ interface Entry {
   event: CanonicalEvent
   row: Row
   content?: { id: string; call?: number }
+}
+
+interface PlannerStep {
+  row: Row
+  step: number
+  calls: readonly (Call | null)[]
+  remaining: number
+  end: number
 }
 
 function sessionIdOf(nativeId: string): ExternalSessionId | undefined {
@@ -141,7 +150,9 @@ function textBlocksOf(data: RecordValue, assistant: boolean): TextBlock[] {
   const text = stringOf(data.content) ?? (assistant ? undefined : stringOf(data.error))
   const blocks: TextBlock[] = []
   if (thinking !== undefined) blocks.push({ type: 'reasoning', text: thinking })
-  if (text !== undefined) blocks.push({ type: 'text', text })
+  if (text !== undefined) {
+    blocks.push({ type: 'text', text: data.type === 'USER_INPUT' ? USER_REQUEST.exec(text)?.[1].trim() || text : text })
+  }
   return blocks
 }
 
@@ -233,16 +244,20 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
   let seq = 0
   let turn = 0
   let lastStep = -1
-  let lastTime = fallbackTime
+  let lastTime: number | undefined
   let model: string | undefined
-  let planner: { step: number; calls: readonly (Call | null)[] } | undefined
+  let planner: PlannerStep | undefined
+  function endStep(active: PlannerStep): Entry {
+    return { row: active.row, event: { seq: seq++, timestamp: active.end, type: 'step/end', data: { turn, step: active.step } } }
+  }
   for await (const row of rows) {
     const { data, line } = row
     const step = countOf(data.step_index) ?? Math.max(line - 1, lastStep + 1)
     if (step <= lastStep) continue
     lastStep = step
-    const timestamp = dateOf(data.created_at) ?? lastTime
-    lastTime = timestamp
+    const previousTime = lastTime
+    const timestamp = dateOf(data.created_at) ?? previousTime ?? fallbackTime
+    lastTime = planner === undefined ? timestamp : Math.max(timestamp, planner.end)
     const id = `${SOURCE}:${line}`
     function entry(type: string, payload: CanonicalEvent['data'], content?: Entry['content'], time = timestamp): Entry {
       const event: CanonicalEvent = { seq: seq++, timestamp: time, type, data: payload }
@@ -250,6 +265,8 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
     }
 
     if (data.type === 'PLANNER_RESPONSE') {
+      if (planner !== undefined) yield endStep(planner)
+      yield entry('step/start', { turn, step }, undefined, Math.min(previousTime ?? timestamp, timestamp))
       const nextModel = stringOf(data.model)
       if (nextModel !== undefined && nextModel !== model) {
         yield entry('request/header', { header: { config: { model: nextModel, provider: 'google' } }, reason: model === undefined ? 'initial' : 'change' })
@@ -259,18 +276,23 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
         const raw = asPlainObject(value)
         return raw === null ? null : toolOf(raw, line, index)
       })
-      planner = { step, calls }
+      const validCalls = calls.filter(call => call !== null)
+      planner = { row, step, calls, remaining: validCalls.length, end: timestamp }
       const usage = usageOf(data)
       yield entry('assistant/message', {
         turn,
         step,
         stream: [],
         ...(Object.keys(usage).length === 0 ? {} : { usage }),
-        message: { id, role: 'assistant', source: { kind: 'model' }, content: [...textBlocksOf(data, true), ...calls.filter(call => call !== null)] },
+        message: { id, role: 'assistant', source: { kind: 'model' }, content: [...textBlocksOf(data, true), ...validCalls] },
       }, { id })
       for (const [index, call] of calls.entries()) {
         if (call === null) continue
         yield entry('tool/call', { turn, step, callId: call.id, name: call.name, arguments: call.arguments }, { id: call.id, call: index })
+      }
+      if (planner.remaining === 0) {
+        yield endStep(planner)
+        planner = undefined
       }
       continue
     }
@@ -281,6 +303,8 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
       if (call !== null && call !== undefined) {
         const text = stringOf(data.content) ?? ''
         const time = dateOf(/^Created At: [^\r\n]+\r?\nCompleted At: ([^\r\n]+)/.exec(text)?.[1]) ?? timestamp
+        planner.end = Math.max(planner.end, time)
+        lastTime = Math.max(timestamp, planner.end)
         const content = textBlocksOf(data, false)
         const marker = commandMarkerOf(data, call)
         if (marker !== undefined) content.push({ type: 'text', text: marker })
@@ -309,11 +333,18 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
             yield entry('subagent/catalog', { version: 3, childId, childCreatedAt: time, mode: 'external', label: name, name }, undefined, time)
           }
         }
+        if (--planner.remaining === 0) {
+          yield endStep(planner)
+          planner = undefined
+        }
         continue
       }
     }
 
-    if (data.type !== 'GENERIC') planner = undefined
+    if (data.type !== 'GENERIC' && planner !== undefined) {
+      yield endStep(planner)
+      planner = undefined
+    }
     if (data.type === 'USER_INPUT') {
       turn++
       yield entry('user/message', { id, role: 'user', source: { kind: 'user' }, content: textBlocksOf(data, false) }, { id })
@@ -321,6 +352,7 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
       yield entry('developer/message', { turn, step, message: { id, role: 'developer', source: { kind: SOURCE }, content: textBlocksOf(data, false) } }, { id })
     }
   }
+  if (planner !== undefined) yield endStep(planner)
 }
 
 function fieldIsTruncated(data: RecordValue, field: ContentField): boolean {
@@ -383,7 +415,7 @@ async function contentOf(path: string, { row, event, content }: Entry, maxChars:
 export function createAntigravityAdapter(): HarnessAdapter {
   return {
     harness: SOURCE,
-    version: 1,
+    version: 2,
     async discover(config) {
       const sessions: DiscoveredExternalSession[] = []
       try {

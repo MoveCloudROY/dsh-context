@@ -843,6 +843,7 @@ export const DICT_ES = {
   'analysis.cotUnavailable': 'Esta sesión carece de razonamiento observable.',
   'analysis.jump': 'Ir al paso',
   'analysis.findings': 'Hallazgos',
+  'analysis.findingStep': 'Paso #{n}',
   'analysis.loading': 'Cargando análisis',
   'analysis.loadFailed': 'No se pudo cargar el análisis.',
   'analysis.empty': 'No hay datos de análisis.',

@@ -63,8 +63,8 @@
 .lc-analysis-metrics dt, .lc-analysis-detail { color: var(--dsw-alias-label-secondary); font-size: 11px; }
 .lc-analysis-metrics dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .lc-analysis-list, .lc-analysis-path, .lc-analysis-edges { list-style: none; padding: 0; margin: 0; }
-.lc-analysis-list { display: grid; gap: 5px; }
-.lc-analysis-findings { max-block-size: 13rem; overflow-y: auto; scrollbar-gutter: stable; }
+.lc-analysis-list { display: grid; gap: 5px; max-block-size: 22rem; overflow-y: auto; scrollbar-gutter: stable; }
+.lc-analysis-findings { max-block-size: 13rem; }
 
 .lc-analysis-row {
   display: flex;

@@ -10,7 +10,7 @@ import { surfaceWindowOf, type TimelineState } from './foldState'
 import { failure, isRequestSessionId, mountPostRoute, readBody, reply } from './postRoute'
 import { asRecord } from './record'
 import { isExternalSessionId } from '../shared/external'
-import type { SurfaceNodeWindow } from '../shared/types'
+import type { SessionCostUsage, SurfaceNodeWindow, TokenUsage } from '../shared/types'
 
 export const FACTS_ROUTE = '/api/dsh-context/facts'
 
@@ -115,6 +115,23 @@ function kernelOfCold(cache: CachedSnapshotFace | undefined, header: unknown): K
   } catch {
     return {}
   }
+}
+
+function kernelOfExternal(cost: SessionCostUsage | undefined): KernelFacts {
+  let tokenUsage: TokenUsage | undefined
+  for (const models of Object.values(cost ?? {})) {
+    for (const periods of Object.values(models)) {
+      for (const bucket of [periods.peak, periods.off]) {
+        if (bucket === undefined) continue
+        tokenUsage ??= { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+        tokenUsage.uncachedInputTokens += bucket.uncached
+        tokenUsage.outputTokens += bucket.output
+        tokenUsage.cacheReadTokens += bucket.cacheRead
+        tokenUsage.cacheWriteTokens += bucket.cacheWrite
+      }
+    }
+  }
+  return tokenUsage === undefined ? {} : { values: { tokenUsage } }
 }
 
 function windowFloorOf(items: readonly { seq: number }[], tail: number, floor: number | undefined): number | undefined {
@@ -259,7 +276,9 @@ export function watchFactsChannel(ctx: Context, bounds: FoldBounds, deps: FactsC
           }
           const entry = await coldStates.stateOf(wanted.sessionId)
           if (entry === null) return reply({ ok: true, value: null })
-          const kernel = external ? {} : kernelOfCold(c.get('sessionProjectionCache') as CachedSnapshotFace | undefined, entry.header)
+          const kernel = external
+            ? kernelOfExternal(wanted.parts.has('stats') ? entry.state.cost : undefined)
+            : kernelOfCold(c.get('sessionProjectionCache') as CachedSnapshotFace | undefined, entry.header)
           return reply({
             ok: true,
             value: valueOf(entry.state, false, wanted, kernel, entry.state, bounds.maxArchiveNodes, deps.cost),
