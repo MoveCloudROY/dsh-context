@@ -193,16 +193,19 @@ describe('overview memory: disk cache, idle release, incremental updates', () =>
       persistence: PERSISTENCE,
       records: ids.map(id => recordOf(id)),
       values: Object.fromEntries(ids.map(id => [id, valuesOf(10)])),
-      captureDelayMs: 50,
+      captureDelayMs: 5,
       capturePollMs: 5,
     })
     for (const id of ids) harness.state.captureIdentities.set(id, identityOf(id))
     const originalSave = harness.cache.save.bind(harness.cache)
     let reject = false
     harness.cache.save = async (records, retain) => reject ? false : originalSave(records, retain)
+    harness.state.coverage.running = true
     const first = await call(harness, { part: 'summary' })
     assert.equal(summaryOf(first).sessions, 130)
+    assert.equal(harness.cache.captureCalls.length, 0)
     reject = true
+    harness.state.coverage.running = false
     for (let index = 0; index < 300 && harness.state.requests === 0; index++) await sleep(1)
     assert.equal(harness.state.requests, 1)
     assert.equal(summaryOf(await call(harness, { part: 'summary' })).sessions, 130)

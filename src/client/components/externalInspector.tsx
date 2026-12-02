@@ -2,6 +2,7 @@ import { useState, type ReactElement } from 'react'
 import type { FleetFamilyRow } from '../../shared/types'
 import type { Translate } from '../i18n'
 import type { ContextViewProps, SessionStandardProps } from '../services'
+import { AnalysisView } from './analysisView'
 import { ExternalBadges } from './externalBadges'
 
 export interface FleetViewProps extends SessionStandardProps {
@@ -21,8 +22,10 @@ interface ExternalInspectorProps extends InspectorViews {
   t: Translate
 }
 
+const views = ['context', 'fleet', 'analysis'] as const
+
 export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, FleetView, t }: ExternalInspectorProps): ReactElement {
-  const [view, setView] = useState<'context' | 'fleet'>('context')
+  const [view, setView] = useState<(typeof views)[number]>('context')
   const title = row.title ?? row.id
   return (
     <section className="lc-ov-page lc-ext-inspector" aria-label={t('external.inspector')}>
@@ -33,23 +36,22 @@ export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, Fl
           </button>
           <ExternalBadges row={row} t={t} />
           <div className="lc-gran lc-ext-tabs" role="group" aria-label={t('external.inspector')}>
-            <button type="button" className={'lc-gran-btn' + (view === 'context' ? ' lc-gran-on' : '')}
-              aria-pressed={view === 'context'} onClick={() => { setView('context') }}>{t('tab.context')}</button>
-            <button type="button" className={'lc-gran-btn' + (view === 'fleet' ? ' lc-gran-on' : '')}
-              aria-pressed={view === 'fleet'} onClick={() => { setView('fleet') }}>{t('tab.fleet')}</button>
+            {views.map(id => <button key={id} type="button" className={'lc-gran-btn' + (view === id ? ' lc-gran-on' : '')}
+              aria-pressed={view === id} onClick={() => { setView(id) }}>{t(`tab.${id}`)}</button>)}
           </div>
         </div>
         <h1>{title}</h1>
         {row.cwd !== undefined && <p className="lc-ext-path">{row.cwd}</p>}
       </header>
-      <div className="lc-ov-pagescroll lc-ext-scroll" data-conversation-scroll="">
+      <div key={view} className="lc-ov-pagescroll lc-ext-scroll" data-conversation-scroll="">
         {view === 'fleet' ? <FleetView sessionId={row.id} externalRow={row} onOpenExternal={onOpenExternal} />
           : row.fidelity === 'metadata-only' ? (
             <div className="lc-card lc-ext-metadata">
               <p>{t('external.metadataNote')}</p>
               <code>{row.id}</code>
             </div>
-          ) : <ContextView sessionId={row.id} onOpenFleet={() => { setView('fleet') }} />}
+          ) : view === 'analysis' ? <AnalysisView sessionId={row.id} t={t} onJump={() => { setView('context') }} />
+            : <ContextView sessionId={row.id} onOpenFleet={() => { setView('fleet') }} />}
       </div>
     </section>
   )

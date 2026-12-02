@@ -4,6 +4,7 @@ import { ExternalInspector, type FleetViewProps } from '../../../src/client/comp
 import { makeOverviewCard } from '../../../src/client/components/overviewCard'
 import { DICTS } from '../../../src/client/i18n'
 import { resetInvalidations } from '../../../src/client/invalidation'
+import { takeContextFocusRequest } from '../../../src/client/viewFocus'
 import type { ContextViewProps } from '../../../src/client/services'
 import {
   overviewBodies, panelPageValue, panelRows, panelSummaryRaw, scopeOf, stubPanelRoutes,
@@ -41,6 +42,20 @@ test('renders metadata, switches views locally, and handles back without opening
   expect(onOpenExternal).toHaveBeenCalledWith(stub)
   await click(query(view.container, '.lc-ext-tabs button'))
   expect(text(query(view.container, '.lc-ext-scroll'))).toBe('Context ' + full.id)
+  const fetch = vi.fn((_route: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { sessionId: string; parts: string[] }
+    const value = body.parts[0] === 'cot' ? { version: 1, sessionId: body.sessionId,
+      parts: { cot: { cotFidelity: 'summary', findings: [{ seq: 17, kind: 'plan-drift' }] } } } : null
+    return Promise.resolve(Response.json({ ok: true, value }))
+  })
+  vi.stubGlobal('fetch', fetch)
+  const tabs = queryAll(view.container, '.lc-ext-tabs button')
+  expect(tabs.map(text)).toEqual(['Context', 'Fleet', 'Analysis'])
+  await click(tabs[2])
+  expect(text(query(view.container, '.lc-analysis-fidelity-summary'))).toBe('Summary')
+  await click(query(view.container, '.lc-analysis-action'))
+  expect(text(query(view.container, '.lc-ext-tabs [aria-pressed=true]'))).toBe('Context')
+  expect(takeContextFocusRequest(full.id)).toEqual({ mode: 'step', seq: 17, overview: false })
   await click(query(view.container, '.lc-ext-back'))
   expect(onBack).toHaveBeenCalledTimes(1)
   await view.unmount()
@@ -50,6 +65,9 @@ test('renders metadata, switches views locally, and handles back without opening
   expect(queryAll(metadata.container, '.lc-ext-badge').map(text)).toEqual(['Paseo', 'Metadata only'])
   expect(text(query(metadata.container, '.lc-ext-metadata'))).toContain('read-only metadata')
   expect(queryAll(metadata.container, '.lc-ext-path')).toHaveLength(0)
+  await click(queryAll(metadata.container, '.lc-ext-tabs button')[2])
+  expect(text(query(metadata.container, '.lc-ext-metadata'))).toContain('read-only metadata')
+  expect(fetch).toHaveBeenCalledTimes(4)
   await click(queryAll(metadata.container, '.lc-ext-tabs button')[1])
   expect(text(query(metadata.container, '.lc-ext-scroll'))).toBe('Fleet body')
   await metadata.unmount()

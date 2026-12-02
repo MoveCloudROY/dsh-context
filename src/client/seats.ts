@@ -47,7 +47,7 @@ export function conversationNodesOf(props: {
 
 export interface SessionStandardProps {
   sessionId?: string
-  useProjection?: (key: string) => unknown
+  useProjection?: (key: string, selector?: (value: unknown) => unknown) => unknown
   useChat?: UseChatLike
 }
 

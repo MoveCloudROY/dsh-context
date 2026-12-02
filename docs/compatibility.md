@@ -100,6 +100,8 @@ Last verified: **2026-11-30** (dsh-context `0.89.0`; dsh floors `0.2.0-rc.2`, `0
 
 - External sessions open inside Context Insights using the plugin’s relative detail and content routes. Harness navigation, history, and image resolution use native session addresses. (dsh: `packages/client/ui-workspace/src/client/navigation.ts`, `packages/api/session-controller/src/history.ts`, `packages/client/ui-conversation/src/client/conversation/assembly.ts` `imageUrl`)
 
+- The Analysis view reads the runtime floor marker from the `contextTimeline` projection. While a card is mounted, it refreshes its part every 20 seconds after a successful read. Only responses with a durable revision enter the remount cache. (dsh: `packages/client/ui-conversation/src/client/contract/slots.ts` `ConvViewProps`, `packages/session-query/session-query/src/observation.ts`; `src/client/analysisSource.ts`, `src/host/fallback.ts`)
+
 - **Limitation — complete prompt sections:** a deployment registering a `complete` system-prompt section keeps only that section; `promptPrefix`/`promptSuffix` are dropped. (dsh: `packages/core/system-prompt/src/index.ts`)
 - **Limitation — Session panel section:** the Context section mounts only where `conversation.session.panel.section` is declared (`0.2.3-alpha.1+`); below that the optional seat waits, and an absent or rejected seat is swallowed so the rest of the plugin keeps running. (dsh: `dsh-v0.2.3-alpha.1:packages/client/ui-session-panel/src/client/slots.ts`; `src/client/index.ts`)
 - **Limitation — settlement split:** an unmarked provider diagnostic appended after the closing text stays inside the closing report, and an unknown summary renders raw. (dsh: `packages/subagent/subagent/src/continuation-messages.ts`; `src/host/fleet.ts`)

@@ -16,6 +16,7 @@ import { createContextSettings, type ConfigFormsFace, type SettingsField } from 
 import { makeContextView } from './components/contextView'
 import { makeContextJumpButton } from './components/contextJump'
 import { makeFleetView } from './components/fleetView'
+import { makeAnalysisView } from './components/analysisView'
 import { watchFleetTab } from './fleetTab'
 import { makeAgentHeads } from './agentHeads'
 import { watchHistoryFaces } from './historyPage'
@@ -45,6 +46,7 @@ import './styles/agentGraph.css'
 import './styles/fleet.css'
 import './styles/pulse.css'
 import './styles/overview.css'
+import './styles/analysis.css'
 import './styles/contextPanel.css'
 import './styles/dateRange.css'
 import './styles/recom.css'
@@ -92,6 +94,7 @@ function apply(ctx: ClientCtx): void {
   const heads = makeAgentHeads()
   const ContextView = makeContextView(ctx, kit, settings, heads)
   const FleetView = makeFleetView(ctx, kit, heads)
+  const AnalysisView = makeAnalysisView(ctx, kit)
 
   ctx.effect(() => watchPlacement(settings, {
     tab: () => ctx.slots.inject('conversation.view', () => ctx.slots.register(
@@ -100,6 +103,11 @@ function apply(ctx: ClientCtx): void {
     )),
     sidebar: () => watchSidebarContextTab(ctx, ContextView, t, NS),
   }), 'dsh-context: placement')
+
+  ctx.effect(() => ctx.slots.inject('conversation.view', () => ctx.slots.register(
+    { name: 'conversation.view', id: 'context-analysis', order: 25, locale: NS, label: () => t('tab.analysis') },
+    props => h(AnalysisView, props),
+  )) as () => void, 'dsh-context: analysis tab')
 
   ctx.effect(() => watchFleetTab(
     ctx,
