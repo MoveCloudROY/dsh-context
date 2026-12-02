@@ -90,7 +90,7 @@ async function* rowsOf(
 ): AsyncGenerator<Row> {
   signal?.throwIfAborted()
   if (size === 0) return
-  const input = file.createReadStream({ encoding: 'utf8', end: size - 1, autoClose: false, signal })
+  const input = file.createReadStream({ encoding: 'utf8', end: size - 1, autoClose: false })
   let line = 1
   let prefix: string | null = ''
   function rowOf(text: string): Row | null {

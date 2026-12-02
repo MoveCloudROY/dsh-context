@@ -126,8 +126,9 @@ function timestampOf(value: unknown): number | undefined {
 }
 
 async function* rows(handle: FileHandle, size: number, signal?: AbortSignal): AsyncGenerator<NonNullable<ReturnType<typeof parseRow>>> {
+  signal?.throwIfAborted()
   if (size === 0) return
-  const input = handle.createReadStream({ end: size - 1, start: 0, autoClose: false, signal })
+  const input = handle.createReadStream({ end: size - 1, start: 0, autoClose: false })
   const parts: Buffer[] = []
   let length = 0
   try {
