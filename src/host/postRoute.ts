@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { isExternalSessionId } from '../shared/external'
 import { type ConnectionHostFace, registerPostRoute } from './connection'
 import type { ExternalRegistry } from './external/registry'
+import type { ExternalTopology } from './external/topology'
 
 type RouteFetch = (request: Request) => Response | Promise<Response>
 
@@ -60,9 +61,13 @@ export function observeOf(ctx: Context): ObserveSession | undefined {
   return observe !== undefined ? (id, options) => observe(id, options) : undefined
 }
 
-export function observeWithExternal(ctx: Context, registry: ExternalRegistry): ObserveSession {
+export function observeWithExternal(ctx: Context, registry: ExternalRegistry, topology?: ExternalTopology | null): ObserveSession {
   const observe = observeOf(ctx)
-  return (id, options) => isExternalSessionId(id) ? registry.observe(id) : observe?.(id, options) ?? Promise.resolve(null)
+  return (id, options) => {
+    if (isExternalSessionId(id)) return registry.observe(id, topology)
+    const observation = observe?.(id, options) ?? Promise.resolve(null)
+    return topology == null ? observation : observation.then(value => registry.augmentNative(id, value, topology))
+  }
 }
 
 export function leaseOf(observation: unknown): () => void {

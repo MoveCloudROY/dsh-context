@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { createContextActivityDefinition } from './activity'
+import { watchAnalysisChannel } from './analysis/route'
 import { createCatalogService } from './catalog'
 import { watchVersionChannel } from './versionRoute'
 import { createCostSource } from './cost'
@@ -24,6 +25,7 @@ import { createPaseoAdapter } from './external/paseo'
 import type { SessionQueryFace } from './faces'
 import { isExternalSessionId } from '../shared/external'
 import { ExternalRegistry } from './external/registry'
+import type { ExternalTopology } from './external/topology'
 import { watchExternalRoutes } from './external/routes'
 import { createFallbackActivityDefinition, createFallbackHeadersDefinition, createFallbackTimelineDefinition } from './fallback'
 import { watchFactsChannel } from './facts'
@@ -74,7 +76,7 @@ export function apply(ctx: Context, config: Config): void {
   const sessionQuery = () => ctx.get('sessionQuery') as SessionQueryFace | undefined
   const external = new ExternalCorpus(registry, coldReads, config, sessionQuery, scheduleOverview)
   registry.setTopology(ids => external.topology(ids))
-  const observe = (c: Context) => observeWithExternal(c, registry)
+  const observe = (c: Context, topology?: ExternalTopology | null) => observeWithExternal(c, registry, topology)
   ctx.effect(() => () => { catalog.dispose() }, 'dsh-context: catalog cache')
   ctx.effect(() => () => { registry.dispose() }, 'dsh-context: external registry')
   ctx.effect(() => () => { external.dispose() }, 'dsh-context: external corpus')
@@ -102,6 +104,7 @@ export function apply(ctx: Context, config: Config): void {
     ctx.sessionProjections.register(createFallbackActivityDefinition() as never)
     return
   }
+  watchAnalysisChannel(ctx, { coldReads, observe, prepare: sessionId => external.topology([sessionId]) })
   const attribution = createToolAttribution(ctx, harnessVersion)
   watchStepIdentity(ctx)
   const gate = createDetailGate(ctx)
