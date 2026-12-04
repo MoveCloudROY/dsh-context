@@ -10,6 +10,7 @@ import * as skills from '../../src/host/analysis/skills'
 import * as taskFlow from '../../src/host/analysis/taskFlow'
 import { makeColdReadGate } from '../../src/host/coldRead'
 import { ExternalCorpus } from '../../src/host/external/corpus'
+import { RemoteMirrorManager } from '../../src/host/external/remoteMirror'
 import { mergeTopology } from '../../src/host/external/topology'
 import { apply } from '../../src/host/index'
 import * as version from '../../src/host/version'
@@ -324,6 +325,32 @@ test('augments native observations with prepared Paseo edges and preserves their
   expect(release).toHaveBeenCalledOnce()
 })
 
+test('uses the resolved transcript for remote CoT and scopes an observed Paseo command result to its host', async () => {
+  const codex = 'ext:codex@lab:worker'
+  const alias = 'ext:paseo@lab:agent'
+  const stub = 'ext:paseo@lab:stub'
+  const child = 'ext:paseo@lab:reviewer'
+  const fake = mount(async id => ({
+    ...(id === stub ? {} : { header: { id: id === alias ? codex : id } }),
+    events: [
+      assistant(0),
+      { type: 'tool/call', seq: 1, time: 1, data: { name: 'bash', callId: 'launch', arguments: { command: 'paseo run --json "Review"' } } },
+      { type: 'tool/result', seq: 2, time: 2, data: {
+        message: { toolCallId: 'launch', content: [{ type: 'text', text: '{"agentId":"reviewer","status":"completed"}' }] },
+      } },
+      catalog(3, child),
+    ],
+  }))
+  for (const sessionId of [codex, alias]) {
+    const value = await analysis(fake, { sessionId, parts: ['cot', 'delegation'] })
+    expect(value.parts).toMatchObject({
+      cot: { cotFidelity: 'summary' },
+      delegation: { branchCount: 1, branches: [{ childId: child, callId: 'launch' }] },
+    })
+  }
+  expect((await analysis(fake, { sessionId: stub, parts: ['cot'] })).parts.cot).toMatchObject({ cotFidelity: 'none' })
+})
+
 test('serves native DSH and on-disk Claude, Codex, Antigravity, and Paseo through the mounted plugin', async () => {
   const date = '2026-11-21T12:00:00.000Z'
   const time = Date.parse(date)
@@ -337,13 +364,21 @@ test('serves native DSH and on-disk Claude, Codex, Antigravity, and Paseo throug
     await mkdir(dirname(file), { recursive: true })
     await writeFile(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
   }
+  const codexPath = 'codex/sessions/2026/11/21/rollout-sample.jsonl'
+  const mirror = 'dsh/storages/dsh-context/remote-paseo/lab'
+  const codexRows = [
+    { type: 'session_meta', timestamp: date, payload: { id: 'worker', timestamp: date } },
+    { type: 'response_item', timestamp: date, payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Read the plan.' }] } },
+  ]
   await Promise.all([
     put(`claude/project/${claudeId}.jsonl`, { type: 'assistant', timestamp: date, uuid: 'message', message: {
       role: 'assistant', content: [{ type: 'thinking', thinking: 'Review the source.' }, { type: 'text', text: 'Reviewed.' }],
     } }),
-    put('codex/sessions/2026/11/21/rollout-sample.jsonl',
-      { type: 'session_meta', timestamp: date, payload: { id: 'worker', timestamp: date } },
-      { type: 'response_item', timestamp: date, payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Read the plan.' }] } }),
+    put(codexPath, ...codexRows),
+    put(`${mirror}/${codexPath}`, ...codexRows),
+    put(`${mirror}/paseo/agents/worktree/worker.json`, {
+      id: 'worker', createdAt: date, provider: 'codex', persistence: { sessionId: 'worker' },
+    }),
     put('antigravity/planner/.system_generated/logs/transcript.jsonl', {
       step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: date, thinking: 'Read the code.', content: 'Reviewed.',
     }),
@@ -355,15 +390,19 @@ test('serves native DSH and on-disk Claude, Codex, Antigravity, and Paseo throug
     }),
   ])
   const release = vi.fn()
+  const ensure = vi.spyOn(RemoteMirrorManager.prototype, 'ensureSessionSynced').mockResolvedValue(false)
+  vi.spyOn(RemoteMirrorManager.prototype, 'syncAll').mockResolvedValue(undefined)
   const observeSession = vi.fn(async () => ({ events: [assistant(0, time)], revision: 'native', [Symbol.dispose]: release }))
   const fake = boot({ sessionQuery: { observeSession, listSessions: async () => [] } })
   apply(fake.ctx, {
     externalClaudeDir: join(root, 'claude'), externalCodexDir: join(root, 'codex'),
     externalAntigravityDir: join(root, 'antigravity'), externalPaseoDir: join(root, 'paseo'),
+    externalPaseoRemotes: 'lab=user@lab.test',
   })
   for (const [sessionId, cotFidelity] of [
     ['native', 'plaintext'], [`ext:claude:${claudeId}`, 'plaintext'], ['ext:codex:worker', 'summary'],
     ['ext:antigravity:planner', 'plaintext'], ['ext:paseo:stub', 'none'],
+    ['ext:codex@lab:worker', 'summary'], ['ext:paseo@lab:worker', 'summary'],
   ]) {
     const result = await analysis(fake, { sessionId, parts: ['cot'] })
     expect(result).toMatchObject({ version: ANALYSIS_VERSION, sessionId, revision: expect.any(String), parts: { cot: { cotFidelity } } })
@@ -371,5 +410,6 @@ test('serves native DSH and on-disk Claude, Codex, Antigravity, and Paseo throug
   const family = await analysis(fake, { sessionId: 'ext:antigravity:planner', parts: ['delegation'] })
   expect(family.parts.delegation).toMatchObject({ branches: [{ source: 'paseo', childId: 'ext:paseo:stub', label: 'Metadata only' }] })
   expect(observeSession).toHaveBeenCalledExactlyOnceWith('native', { projectionMode: 'none' })
+  expect(ensure).not.toHaveBeenCalled()
   expect(release).toHaveBeenCalledOnce()
 })

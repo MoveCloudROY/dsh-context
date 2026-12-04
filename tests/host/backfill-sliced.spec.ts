@@ -880,6 +880,8 @@ describe('Config validator (cordis Standard Schema face)', () => {
       externalCodexDir: '',
       externalAntigravityDir: '',
       externalPaseoDir: '',
+      externalPaseoRemotes: '',
+      externalPaseoSavedHosts: 'off',
     })
     assert.deepEqual(resolveBounds(undefined), DEFAULT_BOUNDS)
     assert.deepEqual(resolveBounds({}), DEFAULT_BOUNDS)

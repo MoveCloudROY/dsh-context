@@ -25,13 +25,18 @@ function contentRequestOf(body: unknown): ExternalContentRequest | null {
   }
 }
 
-export function watchExternalRoutes(ctx: Context, registry: ExternalRegistry, coldReads: ColdReadGate, config: Config): void {
+export function watchExternalRoutes(
+  ctx: Context, registry: ExternalRegistry, coldReads: ColdReadGate, config: Config, refreshRemotes?: () => void,
+): void {
   mountPostRoute({
     ctx,
     deps: ['connection'],
     path: EXTERNAL_SOURCES_ROUTE,
     label: 'dsh-context: external sources route',
-    handler: () => () => reply({ ok: true, value: registry.sources(config) }),
+    handler: () => () => {
+      refreshRemotes?.()
+      return reply({ ok: true, value: registry.sources(config) })
+    },
   })
   mountPostRoute({
     ctx,
@@ -43,7 +48,9 @@ export function watchExternalRoutes(ctx: Context, registry: ExternalRegistry, co
       if (!read.ok) return read.response
       const content = contentRequestOf(read.body)
       if (content === null) return failure('dsh-context/bad-request', 'invalid external content request')
+      refreshRemotes?.()
       const { sessionId, ...query } = content
+      await registry.prepareRemote(sessionId)
       const value = await coldReads.admit(() => registry.readContent(sessionId, query))
       return reply({ ok: true, value: value ?? null })
     },

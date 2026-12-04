@@ -132,6 +132,7 @@ export function watchCommandPageChannel(
           : PAGE_LIMIT
         try {
           const persistence = serviceIdentityOf(c.get('sessionPersistence'))
+          await observe.prepare?.(sessionId)
           const value = await coldReads.admit(async () => {
             const observation = await observe(sessionId, { projectionMode: 'none' }) as CommandObservation | null
             if (observation === null || typeof observation !== 'object') return null

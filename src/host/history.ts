@@ -289,6 +289,7 @@ export function watchHistoryChannel(ctx: Context, bounds: FoldBounds, deps: Hist
               return reply({ ok: true, value: pageValue(hit.state, false, wanted, hit) })
             }
           }
+          await observe?.prepare?.(wanted.sessionId)
           const value = await coldReads.admit(async () => {
             const durable = await readDurableEvents(persistence, wanted.sessionId)
             let events: SessionEvent[]

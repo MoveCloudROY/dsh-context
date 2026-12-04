@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { parseExternalSessionId, type ExternalSourceKind } from '../../shared/external'
+import { formatExternalSessionId, parseExternalSessionId, type ExternalSourceKind } from '../../shared/external'
 import type { FleetFamilyRow } from '../../shared/types'
 import type { ColdReadGate } from '../coldRead'
 import { resolveBounds, type Config } from '../config'
@@ -8,7 +8,11 @@ import { overviewFoldVersions } from '../overviewCache'
 import { headerFactsOf, hostSessionOf, type HeaderFacts, type HostSession } from '../overviewCorpus'
 import { asRecord } from '../record'
 import { loadExternalSessions } from './cache'
-import type { ExternalRegistry } from './registry'
+import { externalEnabled, remotePreferencesOf, type ExternalRegistry } from './registry'
+import { parseRemotePaseoConfig, resolveRemotePaseoSpecs } from './remoteConfig'
+import type { RemoteMirrorManager } from './remoteMirror'
+import { hostFieldsOf } from './remoteScope'
+import type { RemotePaseoSpec } from './remoteTypes'
 import { mergeTopology, overlaySession, type ExternalTopology } from './topology'
 import type { OrchestratorNode, OrchestratorSnapshot } from './types'
 
@@ -23,6 +27,7 @@ export interface ExternalOverview {
   revision: string
   complete: boolean
   pending: number
+  hostLabels?: Record<string, string>
 }
 
 type Discovery = Awaited<ReturnType<ExternalRegistry['discoverAll']>>
@@ -32,6 +37,7 @@ interface OverviewState {
   rows: Map<string, HostSession>
   complete: boolean
   pending: number
+  hostLabels?: Record<string, string>
   view?: ExternalOverview
 }
 
@@ -46,27 +52,47 @@ interface Scope {
   state?: OverviewState
 }
 
-function revisionOf(sessions: readonly HostSession[], overlays: ExternalTopology['overlays']): string {
+type ResolveRemotes = (raw: string, saved: boolean, signal: AbortSignal) => Promise<readonly RemotePaseoSpec[]>
+
+interface RemoteRefresh {
+  raw: string
+  saved: boolean
+  expires: number
+  ready: boolean
+  controller: AbortController
+}
+
+function revisionOf(sessions: readonly HostSession[], overlays: ExternalTopology['overlays'], hostLabels?: Record<string, string>): string {
   const hash = createHash('sha256')
-  for (const { id, signature, title, cwd, updatedAt, parentSession, origin, fidelity, cotFidelity } of sessions) {
-    hash.update(JSON.stringify([id, signature, title, cwd, updatedAt, parentSession, origin, fidelity, cotFidelity]))
+  for (const { id, signature, title, cwd, updatedAt, parentSession, origin, fidelity, cotFidelity, hostId, hostLabel } of sessions) {
+    hash.update(JSON.stringify([id, signature, title, cwd, updatedAt, parentSession, origin, fidelity, cotFidelity, hostId, hostLabel]))
   }
   for (const entry of overlays) hash.update(JSON.stringify(entry))
+  if (hostLabels !== undefined) hash.update(JSON.stringify(hostLabels))
   return hash.digest('hex')
 }
 
 function viewOf(state: OverviewState): ExternalOverview {
   if (state.view !== undefined) return state.view
-  const { pending, topology: { overlays } } = state
+  const { pending, hostLabels, topology: { overlays } } = state
   const sessions = [...state.rows.values()]
-  return state.view = { sessions, overlays, pending, complete: state.complete && pending === 0, revision: revisionOf(sessions, overlays) }
+  return state.view = {
+    sessions,
+    overlays,
+    pending,
+    complete: state.complete && pending === 0,
+    revision: revisionOf(sessions, overlays, hostLabels),
+    ...(hostLabels === undefined ? {} : { hostLabels }),
+  }
 }
 
 function matchesNode(node: OrchestratorNode, ids: ReadonlySet<string>): boolean {
   if (ids.has(node.session.id)) return true
   const ref = node.targetRef
   if (ref === undefined) return false
-  return ids.has(ref.harness === 'dsh' ? ref.nativeSessionId : `ext:${ref.harness}:${ref.nativeSessionId}`)
+  return ref.harness === 'dsh'
+    ? node.session.hostId === undefined && ids.has(ref.nativeSessionId)
+    : ids.has(formatExternalSessionId(ref.harness, ref.nativeSessionId, node.session.hostId))
 }
 
 export class ExternalCorpus {
@@ -76,13 +102,17 @@ export class ExternalCorpus {
   private idle?: ReturnType<typeof setTimeout>
   private writeTail = Promise.resolve()
   private disposed = false
+  private remoteRefresh?: RemoteRefresh
+  private remoteSpecs: readonly RemotePaseoSpec[] = []
 
   constructor(
     private readonly registry: ExternalRegistry,
     private readonly coldReads: ColdReadGate,
-    config: Config,
+    private readonly config: Config,
     private readonly queryOf: () => SessionQueryFace | undefined,
     private readonly onChange?: () => void,
+    private readonly mirrors?: RemoteMirrorManager,
+    private readonly resolveRemotes: ResolveRemotes = (raw, saved, signal) => resolveRemotePaseoSpecs(raw, saved, undefined, signal),
   ) {
     this.bounds = { ...resolveBounds(config), headOnly: true }
     this.versions = overviewFoldVersions(config)
@@ -90,20 +120,70 @@ export class ExternalCorpus {
 
   private release(): void {
     this.scope?.controller.abort()
-    this.scope = undefined
+    delete this.scope
     clearTimeout(this.idle)
-    this.idle = undefined
+    delete this.idle
   }
 
   dispose(): void {
     this.disposed = true
     this.release()
+    this.remoteRefresh?.controller.abort()
+    delete this.remoteRefresh
+    void this.mirrors?.dispose()
+  }
+
+  private configureRemotes(mirrors: RemoteMirrorManager, specs = this.remoteSpecs, resolvedSaved = false): void {
+    if (specs !== this.remoteSpecs && JSON.stringify(specs) !== JSON.stringify(this.remoteSpecs)) {
+      this.remoteSpecs = specs
+      mirrors.configure(specs)
+    } else if (!resolvedSaved) return
+    this.registry.noteRemoteChange()
+    this.onChange?.()
+  }
+
+  refreshRemotes(): void {
+    const mirrors = this.mirrors
+    if (mirrors === undefined || this.disposed) return
+    const previous = this.remoteRefresh
+    if (!externalEnabled(this.config)) {
+      previous?.controller.abort()
+      delete this.remoteRefresh
+      this.configureRemotes(mirrors, [])
+      return
+    }
+    const preferences = remotePreferencesOf(this.config)
+    const { raw, saved } = preferences
+    const same = previous?.raw === raw && previous.saved === saved
+    if (same && Date.now() < previous.expires) return
+    previous?.controller.abort()
+    const controller = new AbortController()
+    const refresh: RemoteRefresh = { ...preferences, expires: Infinity, ready: !saved || (same && previous.ready), controller }
+    this.remoteRefresh = refresh
+    if (!same) this.configureRemotes(mirrors, parseRemotePaseoConfig(raw))
+    if (raw === '' && !saved) {
+      refresh.expires = Date.now() + SCAN_TTL_MS
+      return
+    }
+    const { signal } = controller
+    void (async () => {
+      try {
+        const specs = await this.resolveRemotes(raw, saved, signal).catch(() => undefined)
+        if (signal.aborted) return
+        const resolvedSaved = !refresh.ready
+        refresh.ready = true
+        this.configureRemotes(mirrors, specs, resolvedSaved)
+        await mirrors.syncAll({ signal })
+      } finally {
+        refresh.expires = Date.now() + SCAN_TTL_MS
+      }
+    })().catch(() => {})
   }
 
   private sweep(scope: Scope): void {
     if (this.scope !== scope) return
     clearTimeout(this.idle)
-    this.idle = undefined
+    delete this.idle
     if (scope.active > 0) return
     this.idle = setTimeout(() => { this.release() }, IDLE_MS)
     this.idle.unref()
@@ -126,6 +206,7 @@ export class ExternalCorpus {
   }
 
   private scopeOf(): Scope | undefined {
+    this.refreshRemotes()
     const key = this.disposed ? null : this.registry.discoveryKey()
     if (key === null) {
       this.release()
@@ -142,14 +223,14 @@ export class ExternalCorpus {
 
   private paseoOf(scope: Scope): Promise<Discovery> {
     return scope.paseo ??= this.run(scope, () => this.registry.discoverAll(PASEO_SOURCE)).catch((error: unknown) => {
-      scope.paseo = undefined
+      delete scope.paseo
       throw error
     })
   }
 
-  private async nativeOf(topology: OrchestratorSnapshot | undefined): Promise<HeaderFacts[]> {
+  private async nativeOf(topologies: readonly OrchestratorSnapshot[]): Promise<HeaderFacts[]> {
     const native: HeaderFacts[] = []
-    if (topology?.nodes.some(node => node.targetRef?.harness === 'dsh') === true) {
+    if (topologies.some(({ nodes }) => nodes.some(node => node.session.hostId === undefined && node.targetRef?.harness === 'dsh'))) {
       try {
         const records = await this.queryOf()?.listSessions()
         if (Array.isArray(records)) {
@@ -165,16 +246,18 @@ export class ExternalCorpus {
     return native
   }
 
-  private async mergePoint(snapshot: OrchestratorSnapshot): Promise<ExternalTopology> {
+  private async mergePoint(topologies: readonly OrchestratorSnapshot[]): Promise<ExternalTopology> {
     const sources = new Set<ExternalSourceKind>()
-    for (const { targetRef } of snapshot.nodes) {
-      if (targetRef !== undefined && targetRef.harness !== 'dsh') sources.add(targetRef.harness)
+    for (const { nodes } of topologies) {
+      for (const { targetRef } of nodes) {
+        if (targetRef !== undefined && targetRef.harness !== 'dsh') sources.add(targetRef.harness)
+      }
     }
     const [{ harnesses }, native] = await Promise.all([
       this.registry.discoverAll(sources),
-      this.nativeOf(snapshot),
+      this.nativeOf(topologies),
     ])
-    return mergeTopology(harnesses.flatMap(source => source.sessions), snapshot, native)
+    return mergeTopology(harnesses.flatMap(source => source.sessions), topologies, native)
   }
 
   async topology(ids?: readonly string[]): Promise<ExternalTopology | undefined> {
@@ -182,18 +265,20 @@ export class ExternalCorpus {
     if (scope === undefined) return
     if (scope.state !== undefined) return scope.state.topology
     try {
-      const { topology } = await this.paseoOf(scope)
-      if (!this.current(scope) || topology === undefined || topology.nodes.length === 0) return
+      const { topologies } = await this.paseoOf(scope)
+      if (!this.current(scope) || !topologies.some(({ nodes }) => nodes.length > 0)) return
       const requested = ids === undefined ? undefined : new Set(ids)
-      if (requested !== undefined && !topology.nodes.some(node => matchesNode(node, requested))) return
-      if (topology.edges.length === 0) {
-        const nodes = topology.nodes.filter(node => requested?.has(node.session.id) === true)
-        return nodes.length === 0 ? undefined : mergeTopology([], { ...topology, nodes }, [])
+      if (requested !== undefined && !topologies.some(({ nodes }) => nodes.some(node => matchesNode(node, requested)))) return
+      if (!topologies.some(({ edges }) => edges.length > 0)) {
+        const snapshots = topologies.map(snapshot => ({
+          ...snapshot, nodes: snapshot.nodes.filter(node => requested?.has(node.session.id) === true),
+        }))
+        return snapshots.some(({ nodes }) => nodes.length > 0) ? mergeTopology([], snapshots, []) : undefined
       }
-      const merged = await (scope.pointTopology ??= this.run(scope, () => this.mergePoint(topology)))
+      const merged = await (scope.pointTopology ??= this.run(scope, () => this.mergePoint(topologies)))
       if (this.current(scope)) return merged
     } catch {
-      scope.pointTopology = undefined
+      delete scope.pointTopology
     }
   }
 
@@ -216,7 +301,7 @@ export class ExternalCorpus {
     const scope = this.scopeOf()
     if (scope === undefined) return
     const state = await (scope.overview ??= this.run(scope, () => this.materialize(scope)).catch((error: unknown) => {
-      scope.overview = undefined
+      delete scope.overview
       if (!scope.controller.signal.aborted) throw error
       return undefined
     }))
@@ -229,16 +314,18 @@ export class ExternalCorpus {
       this.paseoOf(scope),
     ])
     if (!this.current(scope)) return
-    const native = await this.nativeOf(paseo.topology)
+    const native = await this.nativeOf(paseo.topologies)
     const signal = scope.controller.signal
-    const { refs, sessions, foldPending } = await loadExternalSessions(harnesses.harnesses, harnesses.complete, this.versions, signal)
+    const { remotes } = this.registry.sources()
+    const complete = harnesses.complete && paseo.complete && (this.remoteRefresh?.ready ?? true)
+    const { refs, sessions, foldPending } = await loadExternalSessions(harnesses.harnesses, complete, this.versions, signal)
     if (!this.current(scope)) return
-    const topology = mergeTopology(refs, paseo.topology, native)
+    const topology = mergeTopology(refs, paseo.topologies, native)
     const pending = sessions.reduce((count, session) => count + Number(session.activity === null), 0)
     for (const [id, { meta }] of topology.stubs) {
       const facts = headerFactsOf({ ...meta }) as HeaderFacts
-      const session = hostSessionOf(id, facts, '', { title: meta.title })
-      sessions.push({ ...session, updatedAt: meta.updatedAt, source: 'paseo', fidelity: meta.fidelity, cotFidelity: meta.cotFidelity })
+      const session = hostSessionOf(id, facts, '', meta.title === undefined ? {} : { title: meta.title })
+      sessions.push({ ...session, updatedAt: meta.updatedAt, source: 'paseo', fidelity: meta.fidelity, cotFidelity: meta.cotFidelity, ...hostFieldsOf(meta) })
     }
     const decorated = (session: HostSession): HostSession => {
       const overlay = topology.overlays.get(session.id)
@@ -248,8 +335,9 @@ export class ExternalCorpus {
     const state: OverviewState = {
       topology,
       rows: new Map(sessions.map(session => [session.id, decorated(session)])),
-      complete: harnesses.complete && paseo.complete,
+      complete,
       pending,
+      ...(remotes === undefined ? {} : { hostLabels: Object.fromEntries(remotes.map(({ hostId, label }) => [hostId, label])) }),
     }
     scope.state = state
     const run = this.writeTail.then(() => this.run(scope, () => foldPending(this.coldReads, this.bounds, (session) => {
@@ -259,7 +347,7 @@ export class ExternalCorpus {
       }
       state.rows.set(session.id, decorated(session))
       state.pending--
-      state.view = undefined
+      delete state.view
       this.onChange?.()
     })))
     this.writeTail = run.catch(() => {})

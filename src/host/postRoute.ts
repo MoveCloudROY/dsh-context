@@ -25,7 +25,10 @@ interface ObserveFace {
   observeSession?(id: string, options: unknown): Promise<unknown>
 }
 
-export type ObserveSession = (id: string, options: unknown) => Promise<unknown>
+export interface ObserveSession {
+  (id: string, options: unknown): Promise<unknown>
+  prepare?(id: string): Promise<void>
+}
 export type ObserveProvider = (ctx: Context) => ObserveSession | undefined
 
 export function reply(value: unknown): Response {

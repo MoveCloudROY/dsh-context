@@ -82,6 +82,7 @@ async function coldHeadOf(
 ): Promise<{ head: unknown; asOfSeq?: number } | null> {
   const read = observe
   if (read === undefined) return null
+  await read.prepare?.(id)
   return await coldReads.admit(async () => {
     const observation = await read(id, { projectionMode: 'none' })
     const release = leaseOf(observation)

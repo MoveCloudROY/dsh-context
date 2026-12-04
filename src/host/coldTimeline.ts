@@ -77,6 +77,7 @@ export function createColdTimelineStates(ctx: Context, bounds: FoldBounds, optio
       cache.touch()
       const observe = observer(ctx)
       if (observe === undefined) return null
+      await observe.prepare?.(sessionId)
       const read = async (): Promise<ColdTimelineStateEntry | null> => {
         const observation = await observe(sessionId, { projectionMode: 'none' })
         const release = leaseOf(observation)

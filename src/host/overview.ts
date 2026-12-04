@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { DAY_KEY_RE, dayKeyOf } from '../shared/days'
+import { isRemoteHostId } from '../shared/external'
 import type {
   BackfillCoverage,
   OverviewCoverage,
@@ -34,6 +35,7 @@ import {
   daysOf,
   groupCountsOf,
   matches,
+  rowsOfHost,
   rowsOfSource,
   pageOf,
   pageRowOf,
@@ -122,6 +124,7 @@ function scopeOf(value: unknown): ParsedScope {
     ...(group === undefined ? {} : { group }),
     ...(query === undefined ? {} : { query }),
     ...(source === undefined ? {} : { source }),
+    ...(isRemoteHostId(data.host) ? { host: data.host } : {}),
   }
 }
 
@@ -177,6 +180,7 @@ function filtersOf(parsed: ParsedRequest, now: number): Filters {
     query: (scope.query ?? '').trim().toLowerCase(),
     pick: parsed.pick,
     ...(scope.source === undefined ? {} : { source: scope.source }),
+    ...(scope.host === undefined ? {} : { host: scope.host }),
   }
 }
 
@@ -189,6 +193,7 @@ interface FeedView {
   coverage: BackfillCoverage
   filters: Filters
   external: boolean
+  hostLabels?: Record<string, string>
 }
 
 function coverageOf(native: BackfillCoverage, external: ExternalOverview | undefined): BackfillCoverage {
@@ -208,7 +213,9 @@ function valueOf(parsed: ParsedRequest, revision: string, cost: CostSource, data
     return {
       revision,
       pricingReady,
-      summary: summaryOf(data.allRows, data.rows, data.filters, cost, data.coverage, data.external, data.sourceRows.length),
+      summary: summaryOf(
+        data.allRows, data.rows, data.filters, cost, data.coverage, data.external, data.sourceRows.length, data.hostLabels,
+      ),
     }
   }
   if (parsed.part === 'days') {
@@ -469,8 +476,8 @@ export function watchOverviewRoute(
 
       const materialize = async (parsed: ParsedRequest, scanned: ScanResult): Promise<OverviewValue> => {
         const external = await options.external?.read()
-        if (external === undefined && parsed.scope.source !== undefined) {
-          const { source: _source, ...scope } = parsed.scope
+        if (external === undefined && (parsed.scope.source !== undefined || parsed.scope.host !== undefined)) {
+          const { source: _source, host: _host, ...scope } = parsed.scope
           parsed = { ...parsed, scope }
         }
         const externalKey = external === undefined ? [] : [external.revision]
@@ -566,7 +573,7 @@ export function watchOverviewRoute(
             }
           }
         }
-        const sourceRows = rowsOfSource(rows, filters.source)
+        const sourceRows = rowsOfSource(rowsOfHost(rows, filters.host), filters.source)
         const value = valueOf(parsed, revision, cost, {
           allRows: rows,
           sourceRows,
@@ -576,6 +583,7 @@ export function watchOverviewRoute(
           coverage: coverageOf(backfill.coverage(), external),
           filters,
           external: external !== undefined,
+          ...(external?.hostLabels === undefined ? {} : { hostLabels: external.hostLabels }),
         })
         feed.revision = revision
         rememberServed(feed, requestKey, servedKeysMax)

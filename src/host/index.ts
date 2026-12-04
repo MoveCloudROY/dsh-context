@@ -23,8 +23,9 @@ import { createCodexAdapter } from './external/codex'
 import { ExternalCorpus } from './external/corpus'
 import { createPaseoAdapter } from './external/paseo'
 import type { SessionQueryFace } from './faces'
-import { isExternalSessionId } from '../shared/external'
+import { remoteHostIdOf } from '../shared/external'
 import { ExternalRegistry } from './external/registry'
+import { createRemoteMirrorManager } from './external/remoteMirror'
 import type { ExternalTopology } from './external/topology'
 import { watchExternalRoutes } from './external/routes'
 import { createFallbackActivityDefinition, createFallbackHeadersDefinition, createFallbackTimelineDefinition } from './fallback'
@@ -49,6 +50,7 @@ import { startFoldWorkerChannel } from './foldWorker'
 export const name = 'dsh-context'
 
 const OVERVIEW_WARM_DELAY_MS = 100
+const REMOTE_PROGRESS_MS = 1_500
 
 export const inject = ['sessionProjections']
 
@@ -58,29 +60,72 @@ export function apply(ctx: Context, config: Config): void {
   const catalog = createCatalogService()
   const pricing = createCostSource(catalog)
   const harnessVersion = detectHarnessVersion(ctx)
-  const registry = new ExternalRegistry(config)
-  registry.register(createClaudeAdapter())
-  registry.register(createCodexAdapter())
-  registry.register(createAntigravityAdapter())
-  registry.register(createPaseoAdapter())
   let overview: ReturnType<typeof watchOverviewRoute> | null = null
   let warmTimer: ReturnType<typeof setTimeout> | null = null
+  let disposed = false
   const scheduleOverview = (): void => {
-    if (warmTimer !== null) return
+    if (disposed || warmTimer !== null) return
     warmTimer = setTimeout(() => {
       warmTimer = null
       void overview?.warm()
     }, OVERVIEW_WARM_DELAY_MS)
     ;(warmTimer as { unref?: () => void }).unref?.()
   }
+  let progressAt = -Infinity
+  let progressTimer: ReturnType<typeof setTimeout> | null = null
+  const progressHosts = new Set<string>()
+  const flushProgress = (): void => {
+    progressTimer = null
+    if (progressHosts.size === 0) return
+    progressAt = Date.now()
+    for (const hostId of progressHosts) registry.noteRemoteChange(hostId)
+    progressHosts.clear()
+    scheduleOverview()
+  }
+  const remoteProgress = (hostId: string): void => {
+    if (disposed) return
+    progressHosts.add(hostId)
+    if (progressTimer !== null) return
+    const delay = progressAt + REMOTE_PROGRESS_MS - Date.now()
+    if (delay <= 0) flushProgress()
+    else progressTimer = setTimeout(flushProgress, delay).unref()
+  }
+  const remoteChanged = (hostId: string): void => {
+    if (disposed) return
+    progressHosts.delete(hostId)
+    registry.noteRemoteChange(hostId)
+    scheduleOverview()
+  }
+  const mirrors = createRemoteMirrorManager({ onChange: remoteChanged, onProgress: remoteProgress })
+  const registry = new ExternalRegistry(config, mirrors)
+  registry.register(createClaudeAdapter())
+  registry.register(createCodexAdapter())
+  registry.register(createAntigravityAdapter())
+  registry.register(createPaseoAdapter())
   const sessionQuery = () => ctx.get('sessionQuery') as SessionQueryFace | undefined
-  const external = new ExternalCorpus(registry, coldReads, config, sessionQuery, scheduleOverview)
+  const external = new ExternalCorpus(registry, coldReads, config, sessionQuery, scheduleOverview, mirrors)
   registry.setTopology(ids => external.topology(ids))
-  const observe = (c: Context, topology?: ExternalTopology | null) => observeWithExternal(c, registry, topology)
+  const prepareRemote = async (id: string): Promise<void> => {
+    if (remoteHostIdOf(id) === undefined) return
+    external.refreshRemotes()
+    await registry.prepareRemote(id)
+  }
+  const observe = (c: Context, topology?: ExternalTopology | null) => Object.assign(
+    observeWithExternal(c, registry, topology),
+    { prepare: prepareRemote },
+  )
+  ctx.effect(() => () => {
+    disposed = true
+    if (warmTimer !== null) clearTimeout(warmTimer)
+    warmTimer = null
+    if (progressTimer !== null) clearTimeout(progressTimer)
+    progressTimer = null
+    progressHosts.clear()
+  }, 'dsh-context: overview warm schedule')
   ctx.effect(() => () => { catalog.dispose() }, 'dsh-context: catalog cache')
   ctx.effect(() => () => { registry.dispose() }, 'dsh-context: external registry')
   ctx.effect(() => () => { external.dispose() }, 'dsh-context: external corpus')
-  watchExternalRoutes(ctx, registry, coldReads, config)
+  watchExternalRoutes(ctx, registry, coldReads, config, () => { external.refreshRemotes() })
   watchVersionChannel(ctx, catalog)
   watchBalanceChannel(ctx, harnessVersion ?? '0.0.0')
   watchRecomChannel(ctx)
@@ -88,13 +133,9 @@ export function apply(ctx: Context, config: Config): void {
   watchFleetChannel(ctx, coldReads, {
     familyOf: id => external.familyOf(id),
     observe: async (c, ids) => {
+      await Promise.all(ids.map(prepareRemote))
       const topology = await external.topology(ids)
-      const native = observeOf(c)
-      return async (id, options) => {
-        if (isExternalSessionId(id)) return await registry.observe(id, topology ?? null)
-        const observation = await native?.(id, options)
-        return registry.augmentNative(id, observation, topology)
-      }
+      return observe(c, topology ?? null)
     },
   })
   watchAttachmentChannel(ctx, coldReads)
@@ -104,7 +145,14 @@ export function apply(ctx: Context, config: Config): void {
     ctx.sessionProjections.register(createFallbackActivityDefinition() as never)
     return
   }
-  watchAnalysisChannel(ctx, { coldReads, observe, prepare: sessionId => external.topology([sessionId]) })
+  watchAnalysisChannel(ctx, {
+    coldReads,
+    observe,
+    prepare: async (sessionId) => {
+      await prepareRemote(sessionId)
+      return external.topology([sessionId])
+    },
+  })
   const attribution = createToolAttribution(ctx, harnessVersion)
   watchStepIdentity(ctx)
   const gate = createDetailGate(ctx)
@@ -125,10 +173,6 @@ export function apply(ctx: Context, config: Config): void {
   ctx.sessionProjections.register(createContextHeadersDefinition(name => attribution.ownerOf(name)))
   ctx.sessionProjections.register(createContextActivityDefinition())
   watchTimelineRowSweep(ctx)
-  ctx.effect(() => () => {
-    if (warmTimer !== null) clearTimeout(warmTimer)
-    warmTimer = null
-  }, 'dsh-context: overview warm schedule')
   const backfill = watchActivityBackfill(ctx, coldReads, undefined, {
     ownCache: cache,
     config,

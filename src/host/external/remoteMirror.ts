@@ -1,0 +1,608 @@
+import { randomUUID } from 'node:crypto'
+import { constants, type Stats } from 'node:fs'
+import { copyFile, lstat, mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises'
+import { join, posix, resolve, sep } from 'node:path'
+import { asPlainObject, stringOf } from '../../shared/decode'
+import { isRemoteHostId, type RemoteHostSummary } from '../../shared/external'
+import { storagePathOf } from '../storage'
+import { createPaseoAdapter } from './paseo'
+import { redactRemoteEndpoint } from './remoteConfig'
+import { ALLOWED_MAX_FILE_BYTES, createRemoteTransport, isAllowedRemoteRelPath } from './remoteTransport'
+import type { RemoteFileEntry, RemotePaseoSpec, RemoteTransport } from './remoteTypes'
+
+interface MirrorManifestFile extends RemoteFileEntry {
+  syncedBytes: number
+  lastAccessedAt: number
+}
+
+interface MirrorManifest {
+  version: 1
+  hostId: string
+  label?: string
+  lastSyncAt?: number
+  files: Record<string, MirrorManifestFile>
+}
+
+interface MirrorRoots {
+  hostId: string
+  label: string
+  root: string
+  paseo: string
+  claude: string
+  codex: string
+  antigravity: string
+}
+
+interface MirrorOptions {
+  rootDir?: string
+  maxBytesPerHost?: number
+  chunkBytes?: number
+  transportFactory?: (spec: RemotePaseoSpec) => RemoteTransport
+  now?: () => number
+  onChange?: (hostId: string) => void
+  onProgress?: (hostId: string) => void
+}
+
+interface SyncOptions {
+  force?: boolean
+  signal?: AbortSignal
+}
+
+interface HostSyncOptions extends SyncOptions {
+  prioritySessionIds?: readonly string[]
+}
+
+interface SyncPass {
+  controller: AbortController
+  priority: Set<string>
+  result: Promise<boolean>
+  unbounded: boolean
+  waiters: Set<(result: boolean) => void>
+}
+
+interface HostState {
+  spec: RemotePaseoSpec
+  roots: MirrorRoots
+  controller: AbortController
+  signal: AbortSignal
+  manifest: MirrorManifest
+  loaded: Promise<void>
+  status: RemoteHostSummary['status']
+  retryAt: number
+  backoff: number
+  running: SyncPass | null
+  queued: SyncPass | null
+}
+
+interface SyncProgress {
+  touched: Set<string>
+  changed: boolean
+  dirty: boolean
+}
+
+const MIN_BACKOFF_MS = 30_000
+const MAX_BACKOFF_MS = 300_000
+const PROGRESS_INTERVAL_MS = 250
+const optionalFlags: Partial<Pick<typeof constants, 'O_NOFOLLOW' | 'O_NONBLOCK'>> = constants
+const READ_FLAGS = constants.O_RDONLY | (optionalFlags.O_NOFOLLOW ?? 0) | (optionalFlags.O_NONBLOCK ?? 0)
+const APPEND_FLAGS = constants.O_WRONLY | constants.O_APPEND | (optionalFlags.O_NOFOLLOW ?? 0)
+
+function finiteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function nonnegativeInteger(value: unknown): value is number {
+  return finiteNumber(value) && Number.isInteger(value) && value >= 0
+}
+
+function byteCount(value: unknown): value is number {
+  return nonnegativeInteger(value) && value <= ALLOWED_MAX_FILE_BYTES
+}
+
+function manifestFile(path: string, value: unknown): MirrorManifestFile | null {
+  const row = asPlainObject(value)
+  if (row === null || row.relPath !== path || !isAllowedRemoteRelPath(path)) return null
+  const { absPath, size, mtimeMs, ino, syncedBytes, lastAccessedAt } = row
+  if (typeof absPath !== 'string' || absPath === '' || !byteCount(size) || !finiteNumber(mtimeMs) || !nonnegativeInteger(ino)
+    || !byteCount(syncedBytes) || syncedBytes > size || !finiteNumber(lastAccessedAt)) return null
+  return { relPath: path, absPath, size, mtimeMs, ino, syncedBytes, lastAccessedAt }
+}
+
+async function statIfPresent(path: string): Promise<Stats | null> {
+  try {
+    return await lstat(path)
+  } catch (error) {
+    if (asPlainObject(error)?.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function directory(path: string, create: boolean): Promise<boolean | null> {
+  const info = await statIfPresent(path)
+  if (info !== null) return info.isDirectory()
+  if (!create) return null
+  await mkdir(path, { recursive: true, mode: 0o700 })
+  return (await lstat(path)).isDirectory()
+}
+
+async function readManifest(root: string, hostId: string): Promise<MirrorManifest | null> {
+  const path = join(root, 'manifest.json')
+  const info = await statIfPresent(path)
+  if (info === null || !info.isFile() || info.nlink !== 1) return null
+  const file = await open(path, READ_FLAGS)
+  try {
+    const opened = await file.stat()
+    if (opened.dev !== info.dev || opened.ino !== info.ino || opened.nlink !== 1 || opened.size !== info.size) return null
+    const value: unknown = JSON.parse(await file.readFile('utf8'))
+    const row = asPlainObject(value)
+    if (row?.version !== 1 || row.hostId !== hostId) return null
+    const rows = asPlainObject(row.files)
+    if (rows === null) return null
+    const files: MirrorManifest['files'] = {}
+    for (const [relPath, value] of Object.entries(rows)) {
+      const entry = manifestFile(relPath, value)
+      if (entry !== null) files[relPath] = entry
+    }
+    const label = stringOf(row.label)
+    const lastSyncAt = row.lastSyncAt
+    return { version: 1, hostId, files, ...(label === undefined ? {} : { label }), ...(finiteNumber(lastSyncAt) ? { lastSyncAt } : {}) }
+  } finally {
+    await file.close()
+  }
+}
+
+async function writeAtomically(path: string, signal: AbortSignal, write: (file: FileHandle) => Promise<void>, append = false) {
+  signal.throwIfAborted()
+  const temporary = `${path}.${randomUUID()}.tmp`
+  let staged = false
+  try {
+    if (append) {
+      await copyFile(path, temporary, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL)
+      staged = true
+    }
+    const file = await open(temporary, append ? APPEND_FLAGS : 'wx', 0o600)
+    staged = true
+    try {
+      await write(file)
+    } finally {
+      await file.close()
+    }
+    signal.throwIfAborted()
+    await rename(temporary, path)
+  } catch (error) {
+    if (staged || asPlainObject(error)?.code !== 'EEXIST') await unlink(temporary).catch(() => null)
+    throw error
+  }
+}
+
+async function download(
+  file: FileHandle, transport: RemoteTransport, entry: RemoteFileEntry, offset: number, chunkBytes: number, signal: AbortSignal,
+): Promise<number> {
+  let size = entry.size
+  while (true) {
+    signal.throwIfAborted()
+    const chunk = await transport.readChunk(entry, offset, chunkBytes, signal)
+    signal.throwIfAborted()
+    if (chunk === null || !byteCount(chunk.size) || chunk.size < size || chunk.data.length > chunkBytes) {
+      throw new Error('Remote mirror file changed or could not be read')
+    }
+    size = chunk.size
+    const end = offset + chunk.data.length
+    if (end > size || chunk.eof !== (end === size) || (end === offset && !chunk.eof)) {
+      throw new Error('Invalid remote mirror chunk range')
+    }
+    await file.writeFile(chunk.data)
+    offset = end
+    if (chunk.eof) return size
+  }
+}
+
+function matchesTranscript(path: string, ids: ReadonlySet<string>): boolean {
+  const parts = path.split('/')
+  if (parts[0] === 'antigravity') return ids.has(parts[2])
+  return ids.has(posix.basename(path, '.jsonl')) || (parts[4] === 'subagents' && ids.has(parts[3]))
+}
+
+async function listFiles(transport: RemoteTransport, signal: AbortSignal, ids?: ReadonlySet<string>) {
+  signal.throwIfAborted()
+  const entries = await transport.listFiles(ids === undefined ? undefined : { sessionIds: ids }, signal)
+  signal.throwIfAborted()
+  if (entries === null) throw new Error('Remote mirror listing failed')
+  return entries
+}
+
+async function selectTranscripts(
+  host: HostState, transport: RemoteTransport, entries: readonly RemoteFileEntry[], priority: ReadonlySet<string>, signal: AbortSignal,
+): Promise<RemoteFileEntry[]> {
+  const { nodes } = await createPaseoAdapter().discoverTopology({ root: host.roots.paseo })
+  const referenced = { claude: new Set<string>(), codex: new Set<string>(), antigravity: new Set<string>(), dsh: new Set<string>() }
+  for (const { targetRef } of nodes) {
+    if (targetRef !== undefined) referenced[targetRef.harness].add(targetRef.nativeSessionId)
+  }
+  const selected = new Map<string, { entry: RemoteFileEntry; priority: boolean }>()
+  for (const entry of entries) {
+    const path = entry.relPath
+    const harness = path.startsWith('claude/') ? 'claude' : 'antigravity'
+    if (!path.startsWith('claude/') && !path.startsWith('antigravity/')) continue
+    const urgent = matchesTranscript(path, priority)
+    if (urgent || matchesTranscript(path, referenced[harness])) selected.set(path, { entry, priority: urgent })
+  }
+  const codexReferences = referenced.codex
+  if ((codexReferences.size > 0 || priority.size > 0) && entries.some(entry => entry.relPath.startsWith('codex/'))) {
+    const addCodex = async (ids: ReadonlySet<string>, urgent: boolean) => {
+      for (const entry of await listFiles(transport, signal, ids)) {
+        if (entry.relPath.startsWith('codex/')) selected.set(entry.relPath, { entry, priority: urgent })
+      }
+    }
+    for (const id of priority) codexReferences.delete(id)
+    if (codexReferences.size > 0) await addCodex(codexReferences, false)
+    if (priority.size > 0) await addCodex(priority, true)
+  }
+  return [...selected.values()]
+    .sort((a, b) => Number(b.priority) - Number(a.priority) || b.entry.mtimeMs - a.entry.mtimeMs)
+    .map(({ entry }) => entry)
+}
+
+function waitForPass(pass: SyncPass, signal?: AbortSignal): Promise<boolean> {
+  if (signal === undefined) {
+    pass.unbounded = true
+    return pass.result
+  }
+  return new Promise((resolve) => {
+    const finish = (result: boolean) => {
+      signal.removeEventListener('abort', abort)
+      pass.waiters.delete(finish)
+      resolve(result)
+    }
+    const abort = () => {
+      finish(false)
+      if (!pass.unbounded && pass.waiters.size === 0) pass.controller.abort()
+    }
+    pass.waiters.add(finish)
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
+
+export class RemoteMirrorManager {
+  readonly #base: string
+  readonly #maxBytes: number
+  readonly #chunkBytes: number
+  readonly #transportFactory: (spec: RemotePaseoSpec) => RemoteTransport
+  readonly #now: () => number
+  readonly #onChange: MirrorOptions['onChange']
+  readonly #onProgress: MirrorOptions['onProgress']
+  readonly #hosts = new Map<string, HostState>()
+  readonly #pending = new Map<string, Promise<boolean>>()
+  readonly #lifetime = new AbortController()
+
+  constructor(options: MirrorOptions = {}) {
+    this.#base = resolve(options.rootDir ?? storagePathOf('remote-paseo'))
+    this.#maxBytes = options.maxBytesPerHost ?? 512 * 1024 * 1024
+    this.#chunkBytes = options.chunkBytes ?? 256 * 1024
+    this.#transportFactory = options.transportFactory ?? createRemoteTransport
+    this.#now = options.now ?? Date.now
+    this.#onChange = options.onChange
+    this.#onProgress = options.onProgress
+  }
+
+  configure(specs: readonly RemotePaseoSpec[]): void {
+    if (this.#lifetime.signal.aborted) return
+    const configured = new Set<string>()
+    for (const spec of specs) {
+      if (!isRemoteHostId(spec.id)) continue
+      configured.add(spec.id)
+      const host = this.#hosts.get(spec.id)
+      if (host !== undefined && host.spec.endpoint === spec.endpoint
+        && host.spec.sshTarget === spec.sshTarget && host.spec.transport === spec.transport) {
+        if (host.spec.label !== spec.label) host.roots.label = spec.label
+        host.spec = spec
+        continue
+      }
+      host?.controller.abort()
+      this.#hosts.set(spec.id, this.#createHost(spec, host !== undefined))
+    }
+    for (const [id, host] of this.#hosts) {
+      if (configured.has(id)) continue
+      host.controller.abort()
+      this.#hosts.delete(id)
+    }
+  }
+
+  #createHost(spec: RemotePaseoSpec, invalidate: boolean): HostState {
+    const root = join(this.#base, spec.id)
+    const controller = new AbortController()
+    const roots: MirrorRoots = {
+      hostId: spec.id,
+      label: spec.label,
+      root,
+      paseo: join(root, 'paseo'),
+      claude: join(root, 'claude', 'projects'),
+      codex: join(root, 'codex'),
+      antigravity: join(root, 'antigravity', 'brain'),
+    }
+    const host: HostState = {
+      spec,
+      roots,
+      controller,
+      signal: AbortSignal.any([controller.signal, this.#lifetime.signal]),
+      manifest: { version: 1, hostId: spec.id, files: {} },
+      loaded: Promise.resolve(),
+      status: 'idle',
+      retryAt: 0,
+      backoff: 0,
+      running: null,
+      queued: null,
+    }
+    host.loaded = this.#load(host, invalidate, this.#pending.get(spec.id)).catch(() => {})
+    return host
+  }
+
+  async #load(host: HostState, invalidate: boolean, previous: Promise<boolean> | undefined): Promise<void> {
+    await previous
+    if (host.signal.aborted || !(await this.#hostDirectory(host, false))) return
+    const manifest = await readManifest(host.roots.root, host.spec.id)
+    if (manifest === null) return
+    host.manifest = manifest
+    if (invalidate) {
+      delete manifest.lastSyncAt
+      for (const file of Object.values(manifest.files)) file.syncedBytes = 0
+    } else if (manifest.label !== undefined && host.spec.label === redactRemoteEndpoint(host.spec.endpoint)
+      && host.roots.label !== manifest.label) {
+      host.roots.label = manifest.label
+      this.#notify(host.spec.id, this.#onProgress)
+    }
+  }
+
+  hosts(): RemoteHostSummary[] {
+    return [...this.#hosts.values()].map(({ spec, roots, status, manifest: { lastSyncAt } }) => ({
+      hostId: spec.id,
+      label: roots.label,
+      transport: spec.transport,
+      status,
+      ...(lastSyncAt === undefined ? {} : { lastSyncAt }),
+    }))
+  }
+
+  mirrorRoots(hostId: string): MirrorRoots | undefined {
+    const host = this.#hosts.get(hostId)
+    if (host !== undefined) return { ...host.roots }
+  }
+
+  syncHost(hostId: string, options?: HostSyncOptions): Promise<boolean> {
+    const host = this.#hosts.get(hostId)
+    const signal = options?.signal
+    if (host === undefined || host.signal.aborted || signal?.aborted) return Promise.resolve(false)
+    const priority = new Set(options?.prioritySessionIds)
+    const running = host.running
+    if (running !== null && !running.controller.signal.aborted && [...priority].every(id => running.priority.has(id))) {
+      return waitForPass(running, signal)
+    }
+    const queued = host.queued
+    if (queued !== null && !queued.controller.signal.aborted) {
+      for (const id of priority) queued.priority.add(id)
+      return waitForPass(queued, signal)
+    }
+    if (running === null && options?.force !== true && this.#now() < host.retryAt) return Promise.resolve(false)
+    return waitForPass(this.#schedule(host, priority), signal)
+  }
+
+  #schedule(host: HostState, priority: Set<string>): SyncPass {
+    const id = host.spec.id
+    const controller = new AbortController()
+    const signal = AbortSignal.any([host.signal, controller.signal])
+    const previous = this.#pending.get(id) ?? Promise.resolve(false)
+    const result = previous.then(async () => {
+      if (host.queued === pass) host.queued = null
+      host.running = pass
+      await host.loaded
+      if (signal.aborted) return false
+      return this.#sync(host, priority, signal)
+    }).catch(() => false).then((completed) => {
+      host.running = null
+      if (this.#pending.get(id) === result) this.#pending.delete(id)
+      for (const finish of pass.waiters) finish(completed)
+      return completed
+    })
+    const pass: SyncPass = { controller, priority, result, unbounded: false, waiters: new Set() }
+    if (host.running === null) host.running = pass
+    else host.queued = pass
+    this.#pending.set(id, result)
+    return pass
+  }
+
+  async syncAll(options?: SyncOptions): Promise<void> {
+    const ids = [...this.#hosts.keys()].values()
+    const worker = async () => {
+      for (const id of ids) {
+        if (options?.signal?.aborted) return
+        await this.syncHost(id, options)
+      }
+    }
+    await Promise.all([worker(), worker()])
+  }
+
+  ensureSessionSynced(hostId: string, nativeSessionId: string, signal?: AbortSignal): Promise<boolean> {
+    return this.syncHost(hostId, { force: true, prioritySessionIds: [nativeSessionId], ...(signal === undefined ? {} : { signal }) })
+  }
+
+  touch(hostId: string, relPath: string): void {
+    const host = this.#hosts.get(hostId)
+    if (host === undefined) return
+    const at = this.#now()
+    void host.loaded.then(() => {
+      if (Object.hasOwn(host.manifest.files, relPath)) {
+        const file = host.manifest.files[relPath]
+        file.lastAccessedAt = Math.max(at, file.lastAccessedAt)
+      }
+    })
+  }
+
+  async dispose(): Promise<void> {
+    this.#lifetime.abort()
+    await Promise.all([...this.#pending.values(), ...[...this.#hosts.values()].map(host => host.loaded)])
+    this.#hosts.clear()
+  }
+
+  async #sync(host: HostState, priority: ReadonlySet<string>, signal: AbortSignal): Promise<boolean> {
+    const previous = host.status
+    host.status = 'syncing'
+    const progress: SyncProgress = { touched: new Set(), changed: false, dirty: false }
+    try {
+      const transport = this.#transportFactory(host.spec)
+      try {
+        const info = await transport.probe(signal)
+        signal.throwIfAborted()
+        if (info === null) throw new Error('Remote mirror host is offline')
+        const hostname = stringOf(info.hostname)
+        if (hostname !== undefined && host.spec.label === redactRemoteEndpoint(host.spec.endpoint) && host.roots.label !== hostname) {
+          host.roots.label = hostname
+          this.#notify(host.spec.id, this.#onProgress)
+        }
+        await this.#transfer(host, transport, priority, progress, signal)
+      } finally {
+        await transport.dispose?.()
+      }
+      const lastSyncAt = this.#now()
+      await this.#save(host, signal, lastSyncAt)
+      host.manifest.lastSyncAt = lastSyncAt
+      host.status = 'ready'
+      host.retryAt = 0
+      host.backoff = 0
+      return true
+    } catch {
+      if (!host.signal.aborted) await this.#checkpoint(host, progress, host.signal).catch(() => null)
+      if (signal.aborted) host.status = previous
+      else {
+        host.status = 'offline'
+        host.backoff = host.backoff === 0 ? MIN_BACKOFF_MS : Math.min(MAX_BACKOFF_MS, host.backoff * 2)
+        host.retryAt = this.#now() + host.backoff
+      }
+      return false
+    } finally {
+      if (progress.changed && !host.signal.aborted) this.#notify(host.spec.id, this.#onChange)
+    }
+  }
+
+  #notify(hostId: string, callback: MirrorOptions['onChange']): void {
+    if (this.#lifetime.signal.aborted) return
+    try {
+      callback?.(hostId)
+    } catch {
+      return
+    }
+  }
+
+  async #transfer(
+    host: HostState, transport: RemoteTransport, priority: ReadonlySet<string>, progress: SyncProgress, signal: AbortSignal,
+  ): Promise<void> {
+    if (!(await this.#hostDirectory(host, true))) throw new Error('Unsafe remote mirror directory')
+    const entries = await listFiles(transport, signal)
+    for (const entry of entries) {
+      if (entry.relPath.startsWith('paseo/')) await this.#syncFile(host, transport, entry, progress, signal)
+    }
+    await this.#checkpoint(host, progress, signal)
+    if (progress.changed) this.#notify(host.spec.id, this.#onProgress)
+    if (!(await this.#hostDirectory(host, false))) throw new Error('Unsafe remote mirror directory')
+    const transcripts = await selectTranscripts(host, transport, entries, priority, signal)
+    let lastProgress = -Infinity
+    for (const entry of transcripts) {
+      if (await this.#syncFile(host, transport, entry, progress, signal)) {
+        const now = this.#now()
+        if (now - lastProgress >= PROGRESS_INTERVAL_MS) {
+          lastProgress = now
+          this.#notify(host.spec.id, this.#onProgress)
+        }
+      }
+    }
+    await this.#evict(host, progress, signal)
+  }
+
+  async #hostDirectory(host: HostState, create: boolean): Promise<boolean | null> {
+    const base = await directory(this.#base, create)
+    return base === true ? directory(host.roots.root, create) : base
+  }
+
+  async #filePath(host: HostState, relPath: string, create: boolean): Promise<string | false | null> {
+    const path = resolve(host.roots.root, relPath)
+    if (!path.startsWith(host.roots.root + sep) || !isAllowedRemoteRelPath(relPath)) return false
+    const root = await this.#hostDirectory(host, create)
+    if (root !== true) return root
+    let parent = host.roots.root
+    for (const part of relPath.split('/').slice(0, -1)) {
+      parent = join(parent, part)
+      const info = await directory(parent, create)
+      if (info !== true) return info
+    }
+    return path
+  }
+
+  async #syncFile(
+    host: HostState, transport: RemoteTransport, entry: RemoteFileEntry, progress: SyncProgress, signal: AbortSignal,
+  ): Promise<boolean> {
+    signal.throwIfAborted()
+    const { relPath, size, ino, mtimeMs, absPath } = entry
+    const path = await this.#filePath(host, relPath, true)
+    if (typeof path !== 'string') return false
+    const info = await statIfPresent(path)
+    if (info !== null && (!info.isFile() || info.nlink !== 1)) return false
+    const transcript = !relPath.startsWith('paseo/')
+    if (transcript) progress.touched.add(relPath)
+    const previous = Object.hasOwn(host.manifest.files, relPath) ? host.manifest.files[relPath] : null
+    const localSize = info?.size
+    let offset = 0
+    if (previous !== null && previous.ino === ino && previous.absPath === absPath && localSize === previous.syncedBytes) {
+      if (previous.syncedBytes === size && previous.size === size && previous.mtimeMs === mtimeMs) return false
+      if (transcript && size > previous.syncedBytes) offset = previous.syncedBytes
+    }
+    let syncedBytes = size
+    await writeAtomically(path, signal, async (file) => {
+      syncedBytes = await download(file, transport, entry, offset, this.#chunkBytes, signal)
+    }, offset > 0)
+    host.manifest.files[relPath] = { relPath, absPath, ino, mtimeMs, size: syncedBytes, syncedBytes, lastAccessedAt: this.#now() }
+    progress.changed = progress.dirty = true
+    return true
+  }
+
+  async #checkpoint(host: HostState, progress: SyncProgress, signal: AbortSignal): Promise<void> {
+    if (!progress.dirty) return
+    await this.#save(host, signal)
+    progress.dirty = false
+  }
+
+  async #save(host: HostState, signal: AbortSignal, lastSyncAt = host.manifest.lastSyncAt): Promise<void> {
+    if (!(await this.#hostDirectory(host, true))) throw new Error('Unsafe remote mirror directory')
+    const path = join(host.roots.root, 'manifest.json')
+    const info = await statIfPresent(path)
+    if (info !== null && (!info.isFile() || info.nlink !== 1)) throw new Error('Unsafe remote mirror manifest')
+    const manifest = { ...host.manifest, label: host.roots.label, ...(lastSyncAt === undefined ? {} : { lastSyncAt }) }
+    await writeAtomically(path, signal, file => file.writeFile(JSON.stringify(manifest)))
+  }
+
+  async #evict(host: HostState, progress: SyncProgress, signal: AbortSignal): Promise<void> {
+    const files = Object.values(host.manifest.files)
+    let size = files.reduce((total, file) => total + file.size, 0)
+    if (size <= this.#maxBytes) return
+    const candidates = files.filter(({ relPath }) => !relPath.startsWith('paseo/') && !progress.touched.has(relPath))
+      .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt)
+    for (const file of candidates) {
+      signal.throwIfAborted()
+      const path = await this.#filePath(host, file.relPath, false)
+      if (path === false) continue
+      if (path !== null) {
+        const info = await statIfPresent(path)
+        if (info !== null) {
+          if (!info.isFile() || info.nlink !== 1) continue
+          await unlink(path)
+        }
+      }
+      Reflect.deleteProperty(host.manifest.files, file.relPath)
+      progress.changed = progress.dirty = true
+      size -= file.size
+      if (size <= this.#maxBytes) break
+    }
+  }
+}
+
+export function createRemoteMirrorManager(options?: MirrorOptions): RemoteMirrorManager {
+  return new RemoteMirrorManager(options)
+}

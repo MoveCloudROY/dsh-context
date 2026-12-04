@@ -50,7 +50,7 @@ export interface SessionMaterialization {
   values: Record<string, unknown>
 }
 
-export interface HostSession extends Pick<OverviewRow, 'source' | 'orchestrator' | 'fidelity' | 'cotFidelity'> {
+export interface HostSession extends Pick<OverviewRow, 'source' | 'orchestrator' | 'fidelity' | 'cotFidelity' | 'hostId' | 'hostLabel'> {
   id: string
   title: string
   explicitTitle?: string

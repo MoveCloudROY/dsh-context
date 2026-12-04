@@ -71,6 +71,8 @@ export const Config = z.object({
   externalCodexDir: volatileField(z.string().default('').loose()),
   externalAntigravityDir: volatileField(z.string().default('').loose()),
   externalPaseoDir: volatileField(z.string().default('').loose()),
+  externalPaseoRemotes: volatileField(z.string().default('').loose()),
+  externalPaseoSavedHosts: volatileField(z.union(['on', 'off']).default('off').loose()),
 })
 
 export function resolveBounds(config: Config | undefined): FoldBounds {

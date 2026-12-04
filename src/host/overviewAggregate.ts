@@ -21,6 +21,7 @@ import type {
   TimingTotals,
 } from '../shared/types'
 import type { CostSource } from './cost'
+import { hostFieldsOf } from './external/remoteScope'
 import { TIMING_OPTIONAL, optionalNumOf } from './overviewDecode'
 import { activityTotalsOf, familyMetricsOf, type HostRow, type HostSession, type HostTimeline, type WorkspaceState } from './overviewCorpus'
 
@@ -49,6 +50,7 @@ export interface Filters {
   query: string
   pick: OverviewPick | null
   source?: OverviewSourceFilter
+  host?: string
 }
 
 
@@ -135,6 +137,11 @@ export function rowsOfSource(rows: HostRow[], source: OverviewSourceFilter | und
     if (scoped !== undefined) filtered.push(scoped)
   }
   return filtered
+}
+
+export function rowsOfHost(rows: HostRow[], host: string | undefined): HostRow[] {
+  if (host === undefined || host === 'all') return rows
+  return rows.filter(row => (row.session.hostId ?? 'local') === host)
 }
 
 function rowUpdatedAt(row: HostRow): number {
@@ -288,13 +295,14 @@ function partsOf(rows: readonly HostRow[], admit: (key: string) => boolean): Ove
 }
 
 export function summaryOf(
-  allRows: readonly HostRow[],
+  allRows: HostRow[],
   rows: readonly HostRow[],
   filters: Filters,
   cost: CostSource,
   coverage: BackfillCoverage,
   external: boolean,
   sessionsTotal: number,
+  hostLabels?: Record<string, string>,
 ): OverviewSummary {
   const admit = dayPredicate(filters)
   const tokenParts = partsOf(rows, admit)
@@ -340,8 +348,19 @@ export function summaryOf(
       to: dayKeyOf(filters.window.end ?? Date.now()),
     },
     coverage,
-    ...(external ? sourceCountsOf(allRows, filters) : {}),
+    ...(external ? sourceCountsOf(rowsOfHost(allRows, filters.host), filters) : {}),
+    ...(hostLabels === undefined ? {} : { hostLabels, hostCounts: hostCountsOf(allRows, filters) }),
   }
+}
+
+function hostCountsOf(rows: HostRow[], filters: Filters): Record<string, number> {
+  const counts = new Map<string, number>()
+  for (const row of rowsOfSource(rows, filters.source)) {
+    if (!matches(row, filters)) continue
+    const host = row.session.hostId ?? 'local'
+    counts.set(host, (counts.get(host) ?? 0) + 1)
+  }
+  return Object.fromEntries(counts)
 }
 
 function sourceCountsOf(rows: readonly HostRow[], filters: Filters): Pick<OverviewSummary, 'sourceCounts' | 'sourceAllCount'> {
@@ -423,6 +442,7 @@ export function pageRowOf(row: HostRow, cost: CostSource): OverviewPageRow {
     parts: compositionPartsOf(timeline),
     total: timeline?.total ?? 0,
     costUsd: cost.usd(row.totals.usage),
+    ...hostFieldsOf(session),
   }
   if (session.cwd !== undefined) pageRow.cwd = session.cwd
   if (row.group !== undefined) pageRow.group = row.group

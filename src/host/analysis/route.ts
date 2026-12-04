@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { ANALYSIS_PARTS, ANALYSIS_VERSION, type AnalysisPart, type SessionAnalysisResponse } from '../../shared/analysis'
+import { parseExternalSessionId, type ExternalSourceKind } from '../../shared/external'
 import { type ColdReadGate, makeColdReadGate } from '../coldRead'
 import type { ExternalTopology } from '../external/topology'
 import { makeFoldCache, type FoldCache } from '../foldCache'
@@ -108,9 +109,9 @@ async function withChildren(
   }
 }
 
-function cotOptionsOf(sessionId: string): Parameters<typeof analyzeCot>[1] {
-  if (sessionId.startsWith('ext:codex:')) return { cotFidelity: 'summary' }
-  if (sessionId.startsWith('ext:paseo:')) return { cotFidelity: 'none' }
+function cotOptionsOf(source: ExternalSourceKind | undefined): Parameters<typeof analyzeCot>[1] {
+  if (source === 'codex') return { cotFidelity: 'summary' }
+  if (source === 'paseo') return { cotFidelity: 'none' }
   return undefined
 }
 
@@ -127,6 +128,13 @@ async function analyzeSession(
     const parent = analysisObservationOf(observed)
     if (parent === null) return null
     const { events, inheritedEventCount } = parent
+    const requestedId = parseExternalSessionId(sessionId)
+    const hostId = requestedId?.hostId
+    let source = requestedId?.source
+    if (source === 'paseo' && hostId !== undefined) {
+      const resolved = parseExternalSessionId(asRecord(asRecord(observed)?.header)?.id)
+      if (resolved?.hostId === hostId) source = resolved.source
+    }
     const revision = revisionOf(observed)
     const cached = cache.get(sessionId, entry => entry.revision === revision && entry.persistence === persistence)
     const additions: Parts = {}
@@ -149,12 +157,14 @@ async function analyzeSession(
     }
     for (const part of requested) {
       switch (part) {
-        case 'cot': await serve(part, revision, () => analyzeCot(events, cotOptionsOf(sessionId))); break
+        case 'cot': await serve(part, revision, () => analyzeCot(events, cotOptionsOf(source))); break
         case 'skills': await serve(part, revision, () => analyzeSkills(events as Parameters<typeof analyzeSkills>[0])); break
         case 'taskFlow': await serve(part, revision, () => analyzeTaskFlow(events)); break
         case 'delegation':
           await withChildren(observe, childIdsOf(parent, sessionId), (children, key) => serve(
-            part, revision === undefined ? undefined : key, () => analyzeDelegation(events, { children, inheritedEventCount }),
+            part, revision === undefined ? undefined : key, () => analyzeDelegation(events, {
+              children, inheritedEventCount, ...(hostId === undefined ? {} : { hostId }),
+            }),
           ))
           break
       }

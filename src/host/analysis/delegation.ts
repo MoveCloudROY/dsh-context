@@ -2,7 +2,7 @@ import { posix } from 'node:path'
 import { commandArgsRecordOf, markersOfText } from '../../shared/commands'
 import { asPlainObject, stringOf } from '../../shared/decode'
 import { estimateTextTokens } from '../../shared/estimate'
-import { isExternalSessionId, parseExternalSessionId, type HarnessKind } from '../../shared/external'
+import { isExternalSessionId, parseExternalSessionId, scopeExternalSessionId, type HarnessKind } from '../../shared/external'
 import { kindOfCall, parseCallArgs, pathOfArgs } from '../../shared/fileOps'
 
 type DelegationSource = HarnessKind | 'paseo'
@@ -71,6 +71,7 @@ type ChildObservation = { events: readonly unknown[]; inheritedEventCount?: numb
 type ChildInput = readonly unknown[] | ChildObservation
 
 export interface DelegationOptions {
+  hostId?: string
   inheritedEventCount?: number
   children?: ReadonlyMap<string, ChildInput> | Readonly<Record<string, ChildInput>>
 }
@@ -242,10 +243,11 @@ function timeIndex(rows: readonly { time: number }[], time: number): number {
   return lo
 }
 
-function knownId(source: DelegationSource, raw: string): string {
-  if (source === 'dsh' || isExternalSessionId(raw)) return raw
-  const id = `ext:${source}:${raw}`
-  return isExternalSessionId(id) ? id : raw
+function knownId(source: DelegationSource, raw: string, hostId: string | undefined): string {
+  if (source === 'dsh') return raw
+  const id = isExternalSessionId(raw) ? raw : `ext:${source}:${raw}`
+  if (!isExternalSessionId(id)) return raw
+  return hostId === undefined ? id : scopeExternalSessionId(id, hostId)
 }
 
 type Catalog = Dispatch & { id: string }
@@ -304,9 +306,9 @@ function launchOf(point: Point, callId: string, name: string, args: Fields | nul
   }
 }
 
-function fixOf(point: Point, name: string, args: Fields | null, paseo: PaseoCall | undefined): Fix | undefined {
+function fixOf(point: Point, name: string, args: Fields | null, paseo: PaseoCall | undefined, hostId: string | undefined): Fix | undefined {
   const native = name === 'send_message' || name === 'SendMessage'
-  const target = paseo?.action === 'send' ? knownId('paseo', paseo.value)
+  const target = paseo?.action === 'send' ? knownId('paseo', paseo.value, hostId)
     : native ? stringOf(args?.agent) ?? stringOf(args?.agent_id) ?? stringOf(args?.recipient) : undefined
   const text = paseo?.action === 'send' ? paseo.text : stringOf(args?.message) ?? stringOf(args?.content) ?? ''
   if (target === undefined || !FIX_TEXT.test(text)) return
@@ -319,7 +321,7 @@ function isFailure(text: string, error: boolean): boolean {
     || markers.timedOut === true || markers.stopped === true || markers.denied === true
 }
 
-function returnedOf(event: Event): { id: string; result: Outcome } | undefined {
+function returnedOf(event: Event, hostId: string | undefined): { id: string; result: Outcome } | undefined {
   const message = asPlainObject(event.data.message) ?? event.data
   const source = asPlainObject(message.source)
   const text = textOf(message.content)
@@ -348,7 +350,7 @@ function returnedOf(event: Event): { id: string; result: Outcome } | undefined {
     if (paseo !== null) {
       const sender = /\bsource-agent-id="([^"]+)"/u.exec(paseo[1])?.[1]
       if (sender === undefined) return
-      id = knownId('paseo', sender)
+      id = knownId('paseo', sender, hostId)
       const kind = /\bkind="([^"]+)"/u.exec(paseo[1])?.[1]
       if (kind === 'agent-message') {
         output = textTokens(paseo[2].replace(/&(amp|lt|gt|quot|apos);/gu, (entity, key: string) => XML_ENTITIES.get(key) as string))
@@ -362,7 +364,7 @@ function returnedOf(event: Event): { id: string; result: Outcome } | undefined {
       const taskId = /<task-id>([^<]+)<\/task-id>/u.exec(claude[1])?.[1]
       const status = /<status>(completed|failed|stopped)<\/status>/u.exec(claude[1])?.[1]
       if (taskId === undefined || status === undefined) return
-      id = knownId('claude', taskId)
+      id = knownId('claude', taskId, hostId)
       terminal = true
       failed = status !== 'completed'
       output = textTokens(/<result>([^]*?)<\/result>/u.exec(claude[1])?.[1] ?? '')
@@ -379,7 +381,7 @@ function remember<T>(pending: Map<string, T>, id: string, value: T): void {
   if (pending.size > PENDING_LIMIT) pending.delete(pending.keys().next().value as string)
 }
 
-function collect(events: readonly unknown[], inherited: number) {
+function collect(events: readonly unknown[], inherited: number, hostId: string | undefined) {
   const dispatches = new Map<string, (Launch | Fix)[]>()
   const launches: Launch[] = []
   const fixes: Fix[] = []
@@ -406,7 +408,7 @@ function collect(events: readonly unknown[], inherited: number) {
       const calls = [...paseoCallsOf(shell)]
       const actions: (Launch | Fix)[] = []
       for (const paseo of calls.length === 0 ? [undefined] : calls) {
-        const action = launchOf(point, id, name, args, paseo) ?? fixOf(point, name, args, paseo)
+        const action = launchOf(point, id, name, args, paseo) ?? fixOf(point, name, args, paseo, hostId)
         if (action === undefined) continue
         actions.push(action)
         if ('source' in action) launches.push(action)
@@ -454,7 +456,7 @@ function collect(events: readonly unknown[], inherited: number) {
       pending.delete(id)
       if (!failed && call !== undefined) for (const path of call.paths) if (!reads.has(path)) reads.set(path, point)
       if (!own || started.seq < inherited) return
-      if (actions !== undefined) recordReplies(actions, { ...point, text, failed })
+      if (actions !== undefined) recordReplies(actions, { ...point, text, failed }, hostId)
       if (call === undefined) return
       if (call.review) reviews.push(point)
       const window = { start: call.point.time, end: time }
@@ -503,7 +505,7 @@ function collect(events: readonly unknown[], inherited: number) {
       if (target === data.teamId) addReturn(sender, { ...point, failed: false, terminal: false, output: textTokens(text) })
       if (sender === data.teamId && FIX_TEXT.test(text)) fixes.push({ ...point, target, synchronous: false })
     } else if (type === 'user/message' || type === 'developer/message') {
-      const returned = returnedOf(event)
+      const returned = returnedOf(event, hostId)
       if (returned !== undefined) addReturn(returned.id, returned.result)
     } else if (type === 'assistant/message' && REVIEW_TEXT.test(textOf(asPlainObject(data.message)?.content))) {
       reviews.push(point)
@@ -530,7 +532,7 @@ function paseoResult(raw: string): Fields | null {
   return parseCallArgs(text) ?? (row === null ? null : { agentId: row[1], status: row[2] })
 }
 
-function recordReplies(actions: readonly (Launch | Fix)[], reply: Reply): void {
+function recordReplies(actions: readonly (Launch | Fix)[], reply: Reply, hostId: string | undefined): void {
   if (actions.length === 1) {
     actions[0].result = reply
     return
@@ -538,7 +540,7 @@ function recordReplies(actions: readonly (Launch | Fix)[], reply: Reply): void {
   const responses = [...paseoText(reply.text).matchAll(/^\{(?:[^\r\n]*\}|\r?\n[^]*?^\})[ \t]*\r?$/gmu)].flatMap(([text]) => {
     const data = paseoResult(text)
     const id = stringOf(data?.agentId)
-    return id === undefined ? [] : [{ text, id: knownId('paseo', unquote(id)), title: unquote(stringOf(data?.title) ?? '') }]
+    return id === undefined ? [] : [{ text, id: knownId('paseo', unquote(id), hostId), title: unquote(stringOf(data?.title) ?? '') }]
   })
   for (const action of actions) {
     const matches = responses.filter(({ id, title }) => 'source' in action ? title === action.label : id === action.target)
@@ -547,7 +549,7 @@ function recordReplies(actions: readonly (Launch | Fix)[], reply: Reply): void {
   }
 }
 
-function identitiesOf(launch: Launch, text: string): string[] {
+function identitiesOf(launch: Launch, text: string, hostId: string | undefined): string[] {
   if (launch.source === 'antigravity') {
     const record = parseCallArgs(text.replace(/^Created At:[^\n]*\nCompleted At:[^\n]*\n\s*/u, '')
       .replace(/^Created the following subagent:\s*(\{[^]*?^\})[^]*$/mu, '$1').trim())
@@ -555,7 +557,7 @@ function identitiesOf(launch: Launch, text: string): string[] {
     return [...new Set(list.flatMap((row) => {
       const nativeId = stringOf(asPlainObject(row)?.conversationId)
       if (nativeId === undefined) return []
-      const id = knownId('antigravity', nativeId)
+      const id = knownId('antigravity', nativeId, hostId)
       return isExternalSessionId(id) ? [id] : []
     }))]
   }
@@ -564,7 +566,7 @@ function identitiesOf(launch: Launch, text: string): string[] {
     : launch.source === 'paseo' ? stringOf(paseo?.agentId)
       ?? /^\s*(?:Agent ID:\s*|Created agent\s+)([\w.-]+)\b/mu.exec(text)?.[1]
       : /^started subagent\s+(\S+)\s*$/u.exec(text.trim())?.[1]
-  return id === undefined ? [] : [knownId(launch.source, launch.source === 'paseo' ? unquote(id) : id)]
+  return id === undefined ? [] : [knownId(launch.source, launch.source === 'paseo' ? unquote(id) : id, hostId)]
 }
 
 function launchOutcome(launch: Launch): Outcome | undefined {
@@ -624,7 +626,7 @@ function nextPaseoLaunches(launches: readonly Launch[]): Map<Launch, number> {
   return next
 }
 
-function branchesOf(parent: Parent): Branch[] {
+function branchesOf(parent: Parent, hostId: string | undefined): Branch[] {
   const { catalogs, launches } = parent
   const branches: Branch[] = []
   const claimed = new Set<string>()
@@ -632,7 +634,7 @@ function branchesOf(parent: Parent): Branch[] {
   const nextLaunches = nextPaseoLaunches(launches)
   for (const launch of launches) {
     const text = launch.result?.text ?? ''
-    const ids = launch.result?.failed === true ? [] : identitiesOf(launch, text)
+    const ids = launch.result?.failed === true ? [] : identitiesOf(launch, text, hostId)
     const result = launchOutcome(launch)
     const backgroundJob = /^started background subagent job (\S+)\s*$/u.exec(text)?.[1]
     const job = parent.jobs.get(launch.callId) ?? (backgroundJob === undefined ? undefined : parent.jobs.get(backgroundJob))
@@ -941,8 +943,9 @@ function findingOf(branch: DelegationBranch): DelegationFinding | undefined {
 }
 
 export function analyzeDelegation(events: readonly unknown[], options: DelegationOptions = {}): DelegationAnalysis {
-  const parent: Parent = { ...collect(events, options.inheritedEventCount ?? 0), intervals: [] }
-  const branches = branchesOf(parent)
+  const { hostId } = options
+  const parent: Parent = { ...collect(events, options.inheritedEventCount ?? 0, hostId), intervals: [] }
+  const branches = branchesOf(parent, hostId)
   const aliases = aliasesOf(branches)
   const outcomes = new Map<Branch, Outcome[]>()
   for (const [id, list] of parent.returns) {
@@ -955,7 +958,7 @@ export function analyzeDelegation(events: readonly unknown[], options: Delegatio
 
   for (const fix of parent.fixes) {
     const resolved = fix.synchronous ? stringOf(paseoResult(fix.result?.text ?? '')?.agentId) : undefined
-    const branch = aliases.get(resolved === undefined ? fix.target : knownId('paseo', unquote(resolved)))
+    const branch = aliases.get(resolved === undefined ? fix.target : knownId('paseo', unquote(resolved), hostId))
     if (branch == null || fix.time < branch.time || fix.result?.failed === true) continue
     branch.fixes.push(fix)
   }

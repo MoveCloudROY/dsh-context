@@ -138,7 +138,7 @@ export interface FleetDetailCounts {
   delegationsCount: number
 }
 
-export interface FleetFamilyRow extends Pick<OverviewRow, 'id' | 'cwd' | 'source' | 'orchestrator' | 'fidelity' | 'cotFidelity' | 'updatedAt'> {
+export interface FleetFamilyRow extends Pick<OverviewRow, 'id' | 'cwd' | 'source' | 'orchestrator' | 'fidelity' | 'cotFidelity' | 'hostId' | 'hostLabel' | 'updatedAt'> {
   title?: string
   parentId?: string
 }
@@ -204,6 +204,8 @@ export interface PluginSettings {
   externalCodexDir?: string
   externalAntigravityDir?: string
   externalPaseoDir?: string
+  externalPaseoRemotes?: string
+  externalPaseoSavedHosts?: 'on' | 'off'
 }
 
 export type SettingsField = keyof PluginSettings
@@ -604,6 +606,7 @@ export interface OverviewScope {
   group?: string | null
   query?: string
   source?: OverviewSourceFilter
+  host?: string
 }
 
 export interface OverviewPick {
@@ -658,6 +661,8 @@ export interface OverviewSummary {
   coverage: BackfillCoverage
   sourceAllCount?: number
   sourceCounts?: Partial<Record<HarnessKind | OrchestratorKind, number>>
+  hostCounts?: Record<string, number>
+  hostLabels?: Record<string, string>
 }
 
 export interface OverviewDay {
@@ -690,6 +695,8 @@ export interface OverviewPageRow {
   orchestrator?: OrchestratorKind
   fidelity?: SessionFidelity
   cotFidelity?: CotFidelity
+  hostId?: string
+  hostLabel?: string
 }
 
 export type OverviewRow = OverviewPageRow

@@ -21,6 +21,7 @@ import { asRecord } from '../record'
 import { NODE_FILE_IO, storagePathOf } from '../storage'
 import { nativeEventOf } from './events'
 import type { HarnessDiscovery } from './registry'
+import { adapterSession, hostFieldsOf, scopeCatalog } from './remoteScope'
 import type { DiscoveredExternalSession } from './types'
 
 const SHARDS = 64
@@ -55,6 +56,7 @@ function keyOf({ adapter, root, session }: Candidate, revision: string, versions
   return createHash('sha256')
     .update(JSON.stringify([
       revision, adapter.version, versions, root, session.ref, session.meta.createdAt, session.meta.inheritedEventCount ?? 0, FOLD_VERSION,
+      ...(session.meta.hostId === undefined ? [] : [session.meta.hostId]),
     ]))
     .digest('hex')
 }
@@ -62,10 +64,21 @@ function keyOf({ adapter, root, session }: Candidate, revision: string, versions
 function baseSession({ session, adapter }: Candidate, signature: string, saved?: SessionMaterialization): HostSession {
   const { meta } = session
   const facts = headerFactsOf({ ...meta }) as SessionMaterialization['facts']
-  const built = saved === undefined
-    ? hostSessionOf(meta.id, facts, signature, { title: meta.title })
-    : hostSessionFromMaterialization({ ...saved, facts, signature, values: { ...saved.values, title: meta.title } })
-  return { ...built, updatedAt: meta.updatedAt, source: adapter.harness, fidelity: meta.fidelity, cotFidelity: meta.cotFidelity }
+  const title = meta.title === undefined ? {} : { title: meta.title }
+  let built: HostSession
+  if (saved === undefined) built = hostSessionOf(meta.id, facts, signature, title)
+  else {
+    const { title: _title, ...values } = saved.values
+    built = hostSessionFromMaterialization({ ...saved, facts, signature, values: { ...values, ...title } })
+  }
+  return {
+    ...built,
+    updatedAt: meta.updatedAt,
+    source: adapter.harness,
+    fidelity: meta.fidelity,
+    cotFidelity: meta.cotFidelity,
+    ...hostFieldsOf(meta),
+  }
 }
 
 function parseExternalMaterialization(value: unknown): SessionMaterialization | undefined {
@@ -90,7 +103,7 @@ async function fold(
 ): Promise<CacheRecord | null> {
   signal.throwIfAborted()
   const { adapter, session } = candidate
-  const log = await adapter.readEvents(session, { signal })
+  const log = await adapter.readEvents(adapterSession(session), { signal })
   signal.throwIfAborted()
   if (log === null) return null
   let timeline = createTimelineState()
@@ -101,8 +114,10 @@ async function fold(
       await new Promise(resolve => setTimeout(resolve, 0))
       signal.throwIfAborted()
     }
-    const event = nativeEventOf(canonical)
-    timeline = applyTimeline(timeline, { ...event, data: asRecord(event.data) ?? undefined }, bounds)
+    const event = nativeEventOf(scopeCatalog(canonical, session.meta.hostId))
+    const { data, ...envelope } = event
+    const value = asRecord(data)
+    timeline = applyTimeline(timeline, value === null ? envelope : { ...envelope, data: value }, bounds)
     activity = applyActivity(activity, event as SessionEvent)
     lastSeq = event.seq
   }
@@ -164,7 +179,7 @@ export async function loadExternalSessions(
         let saved: SessionMaterialization | undefined
         let signature = ''
         try {
-          const stamp = await candidate.adapter.stat(candidate.session)
+          const stamp = await candidate.adapter.stat(adapterSession(candidate.session))
           if (stamp === null) {
             job.candidates.delete(id)
             continue

@@ -118,6 +118,7 @@ export function watchDetailChannel(
           }
           const observe = observer(ctx)
           if (observe === undefined) return reply({ ok: true, value: null })
+          await observe.prepare?.(sessionId)
           const value = await coldReads.admit(async () => {
             const observation = await observe(sessionId, { projectionMode: 'none' })
             const release = leaseOf(observation)

@@ -325,10 +325,11 @@ test('serves all source filters, counts, scoped days and projects and restores t
     summary: { sessions: 5, tokens: 35, coverage: { complete: true, total: 4, covered: 4, remaining: 0 } },
   })
   config.externalSources = 'off'
-  const disabled = await overview(fake, 'summary', { source: 'claude' })
+  const disabled = await overview(fake, 'summary', { source: 'claude', host: 'stale-remote' })
   expect(disabled).toMatchObject({ summary: { sessions: 1, tokens: 2 } })
   expect(disabled).not.toHaveProperty('summary.sourceCounts')
-  expect(await overview(fake, 'page')).toMatchObject({ page: { items: [{ id: 'native', title: 'native' }] } })
+  expect(disabled).not.toHaveProperty('summary.hostCounts')
+  expect(await overview(fake, 'page', { host: 'stale-remote' })).toMatchObject({ page: { items: [{ id: 'native', title: 'native' }] } })
 })
 
 test('reuses disk folds, validates the full cache key and prunes deleted sessions', async () => {
@@ -656,12 +657,11 @@ test('serves Paseo delegations on a mounted native Fleet route and releases the 
   })
   const scan = vi.spyOn(ExternalRegistry.prototype, 'discoverAll').mockImplementation((sources) => {
     expect(inside).toBe(false)
+    const topology = { ...EMPTY, nodes: [native, child], edges: [{ parentId: 'lead', childId: 'helper', kind: 'spawn' as const }] }
     return Promise.resolve({
       harnesses: [],
       complete: true,
-      topology: sources.has('paseo')
-        ? { ...EMPTY, nodes: [native, child], edges: [{ parentId: 'lead', childId: 'helper', kind: 'spawn' }] }
-        : undefined,
+      topologies: sources.has('paseo') ? [topology] : [],
     })
   })
   const release = vi.fn()

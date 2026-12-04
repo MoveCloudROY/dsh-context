@@ -203,7 +203,9 @@ describe('analyzeDelegation', () => {
     assertJson(result)
   })
 
-  it('uses Codex shell envelopes and Paseo topology, waits, notifications, and review sends', () => {
+  it.each(['', 'lab'])('uses Paseo topology, waits, notifications and review sends on host %s', (hostId) => {
+    const worker = `ext:claude${hostId === '' ? '' : '@' + hostId}:claude-worker`
+    const other = `ext:paseo${hostId === '' ? '' : '@' + hostId}:paseo-other`
     const raw = 'Chunk ID: a\nWall time: 0.2 seconds\nProcess exited with code 0\nFinal output:\n'
     const result = analyzeDelegation(trace(
       call(1, 'read', 'bash', { command: 'sed -n "1,12p" ./shared.ts' }), reply(2, 'read'),
@@ -219,11 +221,12 @@ describe('analyzeDelegation', () => {
       reply(87, 'other', '{"agentId":"paseo-other","status":"completed","title":"Compare files"}'),
       call(90, 'echo', 'bash', { command: 'echo "paseo run x"' }), reply(91, 'echo'),
       call(92, 'bad-run', 'bash', { command: 'paseo run # invalid' }), reply(93, 'bad-run'),
-      event('subagent/catalog', 7, { childId: 'ext:claude:claude-worker', childCreatedAt: 6, dispatchedAt: 7, mode: 'external', label: 'Patch reviewer' }),
-      event('subagent/catalog', 67, { childId: 'ext:paseo:paseo-other', childCreatedAt: 66, dispatchedAt: 67, mode: 'external', label: 'Compare files' }),
+      event('subagent/catalog', 7, { childId: worker, childCreatedAt: 6, dispatchedAt: 7, mode: 'external', label: 'Patch reviewer' }),
+      event('subagent/catalog', 67, { childId: other, childCreatedAt: 66, dispatchedAt: 67, mode: 'external', label: 'Compare files' }),
     ), {
+      ...(hostId === '' ? {} : { hostId }),
       children: {
-        'ext:claude:claude-worker': trace(
+        [worker]: trace(
           call(12, 'read', 'bash', { command: 'head -n 2 shared.ts' }), reply(13, 'read'),
           assistant(28, 'A < B & C', { totalTokens: 150 }), childEnd(29),
           assistant(58, 'Patch applied', { totalTokens: 200 }), childEnd(59),
@@ -232,13 +235,13 @@ describe('analyzeDelegation', () => {
     })
     expect(result).toMatchObject({ branchCount: 2, peakConcurrency: 1, serialWaitMs: 47, overlapRate: 0, reviewLoopCount: 1, completedReviewLoopCount: 1 })
     expect(result.branches).toMatchObject([
-      { childId: 'ext:claude:claude-worker', source: 'paseo', harness: 'claude', dispatchSeq: 2, dispatchedAt: 5, finishedAt: 31, status: 'completed', outputTokens: 7, childFilesRead: 1, repeatedFilesRead: 1, repeatedExplorationRate: 1 },
-      { childId: 'ext:paseo:paseo-other', source: 'paseo', dispatchSeq: 12, status: 'completed', durationMs: 22 },
+      { childId: worker, source: 'paseo', harness: 'claude', dispatchSeq: 2, dispatchedAt: 5, finishedAt: 31, status: 'completed', outputTokens: 7, childFilesRead: 1, repeatedFilesRead: 1, repeatedExplorationRate: 1 },
+      { childId: other, source: 'paseo', dispatchSeq: 12, status: 'completed', durationMs: 22 },
     ])
     expect(result.branches[1]).not.toHaveProperty('outputTokens')
     expect(result.branches[1]).not.toHaveProperty('harness')
     expect(result.reviewLoops).toEqual([
-      { childId: 'ext:claude:claude-worker', dispatchSeq: 2, reviewSeq: 7, fixSeq: 8, returnSeq: 9, recheckSeq: 11, fixMs: 25, marginalMs: 28, marginalTokens: 200 },
+      { childId: worker, dispatchSeq: 2, reviewSeq: 7, fixSeq: 8, returnSeq: 9, recheckSeq: 11, fixMs: 25, marginalMs: 28, marginalTokens: 200 },
     ])
     assertJson(result)
   })

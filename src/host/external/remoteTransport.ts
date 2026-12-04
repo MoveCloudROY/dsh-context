@@ -1,0 +1,574 @@
+import { Buffer } from 'node:buffer'
+import { execFile } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import { isIP } from 'node:net'
+import { posix } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { stripVTControlCharacters } from 'node:util'
+import { gunzipSync, gzipSync } from 'node:zlib'
+import { asPlainObject, stringOf } from '../../shared/decode'
+import type {
+  CommandResult,
+  CommandRunner,
+  RemoteChunkResult,
+  RemoteDaemonInfo,
+  RemoteFileEntry,
+  RemotePaseoSpec,
+  RemoteTransport,
+} from './remoteTypes'
+
+export const ALLOWED_MAX_FILE_BYTES = 64 * 1024 * 1024
+const MAX_CHUNK_BYTES = 4 * 1024 * 1024
+const SSH_LIST_BYTES = 1024 * 1024
+const RELAY_BYTES = 32 * 1024
+const MAX_LIST_PAGES = 1024
+const MAX_LIST_FILES = 65_536
+const MAX_COMMAND_BYTES = 16 * 1024 * 1024
+const TERMINAL_TIMEOUT = 10_000
+const CAPTURE_TIMEOUT = 10_000
+const FRAME_ATTEMPTS = 3
+const unsafeArgument = /[\s\p{Cc}]/u
+const uuid = '[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}'
+const credentialNames = ['config.json', 'daemon-keypair.json', 'push-tokens.json', 'local-credential.json']
+const roots = [
+  ['antigravity/brain', '.gemini/antigravity-cli/brain', 4],
+  ['claude/projects', '.claude/projects', 4],
+  ['codex/archived_sessions', '.codex/archived_sessions', 1],
+  ['codex/sessions', '.codex/sessions', 4],
+  ['paseo/agents', '.paseo/agents', 2],
+  ['paseo/projects', '.paseo/projects', 1],
+] as const
+const paths = [
+  /^paseo\/projects\/(?:projects|workspaces)\.json$/u,
+  /^paseo\/agents\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.json$/u,
+  new RegExp(`^claude/projects/[a-zA-Z0-9._-]+/${uuid}\\.jsonl$`, 'u'),
+  new RegExp(`^claude/projects/[a-zA-Z0-9._-]+/${uuid}/subagents/agent-[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\\.jsonl$`, 'u'),
+  /^codex\/sessions\/\d{4}\/(?:0[1-9]|1[0-2])\/(?:0[1-9]|[12]\d|3[01])\/rollout-[a-zA-Z0-9._-]+\.jsonl$/u,
+  /^codex\/archived_sessions\/(?![aA][uU][tT][hH])[a-zA-Z0-9._-]+\.jsonl$/u,
+  /^antigravity\/brain\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/u,
+]
+
+export function isRemoteEndpointArgument(value: string): boolean {
+  return value !== '' && !value.startsWith('-') && !unsafeArgument.test(value)
+}
+
+export function isAllowedRemoteRelPath(relPath: string): boolean {
+  if (unsafeArgument.test(relPath) || relPath.includes('..') || relPath.split('/').includes('.')) return false
+  if (!paths.some(pattern => pattern.test(relPath))) return false
+  if (!relPath.startsWith('paseo/agents/')) return true
+  const name = posix.basename(relPath).toLowerCase()
+  return !name.endsWith('.tmp.json') && !credentialNames.includes(name)
+}
+
+export function parseSshTarget(raw: string): { target: string; port?: number } | null {
+  if (!isRemoteEndpointArgument(raw)) return null
+  const hasScheme = /^ssh:\/\//iu.test(raw)
+  const match = /^(?:([a-zA-Z0-9_][a-zA-Z0-9_.-]*)@)?(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9][a-zA-Z0-9._-]*)(?::(\d+))?$/u
+    .exec(hasScheme ? raw.slice(6) : raw)
+  if (match === null) return null
+  const [, user = '', host, portText = ''] = match
+  if (!hasScheme && portText !== '') return null
+  const address = host.startsWith('[') ? host.slice(1, -1) : host
+  if (address !== host && isIP(address) !== 6) return null
+  const target = user === '' ? address : `${user}@${address}`
+  if (portText === '') return { target }
+  const port = Number(portText)
+  return port >= 1 && port <= 65_535 ? { target, port } : null
+}
+
+export const runCommand: CommandRunner = (command, args, options) => new Promise((resolve, reject) => {
+  execFile(command, args, {
+    encoding: 'buffer',
+    maxBuffer: MAX_COMMAND_BYTES,
+    timeout: options?.timeoutMs ?? TERMINAL_TIMEOUT,
+    ...(options?.signal === undefined ? {} : { signal: options.signal }),
+    killSignal: 'SIGKILL',
+    windowsHide: true,
+  }, (error, stdout, stderr) => {
+    const code = error === null ? 0 : error.code
+    if (typeof code !== 'number') {
+      reject(new Error('Remote command failed to complete'))
+      return
+    }
+    resolve({ stdout, stderr: stderr.toString(), code })
+  })
+})
+
+async function invoke(
+  runner: CommandRunner, command: string, args: readonly string[], timeoutMs: number, signal?: AbortSignal,
+): Promise<CommandResult | null> {
+  try {
+    signal?.throwIfAborted()
+    const result = await runner(command, args, { timeoutMs, ...(signal === undefined ? {} : { signal }) })
+    signal?.throwIfAborted()
+    return result
+  } catch {
+    return null
+  }
+}
+
+function stdoutOf(result: CommandResult | null): Buffer | null {
+  return result?.code === 0 ? result.stdout : null
+}
+
+function jsonOf(data: Buffer | null): unknown {
+  if (data === null) return null
+  try {
+    return JSON.parse(data.toString())
+  } catch {
+    return null
+  }
+}
+
+function daemonInfo(data: Buffer | null): RemoteDaemonInfo | null {
+  const row = asPlainObject(jsonOf(data))
+  if (row === null || (row.connectedDaemon !== undefined && row.connectedDaemon !== 'reachable')) return null
+  const serverId = stringOf(row.serverId)
+  const hostname = stringOf(row.hostname)
+  const homeDir = stringOf(row.homeDir) ?? stringOf(row.home)
+  const version = stringOf(row.daemonVersion) ?? stringOf(row.version)
+  return {
+    ...(serverId === undefined ? {} : { serverId }),
+    ...(hostname === undefined ? {} : { hostname }),
+    ...(homeDir === undefined ? {} : { homeDir }),
+    ...(version === undefined ? {} : { version }),
+  }
+}
+
+const remotePolicy = JSON.stringify([roots, paths.map(pattern => pattern.source).join('|'), credentialNames, ALLOWED_MAX_FILE_BYTES])
+const remoteScript = String.raw`
+import base64, errno, gzip, hashlib, json, os, re, socket, stat, struct, sys
+
+roots, regex, secrets, max_file = json.loads(${JSON.stringify(remotePolicy)})
+mode, args, nonce = json.loads(sys.argv[1])
+pattern = re.compile(regex, re.ASCII)
+home = os.path.realpath(os.environ["HOME"])
+home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+skippable_errnos = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM)
+
+def allowed(path):
+    if ".." in path or "." in path.split("/") or not pattern.fullmatch(path):
+        return False
+    if path.startswith("paseo/agents/"):
+        name = path.rsplit("/", 1)[1].lower()
+        return not name.endswith(".tmp.json") and name not in secrets
+    return True
+
+def open_dir(path):
+    fd = os.dup(home_fd)
+    try:
+        for part in path.split("/"):
+            child = os.open(part, dir_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+def open_file(path, cap):
+    parent, name = path.rsplit("/", 1)
+    directory = open_dir(parent)
+    try:
+        fd = os.open(name, file_flags, dir_fd=directory)
+    finally:
+        os.close(directory)
+    file = os.fdopen(fd, "rb")
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > cap:
+        file.close()
+        raise ValueError("File is outside the read limits")
+    return file, info
+
+def codex_id(path):
+    file, info = open_file(path, max_file)
+    remaining = min(info.st_size, 256 * 1024)
+    with file:
+        while remaining > 0:
+            line = file.readline(remaining)
+            if not line:
+                break
+            remaining -= len(line)
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(row, dict) and row.get("type") == "session_meta":
+                payload = row.get("payload")
+                if isinstance(payload, dict):
+                    identifier = payload.get("id")
+                    if not isinstance(identifier, str) or not identifier:
+                        identifier = payload.get("session_id")
+                    if isinstance(identifier, str) and ".." not in identifier and re.fullmatch("[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,255}", identifier):
+                        return identifier
+    return None
+
+def entries(fd, logical, physical, depth, cursor, identify):
+    children = []
+    try:
+        with os.scandir(fd) as scan:
+            for entry in scan:
+                try:
+                    suffix = "/" if entry.is_dir(follow_symlinks=False) else ""
+                    children.append((entry.name + suffix, entry))
+                except OSError as error:
+                    if error.errno not in skippable_errnos:
+                        raise
+    except OSError as error:
+        if error.errno not in skippable_errnos:
+            raise
+    for name, entry in sorted(children):
+        rel = logical + "/" + name
+        try:
+            if name.endswith("/"):
+                if depth > 1 and (not cursor or rel > cursor or cursor.startswith(rel)):
+                    child = os.open(entry.name, dir_flags, dir_fd=fd)
+                    try:
+                        yield from entries(child, rel[:-1], physical + "/" + entry.name, depth - 1, cursor, identify)
+                    finally:
+                        os.close(child)
+            elif rel > cursor and allowed(rel):
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= max_file:
+                    path = physical + "/" + entry.name
+                    try:
+                        identifier = codex_id(path) if identify and rel.startswith("codex/") else None
+                    except ValueError:
+                        continue
+                    yield [rel, os.path.join(home, path), info.st_size, info.st_mtime_ns / 1000000, info.st_ino, identifier]
+        except OSError as error:
+            if error.errno not in skippable_errnos:
+                raise
+
+def listing(cursor, limit, identify):
+    rows = []
+    size = 32
+    for logical, physical, depth in roots:
+        if cursor.startswith(logical + "/") or logical > cursor:
+            try:
+                directory = open_dir(physical)
+            except OSError as error:
+                if error.errno not in skippable_errnos:
+                    raise
+                continue
+            try:
+                for entry in entries(directory, logical, physical, depth, cursor, identify):
+                    row = json.dumps(entry, separators=(",", ":")).encode()
+                    size += len(row) + 1
+                    if size > limit:
+                        if not rows:
+                            raise ValueError("File entry exceeds listing page capacity")
+                        return b'{"more":true,"files":[' + b",".join(rows) + b"]}"
+                    rows.append(row)
+            finally:
+                os.close(directory)
+    return b'{"more":false,"files":[' + b",".join(rows) + b"]}"
+
+def chunk(rel, absolute, offset, count):
+    if not allowed(rel):
+        raise ValueError("File is outside the allowed paths")
+    for logical, physical, _ in roots:
+        if rel.startswith(logical + "/"):
+            path = physical + rel[len(logical):]
+            break
+    if os.path.join(home, path) != absolute:
+        raise ValueError("File path does not match the remote home")
+    file, info = open_file(path, max_file)
+    with file:
+        file.seek(offset)
+        length = min(count, max(0, info.st_size - offset))
+        data = file.read(length)
+        if len(data) != length:
+            raise ValueError("File was truncated during the read")
+    return struct.pack(">Q", info.st_size) + gzip.compress(data, compresslevel=1)
+
+def probe():
+    info = {"homeDir": home, "hostname": socket.gethostname()}
+    try:
+        file, _ = open_file(".paseo/server-id", 1024)
+        with file:
+            server_id = file.read(1025).decode().strip()
+            if server_id and len(server_id) <= 1024:
+                info["serverId"] = server_id
+    except (OSError, ValueError):
+        pass
+    return json.dumps(info).encode()
+
+action = {
+    "list": lambda: gzip.compress(listing(*args), compresslevel=1),
+    "chunk": lambda: chunk(*args),
+    "probe": probe,
+}[mode]
+try:
+    data = action()
+finally:
+    os.close(home_fd)
+if nonce:
+    payload = base64.b64encode(data).decode()
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    print("\nDSHCTX_BEGIN:" + nonce + ":" + digest)
+    print(payload)
+    print("DSHCTX_END:" + nonce, flush=True)
+else:
+    sys.stdout.buffer.write(data)
+`
+
+type RemoteMode = 'probe' | 'list' | 'chunk'
+type RemoteArgs = ReadonlyArray<string | number | boolean>
+type RemoteRead = (mode: RemoteMode, args: RemoteArgs, signal?: AbortSignal) => Promise<Buffer | null>
+const encodedScript = gzipSync(remoteScript).toString('base64')
+const remoteProgram = `import base64,gzip;exec(gzip.decompress(base64.b64decode('${encodedScript}')))`
+
+function shellQuote(value: string): string {
+  return "'" + value.replaceAll("'", "'\\''") + "'"
+}
+
+function sshCommand(mode: RemoteMode, args: RemoteArgs): string {
+  const inputs = JSON.stringify([mode, args, ''])
+  return `python3 -c ${shellQuote(remoteProgram)} ${shellQuote(inputs)}`
+}
+
+function terminalLines(base64: string): string {
+  return base64.replace(/.{512}(?=.)/gu, '$&\n')
+}
+
+function relayCommand(mode: RemoteMode, args: RemoteArgs, nonce: string): string {
+  const input = Buffer.from(JSON.stringify([mode, args, nonce])).toString('base64')
+  const delimiter = `DSHCTX_PY_${nonce}`
+  return [
+    `python3 - <<'${delimiter}'`,
+    'import base64, gzip, sys',
+    'sys.argv[1:] = [base64.b64decode("""',
+    terminalLines(input),
+    '""").decode()]',
+    'exec(gzip.decompress(base64.b64decode("""',
+    terminalLines(encodedScript),
+    '""")))',
+    delimiter,
+  ].join('\n')
+}
+
+function inflate(data: Buffer, limit: number): Buffer | null {
+  try {
+    return gunzipSync(data, { maxOutputLength: limit })
+  } catch {
+    return null
+  }
+}
+
+function posixAbsolute(path: string): boolean {
+  return path.startsWith('/') && posix.normalize(path) === path && !/[\p{Cc}\\]/u.test(path)
+}
+
+function matchesAbsolutePath(relPath: string, absPath: string): boolean {
+  if (!posixAbsolute(absPath)) return false
+  return roots.some(([logical, physical]) =>
+    relPath.startsWith(`${logical}/`) && absPath.endsWith(`/${physical}${relPath.slice(logical.length)}`))
+}
+
+function fileEntry(value: unknown): { entry: RemoteFileEntry; sessionId: string | null } | null {
+  if (!Array.isArray(value)) return null
+  const [relPath, absPath, size, mtimeMs, ino, sessionId] = value as unknown[]
+  if (typeof relPath !== 'string' || !isAllowedRemoteRelPath(relPath)) return null
+  if (typeof absPath !== 'string' || !matchesAbsolutePath(relPath, absPath)) return null
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 || size > ALLOWED_MAX_FILE_BYTES) return null
+  if (typeof mtimeMs !== 'number' || !Number.isFinite(mtimeMs)) return null
+  if (typeof ino !== 'number' || !Number.isInteger(ino) || ino < 0) return null
+  return { entry: { relPath, absPath, size, mtimeMs, ino }, sessionId: stringOf(sessionId) ?? null }
+}
+
+function sessionMatches(path: string, sessionId: string | null, ids: ReadonlySet<string>): boolean {
+  const parts = path.split('/')
+  const filename = posix.basename(path, posix.extname(path))
+  switch (parts[0]) {
+    case 'antigravity': return ids.has(parts[2])
+    case 'claude': return ids.has(filename) || (parts[4] === 'subagents' && ids.has(parts[3]))
+    case 'codex': return sessionId !== null && ids.has(sessionId)
+    default: return parts[1] === 'projects' || ids.has(filename)
+  }
+}
+
+async function listFiles(
+  read: RemoteRead, limit: number, ids: ReadonlySet<string> | undefined, signal: AbortSignal | undefined,
+): Promise<RemoteFileEntry[] | null> {
+  const files: RemoteFileEntry[] = []
+  let cursor = ''
+  let total = 0
+  for (let pageNumber = 0; pageNumber < MAX_LIST_PAGES && !signal?.aborted; pageNumber++) {
+    const frame = await read('list', [cursor, limit, ids !== undefined && ids.size > 0], signal)
+    if (frame === null) return null
+    const page = asPlainObject(jsonOf(inflate(frame, limit)))
+    if (!Array.isArray(page?.files) || typeof page.more !== 'boolean') return null
+    total += page.files.length
+    if (total > MAX_LIST_FILES) return null
+    const previous = cursor
+    for (const row of page.files as unknown[]) {
+      const decoded = fileEntry(row)
+      if (decoded === null || decoded.entry.relPath <= cursor) return null
+      const { entry, sessionId } = decoded
+      cursor = entry.relPath
+      if (ids === undefined || sessionMatches(cursor, sessionId, ids)) files.push(entry)
+    }
+    if (!page.more) return files
+    if (cursor === previous) return null
+  }
+  return null
+}
+
+async function readChunk(
+  read: RemoteRead, limit: number, entry: Pick<RemoteFileEntry, 'relPath' | 'absPath'>,
+  offset: number, maxBytes: number, signal: AbortSignal | undefined,
+): Promise<RemoteChunkResult | null> {
+  const { relPath, absPath } = entry
+  if (!isAllowedRemoteRelPath(relPath) || !matchesAbsolutePath(relPath, absPath)) return null
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(maxBytes)) return null
+  if (maxBytes < 1 || maxBytes > MAX_CHUNK_BYTES) return null
+  const count = Math.min(maxBytes, limit)
+  const frame = await read('chunk', [relPath, absPath, offset, count], signal)
+  if (frame === null || frame.length < 8) return null
+  const size = Number(frame.readBigUInt64BE())
+  if (size > ALLOWED_MAX_FILE_BYTES) return null
+  const data = inflate(frame.subarray(8), count)
+  if (data === null || data.length !== Math.min(count, Math.max(0, size - offset))) return null
+  return { data, size, eof: offset + data.length >= size }
+}
+
+export function createSshTransport(sshTarget: string, runner: CommandRunner = runCommand): RemoteTransport {
+  const target = parseSshTarget(sshTarget)
+  const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new']
+  if (target?.port !== undefined) args.push('-p', String(target.port))
+  const read: RemoteRead = async (mode, input, signal) => target === null
+    ? null
+    : stdoutOf(await invoke(runner, 'ssh', [...args, '--', target.target, sshCommand(mode, input)], 15_000, signal))
+  return {
+    kind: 'ssh',
+    async probe(signal) { return daemonInfo(await read('probe', [], signal)) },
+    listFiles: (filter, signal) => listFiles(read, SSH_LIST_BYTES, filter?.sessionIds, signal),
+    readChunk: (entry, offset, maxBytes, signal) => readChunk(read, MAX_CHUNK_BYTES, entry, offset, maxBytes, signal),
+  }
+}
+
+function relayFrame(data: Buffer, nonce: string): Buffer | 'mismatch' | null {
+  const text = stripVTControlCharacters(data.toString()).replace(/\s+/gu, '')
+  const begin = `DSHCTX_BEGIN:${nonce}:`
+  const marker = text.indexOf(begin)
+  if (marker < 0) return null
+  const start = marker + begin.length
+  const end = text.indexOf(`DSHCTX_END:${nonce}`, start)
+  if (end < 0) return null
+  const hash = text.slice(start, start + 64)
+  const payload = text.slice(start + 64, end)
+  if (!/^[a-f0-9]{64}$/u.test(hash) || !/^[a-zA-Z0-9+/]+={0,2}$/u.test(payload) || payload.length % 4 !== 0) return 'mismatch'
+  if (createHash('sha256').update(payload).digest('hex') !== hash) return 'mismatch'
+  return Buffer.from(payload, 'base64')
+}
+
+export function createPaseoRelayTransport(endpoint: string, runner: CommandRunner = runCommand): RemoteTransport {
+  const lifetime = new AbortController()
+  let pending = Promise.resolve<unknown>(null)
+  let terminal: { name: string; id?: string } | null = null
+  const call = (args: readonly string[], signal?: AbortSignal, timeoutMs = TERMINAL_TIMEOUT) => isRemoteEndpointArgument(endpoint)
+    ? invoke(runner, 'paseo', ['--host', endpoint, ...args], timeoutMs, signal)
+    : Promise.resolve(null)
+  const cli = async (args: readonly string[], signal?: AbortSignal, timeoutMs?: number) => stdoutOf(await call(args, signal, timeoutMs))
+
+  async function getTerminal(): Promise<string | undefined> {
+    if (terminal !== null && terminal.id === undefined) await killTerminal()
+    if (terminal !== null) return terminal.id
+    const name = `dsh-ctx-sync-${randomBytes(8).toString('hex')}`
+    terminal = { name }
+    const row = asPlainObject(jsonOf(await cli(['terminal', 'create', '--name', name, '--cwd', '/', '--json'])))
+    const id = stringOf(row?.id) ?? stringOf(row?.terminalId)
+    if (id !== undefined && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/u.test(id)) terminal = { name, id }
+    return terminal.id
+  }
+
+  async function capture(id: string, nonce: string, signal: AbortSignal): Promise<Buffer | 'mismatch' | null> {
+    const deadline = performance.now() + CAPTURE_TIMEOUT
+    let backoff = 150
+    while (true) {
+      const remaining = Math.ceil(deadline - performance.now())
+      if (remaining <= 0) return null
+      const output = await cli(['terminal', 'capture', '-S', id], signal, remaining)
+      if (output === null) return null
+      const frame = relayFrame(output, nonce)
+      if (frame !== null) return frame
+      const wait = Math.min(backoff, deadline - performance.now())
+      if (wait > 0) await delay(wait, null, { signal })
+      backoff = Math.min(backoff * 2, 1000)
+    }
+  }
+
+  async function exchange(mode: RemoteMode, args: RemoteArgs, signal: AbortSignal): Promise<Buffer | null> {
+    const id = await getTerminal()
+    if (id === undefined) return null
+    for (let attempt = 0; attempt < FRAME_ATTEMPTS; attempt++) {
+      const nonce = randomBytes(8).toString('hex')
+      const sent = await cli(['terminal', 'send-keys', '-l', id, relayCommand(mode, args, nonce)], signal)
+      if (sent === null || await cli(['terminal', 'send-keys', id, 'Enter'], signal) === null) return null
+      const frame = await capture(id, nonce, signal)
+      if (frame !== 'mismatch') return frame
+    }
+    return null
+  }
+
+  async function killTerminal(): Promise<void> {
+    if (terminal === null) return
+    const { id, name } = terminal
+    terminal = { name }
+    const result = await call(['terminal', 'kill', id ?? name, '--json'])
+    if (result === null) return
+    const error = asPlainObject(asPlainObject(jsonOf(Buffer.from(result.stderr)))?.error)
+    if (result.code === 0 || error?.code === 'TERMINAL_NOT_FOUND') terminal = null
+  }
+
+  const read: RemoteRead = (mode, args, signal) => {
+    const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+    const task = pending.then(async () => {
+      if (combined.aborted) return null
+      const data = await exchange(mode, args, combined).catch(() => null)
+      if (data === null) await killTerminal()
+      return data
+    })
+    pending = task.then(() => null)
+    return task
+  }
+
+  return {
+    kind: 'relay',
+    async probe(signal) {
+      const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+      return daemonInfo(await cli(['status', '--json'], combined))
+    },
+    listFiles: (filter, signal) => listFiles(read, RELAY_BYTES, filter?.sessionIds, signal),
+    readChunk: (entry, offset, maxBytes, signal) => readChunk(read, RELAY_BYTES, entry, offset, maxBytes, signal),
+    async dispose() {
+      lifetime.abort()
+      const cleanup = pending.then(killTerminal)
+      pending = cleanup
+      await cleanup
+    },
+  }
+}
+
+export function createRemoteTransport(spec: RemotePaseoSpec, runner: CommandRunner = runCommand): RemoteTransport {
+  if (spec.transport === 'ssh') return createSshTransport(spec.endpoint, runner)
+  const relay = createPaseoRelayTransport(spec.endpoint, runner)
+  if (spec.sshTarget === undefined) return relay
+  const ssh = createSshTransport(spec.sshTarget, runner)
+  let disposed = false
+  return {
+    ...ssh,
+    kind: relay.kind,
+    async probe(signal) {
+      const info = await relay.probe(signal)
+      return disposed ? null : info ?? ssh.probe(signal)
+    },
+    dispose() {
+      disposed = true
+      return relay.dispose?.()
+    },
+  }
+}
