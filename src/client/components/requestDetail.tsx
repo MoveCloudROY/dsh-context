@@ -1,8 +1,8 @@
 import { formLabelOf } from '../labels'
 import { memo, type ComponentType, type MouseEvent, type ReactElement, type ReactNode } from 'react'
-import type { ContextEventRecord, RequestRecord, SurfaceNode } from '../../shared/types'
+import type { ContextEventRecord, RequestRecord, SurfaceNode, UnrecordedCategory } from '../../shared/types'
 import { plausibleTpsOf } from '../../shared/tps'
-import { partsOf, CATS } from '../categories'
+import { CATS, markUnrecorded, partsOf } from '../categories'
 import { cacheHitPercent } from '../format'
 import type { StepBrief } from '../brief'
 import { blockSummaryOf, callNamesOf, callSummaryOf } from '../callSummary'
@@ -12,6 +12,7 @@ import type { ViewKit } from '../viewkit'
 
 export interface RequestDetailProps {
   request: RequestRecord | null
+  unrecorded?: readonly UnrecordedCategory[]
   prev?: RequestRecord | null
   marker?: ContextEventRecord | null
   brief?: StepBrief | null
@@ -175,7 +176,7 @@ export function makeRequestDetail(
     }
     const parts = delta
       ? CATS.map((c, i) => ({ key: c.key, color: c.color, value: Math.abs(deltas[i]) }))
-      : partsOf(req)
+      : markUnrecorded(partsOf(req), props.unrecorded)
     const legendParts = delta ? parts.map((p, i) => ({ ...p, raw: deltas[i] })) : parts
     return (
       <div className="lc-detail">

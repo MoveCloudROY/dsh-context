@@ -22,8 +22,8 @@ interface ColdPayload {
   value: ContextTimelineDetail
 }
 
-function headPayloadOf(state: TimelineState, cost?: CostSource): { rev: number; head: Snapshot } {
-  return { rev: state.detailRev ?? 0, head: withCost(cost, buildTimelineHead(state)) }
+function headPayloadOf(state: TimelineState, cost: CostSource | undefined, external = false): { rev: number; head: Snapshot } {
+  return { rev: state.detailRev ?? 0, head: withCost(cost, buildTimelineHead(state, external)) }
 }
 
 export interface DetailChannelGate {
@@ -106,7 +106,8 @@ export function watchDetailChannel(
           return failure('dsh-context/bad-request', 'missing sessionId')
         }
         try {
-          const session = isExternalSessionId(sessionId) ? undefined : getSession(sessionId)
+          const external = isExternalSessionId(sessionId)
+          const session = external ? undefined : getSession(sessionId)
           if (session !== undefined && session !== null) {
             const state = gate.stateOf(session, 'contextTimeline') as TimelineState | undefined
             if (state === undefined) return reply({ ok: true, value: null })
@@ -138,8 +139,8 @@ export function watchDetailChannel(
               const events = asRecord(observation)?.events
               if (!Array.isArray(events)) return null
               const state = (await foldLog(events, bounds)).state
-              if (headOnly) return headPayloadOf(state, cost)
-              const detail = buildTimelineDetail(state, bounds)
+              if (headOnly) return headPayloadOf(state, cost, external)
+              const detail = buildTimelineDetail(state, bounds, external)
               if (revision === undefined) return withDetailCost(cost, detail)
               payloads.set(sessionId, { persistence, revision, value: detail })
               return withDetailCost(cost, detail)

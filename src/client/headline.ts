@@ -1,5 +1,5 @@
 import type { ContextBreakdown, ContextPressure, ContextTimeline } from '../shared/types'
-import { anchoredParts, officialParts, type PartsPart } from './categories'
+import { anchoredParts, markUnrecorded, officialParts, type PartsPart } from './categories'
 import { reserveGeometry, type ContextReserve } from './reserve'
 
 export interface Headline {
@@ -44,5 +44,5 @@ export function headlineOf(
     occupancyTokens !== null && tokens > 0 ? tokens : null,
   )
   const reserve = reserveGeometry(window, data.maxOutputTokens)
-  return { tokens, window, pct, parts, ...(reserve !== undefined ? { reserve } : {}) }
+  return { tokens, window, pct, parts: markUnrecorded(parts, data.unrecorded), ...(reserve !== undefined ? { reserve } : {}) }
 }

@@ -3,6 +3,7 @@ import { readdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { unrecordedOf } from '../../shared/categories'
 import { applyActivity, type ActivityState } from '../activity'
 import type { ColdReadGate } from '../coldRead'
 import type { FoldBounds } from '../config'
@@ -12,7 +13,6 @@ import {
   headerFactsOf,
   hostSessionFromMaterialization,
   hostSessionOf,
-  materializedSessionOf,
   parseSessionMaterialization,
   type HostSession,
   type SessionMaterialization,
@@ -26,6 +26,7 @@ import type { DiscoveredExternalSession } from './types'
 const SHARDS = 64
 const YIELD_EVENTS = 2_000
 const SHARD_READERS = 8
+const FOLD_VERSION = 2
 
 interface CacheRecord {
   key: string
@@ -53,7 +54,7 @@ async function readShard(file: string): Promise<Map<string, unknown>> {
 function keyOf({ adapter, root, session }: Candidate, revision: string, versions: OverviewFoldVersions): string {
   return createHash('sha256')
     .update(JSON.stringify([
-      revision, adapter.version, versions, root, session.ref, session.meta.createdAt, session.meta.inheritedEventCount ?? 0,
+      revision, adapter.version, versions, root, session.ref, session.meta.createdAt, session.meta.inheritedEventCount ?? 0, FOLD_VERSION,
     ]))
     .digest('hex')
 }
@@ -65,6 +66,20 @@ function baseSession({ session, adapter }: Candidate, signature: string, saved?:
     ? hostSessionOf(meta.id, facts, signature, { title: meta.title })
     : hostSessionFromMaterialization({ ...saved, facts, signature, values: { ...saved.values, title: meta.title } })
   return { ...built, updatedAt: meta.updatedAt, source: adapter.harness, fidelity: meta.fidelity, cotFidelity: meta.cotFidelity }
+}
+
+function parseExternalMaterialization(value: unknown): SessionMaterialization | undefined {
+  const row = asRecord(value)
+  const values = asRecord(row?.values)
+  const head = asRecord(values?.contextTimeline)
+  if (head === null) return undefined
+  const { unrecorded, ...contextTimeline } = head
+  const materialization = parseSessionMaterialization({ ...row, values: { ...values, contextTimeline } })
+  const categories = unrecordedOf(unrecorded)
+  if (materialization !== undefined && categories !== undefined) {
+    materialization.values.contextTimeline = { ...asRecord(materialization.values.contextTimeline), unrecorded: categories }
+  }
+  return materialization
 }
 
 async function fold(
@@ -93,9 +108,11 @@ async function fold(
   }
   const key = keyOf(candidate, log.revision, versions)
   const { meta } = session
-  const { materialization } = materializedSessionOf(meta.id, { id: meta.id, createdAt: meta.createdAt }, key, {
+  const materialization = parseExternalMaterialization({
+    facts: { id: meta.id, createdAt: meta.createdAt },
+    signature: key,
     asOfSeq: lastSeq,
-    values: { contextTimeline: buildTimelineHead(timeline), contextActivity: { days: activity.days } },
+    values: { contextTimeline: buildTimelineHead(timeline, true), contextActivity: { days: activity.days } },
   })
   return materialization === undefined ? null : { key, materialization }
 }
@@ -154,7 +171,7 @@ export async function loadExternalSessions(
           }
           const key = keyOf(candidate, stamp.revision, versions)
           const old = asRecord(shard.get(id))
-          const materialization = old?.key === key ? parseSessionMaterialization(old.materialization) : undefined
+          const materialization = old?.key === key ? parseExternalMaterialization(old.materialization) : undefined
           if (materialization?.facts.id === id) {
             saved = materialization
             signature = key

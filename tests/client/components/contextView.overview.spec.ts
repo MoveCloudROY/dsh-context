@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, test, vi, afterEach } from 'vitest'
 import { act, createElement as h, useState } from 'react'
-import { DICT_EN } from '../../../src/client/i18n'
+import { DICTS, DICT_EN } from '../../../src/client/i18n'
 import { type OverviewAutoSteps, type SurfaceNode } from '../../../src/shared/types'
 import { TestClientCtx, TestLocale, asClientCtx } from '../helpers/harness'
 import { click, flush, mount, pinRect, query, queryAll, text, until, silenceWindowErrors, makeKit } from '../helpers/kit'
@@ -37,6 +37,52 @@ function viewWith(value: OverviewAutoSteps, sessionId: string, steps: number) {
 }
 
 describe('ContextView — overview face', () => {
+  test.each(['en', 'zh'] as const)('shows recording gaps in composition, request detail, and the browser (%s)', async (locale) => {
+    const View = makeContextView(asClientCtx(new TestClientCtx()), makeKit(locale), createContextSettings(), makeAgentHeads())
+    const seed = stepsTimeline(2)
+    const data = timeline({
+      ...seed,
+      current: { ...seed.current, system: 0, tools: 0, total: 900 },
+      requests: seed.requests.map(req => ({ ...req, system: 0, tools: 0, total: 30 })),
+      unrecorded: ['system', 'tools'],
+    })
+    const m = await mount(h(View, { sessionId: `recording-gaps-${locale}`, useProjection: projectionsFor(data) }))
+    const dict = DICTS[locale]
+    try {
+      const checkLegend = (legend: Element) => {
+        const chips = queryAll(legend, '.lc-chip-unrecorded')
+        assert.equal(chips.length, 2)
+        for (const [i, key] of (['cat.system', 'cat.tools'] as const).entries()) {
+          assert.equal(chips[i].getAttribute('aria-label'), `${dict[key]} ${dict['cat.unrecorded']}`)
+          assert.equal(chips[i].getAttribute('title'), dict['cat.unrecordedTip'])
+          assert.equal(text(query(chips[i], '.lc-chip-nums')), '—')
+        }
+        assert.equal(text(query(queryAll(legend, '.lc-chip')[4], '.lc-chip-nums')), '≈00%')
+      }
+      checkLegend(query(m.container, '.lc-legend'))
+      const rows = queryAll(m.container, '.lc-br-cat-row')
+      for (const row of rows.slice(0, 2)) {
+        assert.equal(row.getAttribute('title'), dict['cat.unrecordedTip'])
+        assert.equal(text(query(row, '.lc-br-cat-count')), dict['cat.unrecorded'])
+        assert.equal(text(query(row, '.lc-br-tokens')), '—')
+        assert.equal(text(query(row, '.lc-br-pct')), '')
+        await click(row)
+        assert.equal(row.getAttribute('aria-expanded'), 'false')
+        assert.equal(row.closest('.lc-br-cat')?.querySelector('.lc-br-body'), null)
+      }
+      assert.equal(text(query(rows[4], '.lc-br-cat-count')), dict['browser.items'].replace('{n}', '0'))
+      assert.equal(text(query(rows[4], '.lc-br-tokens')), '≈0')
+      assert.equal(text(query(rows[4], '.lc-br-pct')), '0%')
+      await click(query(m.container, '.lc-bar'))
+      checkLegend(query(m.container, '.lc-detail .lc-legend'))
+      await click(query(m.container, '.lc-br-mode-ctl [aria-pressed="false"]'))
+      assert.equal(m.container.querySelector('.lc-detail .lc-chip-unrecorded'), null)
+      assert.equal(text(query(queryAll(m.container, '.lc-br-cat-row')[0], '.lc-br-cat-count')), dict['browser.items'].replace('{n}', '0'))
+    } finally {
+      await m.unmount()
+    }
+  })
+
   test('the Overview chip rides right of Duration and clears DNA/Adaptive on activation', async () => {
     const m = await mountRich('sv-overview-chip')
     const mods = buttonByText(m.container, DICT_EN['timeline.dna']).parentElement as HTMLElement

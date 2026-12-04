@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactElement, type ReactNode } from 'react'
 import { assembleCached } from './derivedCache'
 import { UNKNOWN_TOOL_SOURCE, type Category, type HeaderRecord, type HeaderTool, type RequestRecord, type SurfaceNode, type SystemPromptNode } from '../../shared/types'
-import { CATS, CAT_COLOR, partsOf } from '../categories'
+import { isExternalSessionId } from '../../shared/external'
+import { CATS, CAT_COLOR, isUnrecordedCategory, partsOf } from '../categories'
 import { dnaBaseLabel, dnaOf } from '../dna'
 import type { DnaItem } from '../dna'
 import type { ConversationNodeLike } from '../services'
@@ -251,8 +252,8 @@ export function makeContextBrowser(
       sessionScope,
     )
     const headerContent = epoch.values
-    const headerNote = fetchMissNote(t, fetchHeader, epoch.state, epoch.retry, 'browser.headerMetaOnly')
-
+    const headerNote = epoch.state === 'absent' && toolsOpen && isExternalSessionId(sessionScope)
+      ? t('browser.headerMetaOnly') : fetchMissNote(t, fetchHeader, epoch.state, epoch.retry, 'browser.headerMetaOnly')
     const breakdown = req !== null ? req : data.current
     const parts = partsOf(breakdown)
     const total = breakdown.total
@@ -263,7 +264,6 @@ export function makeContextBrowser(
       setCat(null)
       setOpenElem(null)
     }
-
     const toolHits = new Map<string, number>()
     for (const n of view.nodes) {
       if ((n.cat === 'tool' || n.cat === 'skill') && n.tool !== undefined) toolHits.set(n.tool, (toolHits.get(n.tool) ?? 0) + 1)
@@ -348,7 +348,6 @@ export function makeContextBrowser(
     })
     const catBodyIdOf = (key: string): string => `${idBase}-cat-${safeIdPart(key)}`
     const rowBodyIdOf = (key: string): string => `${idBase}-row-${safeIdPart(key)}`
-
     const dnaLabel = (it: DnaItem): string => {
       const base = dnaBaseLabel(it, t, catLabel)
       return it.time !== undefined ? base + ' · ' + fmtTime(it.time) : base
@@ -387,13 +386,12 @@ export function makeContextBrowser(
       setRowKind(null)
       setOpenElem(key)
     }
-
     const toolCount = (c: string): number => inc !== null
       ? inc.counts[c as IncrementCat]
       : countOf(view, byCat, c)
 
     const headerlessOpenable = (c: string): boolean => inc === null && (c === 'system' || c === 'tools') && view.header === null
-
+      && (catTokensOf(c) !== 0 || !isUnrecordedCategory(c, data.unrecorded))
     const singleKeyOf = (c: string): string | null => {
       if (c === 'system') return shownView.system !== null ? 'sys' : null
       if (c === 'tools') {
@@ -404,7 +402,6 @@ export function makeContextBrowser(
       const nodes = shownByCat[c as Category] ?? []
       return nodes.length === 1 ? 'n' + String(nodes[0].seq) : null
     }
-
     const toggleCat = (c: string) => {
       if (dna) {
         if (c === 'system' && shownView.system !== null) { setOpenCat(c); setRowQuery(''); setOpenElem('sys') }
@@ -551,9 +548,11 @@ export function makeContextBrowser(
       const content = headerContent.get(sys.seq)
       if (content === undefined) return <div className="lc-br-note">{headerNote}</div>
       if (content.system === undefined) return <div className="lc-br-note">{t('browser.noSystem')}</div>
-      return <TextSection label={catLabel('system')} text={content.system} rich={rich} lines={lineLabel} />
+      return <>
+        {content.truncated === true ? <div className="lc-br-note">{t('external.truncated')}</div> : null}
+        <TextSection label={catLabel('system')} text={content.system} rich={rich} lines={lineLabel} />
+      </>
     }
-
     const rowsBlock = (
       keys: readonly string[],
       onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void,
@@ -771,7 +770,6 @@ export function makeContextBrowser(
       />
     )
     const pctBase = inc !== null ? inc.total : total
-
     return (
       <div className="lc-card lc-br" ref={rootRef}>
         <div className="lc-br-head">
@@ -941,6 +939,7 @@ export function makeContextBrowser(
                 {CATS.map((c) => {
                   const count = toolCount(c.key)
                   const v = catTokensOf(c.key)
+                  const unrecorded = inc === null && count === 0 && v === 0 && isUnrecordedCategory(c.key, data.unrecorded)
                   const countUp = badges !== null ? badges.counts[c.key] : 0
                   const countDown = badges !== null ? badges.removed[c.key] : 0
                   const tokenUp = badges !== null ? badges.tokenUp[c.key] : 0
@@ -960,6 +959,7 @@ export function makeContextBrowser(
                         onMouseLeave={linked ? () => { if (props.onHoverKey !== undefined) props.onHoverKey(null) } : undefined}
                         /* v8 ignore stop */
                         aria-expanded={open}
+                        title={unrecorded ? t('cat.unrecordedTip') : undefined}
                         {...(open ? { 'aria-controls': catBodyIdOf(c.key) } : {})}
                         onClick={() => { toggleCat(c.key) }}
                       >
@@ -967,7 +967,7 @@ export function makeContextBrowser(
                         <i style={{ background: c.color }} />
                         <span className="lc-br-cat-label">{catLabel(c.key)}</span>
                         <span className="lc-br-count-grp">
-                          <span className="lc-br-cat-count">{t('browser.items', { n: count })}</span>
+                          <span className="lc-br-cat-count">{unrecorded ? t('cat.unrecorded') : t('browser.items', { n: count })}</span>
                           {countUp > 0 ? (
                             <span className="lc-br-delta lc-br-delta-up">{`+${countUp}`}</span>
                           ) : null}
@@ -982,9 +982,9 @@ export function makeContextBrowser(
                           {tokenDown > 0 ? (
                             <span className="lc-br-tdelta lc-br-tdelta-down">{'-' + fmt(tokenDown)}</span>
                           ) : null}
-                          <span className="lc-br-tokens">{'≈' + fmt(v)}</span>
+                          <span className="lc-br-tokens">{unrecorded ? '—' : '≈' + fmt(v)}</span>
                         </span>
-                        <span className="lc-br-pct">{pctBase > 0 ? `${Math.round(v / pctBase * 100)}%` : ''}</span>
+                        <span className="lc-br-pct">{!unrecorded && pctBase > 0 ? `${Math.round(v / pctBase * 100)}%` : ''}</span>
                       </button>
                       {open ? <div className="lc-br-body" id={catBodyIdOf(c.key)}>{catBody(c.key)}</div> : null}
                     </div>

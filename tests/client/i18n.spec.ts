@@ -15,3 +15,11 @@ test('translates analysis labels and preserves every interpolation across all ei
   expect(new Set(stepLabels).size).toBe(8)
   for (const label of stepLabels) expect(label).toMatch(/42$/)
 })
+
+test('translates both recording-gap labels in all eight locales', () => {
+  for (const key of ['cat.unrecorded', 'cat.unrecordedTip'] as const) {
+    const labels = Object.values(DICTS).map(dict => dict[key].trim())
+    expect(labels.every(label => label !== '')).toBe(true)
+    expect(new Set(labels).size).toBe(8)
+  }
+})

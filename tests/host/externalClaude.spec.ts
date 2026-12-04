@@ -9,6 +9,7 @@ import { createClaudeAdapter } from '../../src/host/external/claude'
 import { ExternalRegistry } from '../../src/host/external/registry'
 import type { CanonicalEvent } from '../../src/host/external/types'
 import { createContextHeadersDefinition } from '../../src/host/headers'
+import { estimateSystemContent } from '../../src/shared/estimate'
 import { formatExternalSessionId } from '../../src/shared/external'
 import { assertPlainJson, driveTimeline } from './helpers/projection'
 
@@ -52,6 +53,10 @@ function message(type: 'user' | 'assistant', ms: number, uuid: string, content: 
 
 function textBlock(text: unknown) {
   return { type: 'text', text }
+}
+
+function promptSnapshot(systemPrompt: unknown, uuid?: string) {
+  return { type: 'attachment', uuid, attachment: { type: 'prompt_snapshot', systemPrompt } }
 }
 
 function use(id: unknown, name: unknown, input?: unknown) {
@@ -108,7 +113,7 @@ describe('Claude Code adapter', () => {
     }
 
     const sessions = await adapter.discover({ root })
-    expect(adapter).toMatchObject({ harness: 'claude', version: 1 })
+    expect(adapter).toMatchObject({ harness: 'claude', version: 2 })
     expect(sessions).toHaveLength(2)
     expect(sessions).toEqual(expect.arrayContaining([
       {
@@ -315,6 +320,66 @@ describe('Claude Code adapter', () => {
     }
   })
 
+  test.each([
+    { form: 'string', systemPrompt: 'Follow the user instructions.', texts: ['Follow the user instructions.'] },
+    {
+      form: 'array',
+      systemPrompt: ['Follow the user instructions.', '', 42, null, 'Preserve formatting.\n'],
+      texts: ['Follow the user instructions.', 'Preserve formatting.\n'],
+    },
+  ])('folds and serves a Claude prompt snapshot as a $form', async ({ systemPrompt, texts }) => {
+    await transcript(parent, [promptSnapshot(systemPrompt, 'snapshot')])
+    const found = await session()
+    const log = await adapter.readEvents(found)
+    assert.ok(log)
+    const content = texts.map(textBlock)
+    expect(log.events).toEqual([{
+      seq: 0,
+      timestamp: found.meta.createdAt,
+      type: 'system/message',
+      surfaceOp: 'append',
+      data: { message: { id: 'snapshot', role: 'system', source: { kind: 'claude' }, content } },
+    }])
+    const { view } = driveTimeline(log.events.map(({ timestamp, ...event }) => ({ ...event, time: timestamp })) as never)
+    expect(view.current.system).toBeGreaterThan(0)
+    expect(view.current.system).toBe(estimateSystemContent(content))
+    const expected = { blocks: texts.map(text => ({ kind: 'text', text })), truncated: false }
+    expect(await adapter.readContent(found, { seq: 0, maxChars: 100 })).toEqual(expected)
+    expect(await adapter.readContent(found, { nodeId: 'snapshot', maxChars: 100 })).toEqual(expected)
+  })
+
+  test('keeps the system prompt through compaction and replaces it with each new snapshot', async () => {
+    const first = 'Original system instructions.'
+    const latest = 'The final snapshot changes the system instructions for subsequent requests.'
+    await transcript(parent, [
+      message('user', 0, 'old', 'Previous request'),
+      promptSnapshot(first, 'first-snapshot'),
+      message('assistant', 2, 'old-answer', 'Previous answer'),
+      { type: 'system', subtype: 'compact_boundary', parentUuid: null, logicalParentUuid: 'old-answer' },
+      message('user', 4, 'summary', 'Conversation summary', {}, { isCompactSummary: true }),
+      promptSnapshot('Intermediate instructions.', 'second-snapshot'),
+      promptSnapshot(latest),
+    ])
+    const found = await session()
+    const log = await adapter.readEvents(found)
+    assert.ok(log)
+    expect(log.events[3].data).toMatchObject({ shadowedSeqs: [0, 2], shadowedRange: { start: 0, end: 2 } })
+    expect(log.events[4].sourceEventSeqs).toEqual([0, 2])
+    expect(log.events[5].surfaceOp).toEqual({ op: 'replace', startSeq: 1, endSeq: 1 })
+    expect(log.events[6]).toMatchObject({
+      surfaceOp: { op: 'replace', startSeq: 5, endSeq: 5 },
+      data: { message: { id: 'claude-6', content: [textBlock(latest)] } },
+    })
+    const { state, states, view } = driveTimeline(log.events.map(({ timestamp, ...event }) => ({ ...event, time: timestamp })) as never)
+    expect(states[5].systemTokens).toBe(estimateSystemContent([textBlock(first)]))
+    expect(state.surface.map(node => node.seq)).toEqual([4])
+    expect(state.systems?.map(node => node.seq)).toEqual([6])
+    expect(view.current.system).toBe(estimateSystemContent([textBlock(latest)]))
+    expect(await adapter.readContent(found, { nodeId: 'claude-6', maxChars: 100 })).toEqual({
+      blocks: [{ kind: 'text', text: latest }], truncated: false,
+    })
+  })
+
   test('replaces only the surface prefix identified by a compact boundary', async () => {
     await transcript(parent, [
       message('user', 1, 'old', 'Old prompt'),
@@ -419,6 +484,14 @@ describe('Claude Code adapter', () => {
 
   test('handles malformed variants, missing fields, sparse usage and tool result rows', async () => {
     await transcript(parent, [
+      { type: 'attachment' },
+      { type: 'attachment', attachment: [] },
+      { type: 'attachment', attachment: { type: 'other', systemPrompt: 'Unrelated text' } },
+      promptSnapshot(undefined),
+      promptSnapshot({ text: 'Malformed prompt' }),
+      promptSnapshot(''),
+      promptSnapshot([]),
+      promptSnapshot(['', 123, null]),
       { type: 'assistant', timestamp: -1, message: null },
       { type: 'assistant', message: { model: '<synthetic>' } },
       { type: 'assistant', isApiErrorMessage: true, message: {} },

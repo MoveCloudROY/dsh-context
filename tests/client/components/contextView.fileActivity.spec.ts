@@ -540,20 +540,25 @@ describe('ContextView — targeted content fetch and image loading', () => {
     const historyCtx = new TestClientCtx({ services: { remote: { session: { page } }, 'remote.session': {} } })
     watchHistoryFaces(asClientCtx(historyCtx))
     const ctx = new TestClientCtx({ services: { uiConversation: { imageUrl } } })
-    const fetch = vi.fn(async (route: string) => route.endsWith('/content')
-      ? Response.json({ ok: true, value: { blocks: [{ kind: 'text', text: 'External answer body' }], truncated: false } })
-      : new Response(null, { status: 404 }))
+    const fetch = vi.fn(async (route: string, options: { body: string }) => {
+      if (!route.endsWith('/content')) return new Response(null, { status: 404 })
+      const { seq } = JSON.parse(options.body) as { seq: number }
+      const text = seq === 0 ? 'External system prompt' : 'External answer body'
+      const value = seq === 1 ? null : { blocks: [{ kind: 'text', text }], truncated: false }
+      return Response.json({ ok: true, value })
+    })
     vi.stubGlobal('fetch', fetch)
     const View = makeView(ctx)
     const m = await mount(h(View, {
       sessionId: 'ext:claude:content',
       useProjection: projectionsFor(timeline({
+        systems: [{ seq: 0, time: 0, tokens: 5 }],
         nodes: [
           { seq: 2, cat: 'user', tokens: 400, text: 'image', imgs: 1 },
           { seq: 3, cat: 'assistant', tokens: 20, text: 'answer preview' },
         ],
       }), {
-        contextHeaders: { headers: [{ seq: 1, time: 0, systemTokens: 5, tools: [{ name: 'read', tokens: 4 }] }] },
+        contextHeaders: { headers: [{ seq: 1, time: 0, tools: [{ name: 'read', tokens: 4 }] }] },
       }),
       useChat: sel => sel({ legacy: { nodes: [{
         kind: 'user', seq: 2, content: [{ type: 'image', attachment: { attachmentId: 'att-1', name: 'picture.png' } }],
@@ -563,13 +568,20 @@ describe('ContextView — targeted content fetch and image loading', () => {
       const row = queryAll(m.container, '.lc-br-cat-row').find(button => text(button).includes(DICT_EN[cat]))
       assert.ok(row)
       await click(row)
+      if (cat === 'cat.system') {
+        await until(() => text(m.container).includes('External system prompt'), 'The external system prompt did not land')
+      }
+      if (cat === 'cat.tools') {
+        await until(() => text(m.container).includes(DICT_EN['browser.headerMetaOnly']), 'The tool metadata fallback did not land')
+      }
     }
-    const contentReads = (): number => fetch.mock.calls.filter(([route]) => route.endsWith('/content')).length
+    const contentReads = () => fetch.mock.calls.filter(([route]) => route.endsWith('/content'))
+      .map(([, { body }]) => (JSON.parse(body) as { seq: number }).seq)
     await until(() => text(m.container).includes('External answer body'), 'the external content did not land')
-    assert.equal(contentReads(), 1)
+    assert.deepEqual(contentReads(), [0, 1, 3])
     await act(async () => { historyCtx.dispose() })
     await flush()
-    assert.equal(contentReads(), 1)
+    assert.deepEqual(contentReads(), [0, 1, 3])
     assert.ok(text(m.container).includes('External answer body'))
     assert.equal(page.mock.calls.length, 0)
     assert.equal(imageUrl.mock.calls.length, 0)

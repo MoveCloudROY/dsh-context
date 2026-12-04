@@ -183,7 +183,7 @@ function valueOf(
     ...(aligned === null && parts.has('series') ? ['series'] : []),
   ]
   const partsValue: Record<string, unknown> = {
-    ...(parts.has('head') ? { head: withCost(cost, buildTimelineHead(state)) } : {}),
+    ...(parts.has('head') ? { head: withCost(cost, buildTimelineHead(state, isExternalSessionId(request.sessionId))) } : {}),
     ...(parts.has('series') ? { series: requestRowsOf(aligned ?? state, window.requestsTail) } : {}),
     ...(parts.has('stats') && kernel.values !== undefined ? { stats: kernel.values } : {}),
     ...(aligned === null ? {} : detailPartsOf(aligned, parts, window, archiveTail)),

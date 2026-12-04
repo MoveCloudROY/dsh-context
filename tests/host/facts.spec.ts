@@ -509,8 +509,9 @@ describe('cold sessions', () => {
       assert.deepEqual(value.parts.stats, {
         tokenUsage: { uncachedInputTokens: 16, outputTokens: 14, cacheReadTokens: 12, cacheWriteTokens: 9 },
       })
-      const head = (await call(fake.captured, { sessionId, parts: ['head'] })).value as { parts: Record<string, unknown> }
+      const head = (await call(fake.captured, { sessionId, parts: ['head'] })).value as { parts: { head: { unrecorded?: string[] } } }
       assert.deepEqual(Object.keys(head.parts), ['head'])
+      assert.deepEqual(head.parts.head.unrecorded, ['system', 'tools'])
     }
     const stub = coldCtx({ events: [], revision: 'r1', cache })
     watchFactsChannel(stub.fake.ctx, BOUNDS, { coldReads: OPEN_GATE })

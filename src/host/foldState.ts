@@ -164,8 +164,10 @@ export interface TimelineState {
   assistantAnswerTokens: number
   assistantCallTokens: number
   systemTokens: number
+  systemRecorded?: true
   systems?: SystemPromptNode[]
   toolsTokens: number
+  toolsRecorded?: true
   model?: string
   provider?: string
   reasoningEffort?: string

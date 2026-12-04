@@ -18,6 +18,8 @@ export const DICT_ZH = {
   'cat.skill': '技能注入',
   'cat.assistant': '助手消息',
   'cat.tool': '工具结果',
+  'cat.unrecorded': '未记录',
+  'cat.unrecordedTip': '会话日志未记录此类别。',
   'overview.title': '当前上下文',
   'overview.estimate': 'tokens（估算）',
   'overview.free': '剩余窗口',

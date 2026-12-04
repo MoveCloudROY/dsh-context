@@ -20,6 +20,8 @@ export const DICT_FR = {
   'cat.skill': 'Injections de compétences',
   'cat.assistant': 'Messages de l’assistant',
   'cat.tool': 'Résultats d’outils',
+  'cat.unrecorded': 'Non consigné',
+  'cat.unrecordedTip': 'Cette catégorie ne figure pas dans le journal de la session.',
   'overview.title': 'Contexte actuel',
   'overview.estimate': 'tokens (estimation)',
   'overview.free': 'Fenêtre disponible',

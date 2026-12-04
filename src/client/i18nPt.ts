@@ -20,6 +20,8 @@ export const DICT_PT = {
   'cat.skill': 'Injeções de skills',
   'cat.assistant': 'Mensagens do assistente',
   'cat.tool': 'Resultados de ferramentas',
+  'cat.unrecorded': 'Sem registro',
+  'cat.unrecordedTip': 'Esta categoria não foi registrada no log da sessão.',
   'overview.title': 'Contexto atual',
   'overview.estimate': 'tokens (estimado)',
   'overview.free': 'Janela livre',

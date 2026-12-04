@@ -20,6 +20,8 @@ export const DICT_RU = {
   'cat.skill': 'Навыки',
   'cat.assistant': 'Ассистент',
   'cat.tool': 'Результаты',
+  'cat.unrecorded': 'Нет записи',
+  'cat.unrecordedTip': 'Эта категория не записана в журнале сеанса.',
   'overview.title': 'Текущий контекст',
   'overview.estimate': 'токенов (оценка)',
   'overview.free': 'Свободное окно',

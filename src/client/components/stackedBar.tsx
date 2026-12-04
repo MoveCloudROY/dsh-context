@@ -245,16 +245,17 @@ export function makeLegend(kit: ViewKit): (props: LegendProps) => ReactElement {
         {props.parts.map((p) => {
           const count = p.raw ?? p.value
           const on = props.hoverKey !== undefined && props.hoverKey === p.key
+          const unrecorded = props.delta !== true && p.unrecorded === true
           const sign = props.delta === true && count !== 0 ? ' lc-chip-nums-' + (count > 0 ? 'up' : 'down') : ''
           return (
             <span
               key={p.key}
-              className={'lc-chip' + (on ? ' lc-chip-on' : '')}
-              title={props.delta === true ? undefined : t('overview.ofUsed')}
+              className={'lc-chip' + (on ? ' lc-chip-on' : '') + (unrecorded ? ' lc-chip-unrecorded' : '')}
+              title={unrecorded ? t('cat.unrecordedTip') : props.delta === true ? undefined : t('overview.ofUsed')}
+              aria-label={unrecorded ? `${catLabel(p.key)} ${t('cat.unrecorded')}` : props.onHoverKey !== undefined ? `${catLabel(p.key)} ${fmt(count)}` : undefined}
               {...(props.onHoverKey !== undefined
                 ? {
                   tabIndex: 0,
-                  'aria-label': `${catLabel(p.key)} ${fmt(count)}`,
                   onFocus: () => { props.onHoverKey?.(p.key) },
                   onBlur: () => { props.onHoverKey?.(null) },
                 }
@@ -265,8 +266,8 @@ export function makeLegend(kit: ViewKit): (props: LegendProps) => ReactElement {
               <i style={{ background: p.color }} />
               <span className="lc-chip-label">{catLabel(p.key)}</span>
               <span className={'lc-chip-nums' + sign}>
-                {props.delta === true ? (count > 0 ? '+' : '') + fmt(count) : '≈' + fmt(count)}
-                {props.delta !== true && total > 0 ? <em>{`${Math.round(count / total * 100)}%`}</em> : null}
+                {unrecorded ? '—' : props.delta === true ? (count > 0 ? '+' : '') + fmt(count) : '≈' + fmt(count)}
+                {!unrecorded && props.delta !== true && total > 0 ? <em>{`${Math.round(count / total * 100)}%`}</em> : null}
               </span>
             </span>
           )

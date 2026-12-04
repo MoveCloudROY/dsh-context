@@ -20,6 +20,8 @@ export const DICT_DE = {
   'cat.skill': 'Skill-Injektionen',
   'cat.assistant': 'Assistentennachrichten',
   'cat.tool': 'Tool-Ergebnisse',
+  'cat.unrecorded': 'Nicht erfasst',
+  'cat.unrecordedTip': 'Diese Kategorie wurde im Sitzungsprotokoll nicht erfasst.',
   'overview.title': 'Aktueller Kontext',
   'overview.estimate': 'Tokens (geschätzt)',
   'overview.free': 'Freies Fenster',

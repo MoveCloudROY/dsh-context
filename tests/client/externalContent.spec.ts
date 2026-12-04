@@ -1,6 +1,9 @@
+import { createElement as h } from 'react'
 import { afterEach, expect, test, vi } from 'vitest'
-import { contentFetcherOf, makeExternalContentFetcher } from '../../src/client/externalContent'
+import { contentFetcherOf, makeExternalContentFetcher, useContextContent } from '../../src/client/externalContent'
 import { asClientCtx, TestClientCtx } from './helpers/harness'
+import { click, mount, query, text, until } from './helpers/kit'
+import { Browser, catRow, kit, props, tl } from './components/browserHarness'
 
 const SESSION = 'ext:codex:thread-1'
 
@@ -12,6 +15,49 @@ afterEach(() => {
 function reply(value: unknown): Response {
   return Response.json({ ok: true, value })
 }
+
+test.each(['claude', 'codex'] as const)('loads the %s system prompt on expansion and keeps tool metadata on a content miss', async (source) => {
+  const session = `ext:${source}:fixture`
+  const truncated = source === 'codex'
+  const first = 'Prompt instructions. '.repeat(900)
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(reply({ truncated, blocks: [
+      { kind: 'text', text: first },
+      { kind: 'reasoning', text: 'Excluded from the prompt' },
+      { kind: 'text', text: 'Final instruction.' },
+    ] }))
+    .mockResolvedValueOnce(reply(source === 'claude' ? null : { truncated: false, blocks: [{ kind: 'reasoning', text: 'No schema here' }] }))
+  vi.stubGlobal('fetch', fetch)
+  const ctx = new TestClientCtx()
+  const data = tl({
+    current: { system: 100, tools: 10, user: 0, inject: 0, skill: 0, assistant: 0, tool: 0, total: 110 },
+    systems: [{ seq: 3, time: 3, tokens: 100 }],
+  })
+  const headers = { headers: [{ seq: 4, time: 4, tools: [{ name: 'lookup', tokens: 10 }] }] }
+  function Inspector() {
+    return h(Browser, props({ session, data, headers, ...useContextContent(asClientCtx(ctx), session) }))
+  }
+  const m = await mount(h(Inspector))
+  try {
+    expect(fetch).not.toHaveBeenCalled()
+    await click(catRow(m, 'system'))
+    await until(() => text(m.container).includes('Final instruction.'), 'The system prompt did not render')
+    const prompt = query(m.container, '.lc-br-content')
+    expect(text(prompt)).toContain(first.trim())
+    expect(text(prompt)).not.toContain('Excluded from the prompt')
+    expect(text(prompt).includes(kit.t('external.truncated'))).toBe(truncated)
+    await click(catRow(m, 'tools'))
+    await until(() => text(m.container).includes(kit.t('browser.headerMetaOnly')), 'The tool metadata fallback did not render')
+    expect(text(query(m.container, '.lc-br-body'))).toContain('lookup')
+    expect(fetch.mock.calls.map(([, options]) => JSON.parse(options.body))).toEqual([
+      { sessionId: session, seq: 3, maxChars: 65_536 },
+      { sessionId: session, seq: 4, maxChars: 65_536 },
+    ])
+  } finally {
+    await m.unmount()
+    ctx.dispose()
+  }
+})
 
 test('posts relative targeted reads and maps each supported content block', async () => {
   const fetch = vi.fn().mockResolvedValueOnce(reply({

@@ -20,6 +20,8 @@ export const DICT_ES = {
   'cat.skill': 'Inyecciones de habilidades',
   'cat.assistant': 'Mensajes del asistente',
   'cat.tool': 'Resultados de herramientas',
+  'cat.unrecorded': 'Sin registro',
+  'cat.unrecordedTip': 'Esta categoría no se registró en el historial de la sesión.',
   'overview.title': 'Contexto actual',
   'overview.estimate': 'tokens (estimado)',
   'overview.free': 'Ventana libre',

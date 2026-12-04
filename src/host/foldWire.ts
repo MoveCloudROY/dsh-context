@@ -1,4 +1,4 @@
-import type { CommandRecord, ContextTimelineDetail, RequestRecord, SlimRequestRecord, Snapshot, ToolTimingTotals } from '../shared/types'
+import type { CommandRecord, ContextTimelineDetail, RequestRecord, SlimRequestRecord, Snapshot, ToolTimingTotals, UnrecordedCategory } from '../shared/types'
 import { attachTurnSpans } from '../shared/turnSpans'
 import { copyCostUsage } from './foldMetering'
 import type { FoldBounds } from './config'
@@ -168,8 +168,14 @@ function countsOf(state: TimelineState): NonNullable<Snapshot['counts']> {
     : retainedCountsOf(state)
 }
 
-export function buildTimelineHead(state: TimelineState): Snapshot {
+export function buildTimelineHead(state: TimelineState, external = false): Snapshot {
   const result = headFieldsOf(state)
+  if (external) {
+    const unrecorded: UnrecordedCategory[] = []
+    if (state.systemRecorded !== true && state.systemTokens === 0) unrecorded.push('system')
+    if (state.toolsRecorded !== true && state.toolsTokens === 0) unrecorded.push('tools')
+    if (unrecorded.length > 0) result.unrecorded = unrecorded
+  }
   result.counts = countsOf(state)
   const last = state.requests.at(-1)
   if (last !== undefined) {
@@ -179,10 +185,10 @@ export function buildTimelineHead(state: TimelineState): Snapshot {
   return result
 }
 
-export function buildTimelineDetail(state: TimelineState, bounds: FoldBounds): ContextTimelineDetail {
+export function buildTimelineDetail(state: TimelineState, bounds: FoldBounds, external = false): ContextTimelineDetail {
   return {
     rev: state.detailRev ?? 0,
-    head: buildTimelineHead(state),
+    head: buildTimelineHead(state, external),
     ...detailCollectionsOf(state, bounds, { requests: bounds.maxRequestSteps, events: bounds.maxEvents }),
   }
 }

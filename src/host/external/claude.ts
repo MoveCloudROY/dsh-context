@@ -274,6 +274,17 @@ function textBlocksOf(value: unknown): TextBlock[] {
   return blocks
 }
 
+function systemPromptBlocksOf(value: unknown): TextBlock[] {
+  const values = typeof value === 'string' ? [value] : value
+  if (!Array.isArray(values)) return []
+  const blocks: TextBlock[] = []
+  for (const raw of values) {
+    const text = stringOf(raw)
+    if (text !== undefined) blocks.push({ type: 'text', text })
+  }
+  return blocks
+}
+
 function usageOf(value: unknown): Usage | undefined {
   const row = asPlainObject(value)
   if (row === null) return undefined
@@ -325,6 +336,7 @@ async function eventsOf(rows: AsyncIterable<Row>, fallbackTime: number, query?: 
   const surface: number[] = []
   const rowSeqs = new Map<string, number>()
   let compaction: { data: CompactionData; prefix: number } | undefined
+  let lastSystemSeq: number | undefined
   let seq = 0
   let timestamp = fallbackTime
   let model: string | undefined
@@ -341,7 +353,7 @@ async function eventsOf(rows: AsyncIterable<Row>, fallbackTime: number, query?: 
     id?: string, alias?: string, sourceEventSeqs?: number[],
   ): boolean {
     const current = seq++
-    if (surfaceOp === 'append') surface.push(current)
+    if (surfaceOp === 'append' && type !== 'system/message') surface.push(current)
     if (surfaceOp !== undefined) rememberRow(alias, current)
     if (query !== undefined) {
       if (events.length > 0 || (query.seq !== undefined && query.seq !== current)
@@ -465,6 +477,20 @@ async function eventsOf(rows: AsyncIterable<Row>, fallbackTime: number, query?: 
           },
         }, 'append', `${id}:${callId}`, uuid)
       }
+    } else if (row.type === 'attachment') {
+      const attachment = asPlainObject(row.attachment)
+      if (attachment?.type === 'prompt_snapshot') {
+        const content = systemPromptBlocksOf(attachment.systemPrompt)
+        if (content.length > 0) {
+          const id = uuid ?? `claude-${seq}`
+          const op: CanonicalEvent['surfaceOp'] = lastSystemSeq === undefined
+            ? 'append'
+            : { op: 'replace', startSeq: lastSystemSeq, endSeq: lastSystemSeq }
+          const emittedSeq = seq
+          emit('system/message', { message: { id, role: 'system', source: { kind: 'claude' }, content } }, op, id, uuid)
+          lastSystemSeq = emittedSeq
+        }
+      }
     } else if (row.type === 'system' && row.subtype === 'compact_boundary') {
       const metadata = asPlainObject(row.compactMetadata)
       const preTokens = metadata?.preTokens
@@ -496,7 +522,7 @@ async function eventsOf(rows: AsyncIterable<Row>, fallbackTime: number, query?: 
 export function createClaudeAdapter(): HarnessAdapter {
   return {
     harness: 'claude',
-    version: 1,
+    version: 2,
     discover: config => discover(config.root),
     async stat(session) {
       const path = pathOf(session)

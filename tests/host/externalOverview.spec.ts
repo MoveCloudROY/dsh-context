@@ -336,6 +336,11 @@ test('reuses disk folds, validates the full cache key and prunes deleted session
   const claude = refOf('claude', 'worker')
   const first = adapterOf('codex', [codex])
   const second = adapterOf('claude', [claude])
+  second.readEvents.mockResolvedValue({ revision: '1', events: [
+    ...eventsOf(10),
+    { seq: 3, timestamp: START + 3_000, type: 'request/header', data: { header: { tools: [] } } },
+    { seq: 4, timestamp: START + 4_000, type: 'system/message', surfaceOp: 'append', data: { message: { content: [] } } },
+  ] })
   const config: Config = { externalCodexDir: '/first' }
   const registry = registryOf(config, [first, second])
   const corpus = corpusOf(registry, config)
@@ -356,12 +361,22 @@ test('reuses disk folds, validates the full cache key and prunes deleted session
   })
   const saved = await Promise.all(files.map(async file => JSON.parse(await readFile(join(cacheDirectory(), file), 'utf8')) as unknown))
   expect(saved).toEqual(expect.arrayContaining([
-    expect.objectContaining({ 'ext:codex:worker': expect.objectContaining({ key: expect.any(String) }) }),
+    expect.objectContaining({ 'ext:codex:worker': expect.objectContaining({
+      key: expect.any(String),
+      materialization: expect.objectContaining({ values: expect.objectContaining({
+        contextTimeline: expect.objectContaining({ unrecorded: ['system', 'tools'] }),
+      }) }),
+    }) }),
     expect.objectContaining({ 'ext:claude:worker': expect.objectContaining({ key: expect.any(String) }) }),
   ]))
   corpus.dispose()
   const restart = corpusOf(registry, config)
-  expect((await restart.read())?.revision).toEqual(settled?.revision)
+  const warmed = await restart.read()
+  expect(warmed?.revision).toEqual(settled?.revision)
+  const heads = new Map(warmed?.sessions.map(session => [session.id, session.materialization?.values.contextTimeline]))
+  expect(heads.get(codex.meta.id)).toMatchObject({ unrecorded: ['system', 'tools'] })
+  expect(heads.get(claude.meta.id)).toMatchObject({ current: { system: 0, tools: 0 } })
+  expect(heads.get(claude.meta.id)).not.toHaveProperty('unrecorded')
   expect(first.readEvents).toHaveBeenCalledTimes(1)
   expect(second.readEvents).toHaveBeenCalledTimes(1)
 

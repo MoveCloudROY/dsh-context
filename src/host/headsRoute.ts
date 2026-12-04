@@ -89,7 +89,7 @@ async function coldHeadOf(
       const events = asRecord(observation)?.events
       if (!Array.isArray(events)) return null
       const folded = await foldLog(events, bounds)
-      const head = withCost(cost, buildTimelineHead(folded.state))
+      const head = withCost(cost, buildTimelineHead(folded.state, isExternalSessionId(id)))
       return { head, ...(folded.lastSeq >= 0 ? { asOfSeq: folded.lastSeq } : {}) }
     } finally {
       release()

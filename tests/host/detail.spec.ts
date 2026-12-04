@@ -79,6 +79,27 @@ describe('the detail route', () => {
     assistantMessage(3, { turn: 1, step: 0, usage: { inputTokens: 10, outputTokens: 5 } }),
   ]
 
+  test('serves external recording gaps in cold heads and details, including cached head reads', async () => {
+    const events = [header(1, {}), header(2, { tools: [] }), header(3, {})]
+    const { ctx, captured, dispose } = ctxOf({
+      connection: connectionOf(),
+      sessions: sessionsWith(undefined),
+      sessionQuery: { observeSession: () => Promise.resolve({ events, revision: '2' }) },
+    })
+    watchDetailChannel(ctx, BOUNDS)
+    try {
+      const read = async (sessionId: string, head = false) =>
+        ((await call(captured, { sessionId, head })).value as { head: { unrecorded?: string[] } }).head
+      const external = 'ext:claude:fixture'
+      assert.deepEqual((await read(external, true)).unrecorded, ['system'])
+      assert.deepEqual((await read(external)).unrecorded, ['system'])
+      assert.deepEqual((await read(external, true)).unrecorded, ['system'])
+      assert.ok(!('unrecorded' in await read('native')))
+    } finally {
+      dispose()
+    }
+  })
+
   function liveCtx(state: TimelineState | undefined, events: TimelineEvent[] | null = null): FakeCtx {
     return ctxOf({
       connection: { fetch: { register: () => () => {} } },

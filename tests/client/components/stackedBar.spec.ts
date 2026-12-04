@@ -2,7 +2,7 @@ import { act, createElement as h, useState } from 'react'
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { makeLegend, makeStackedBar, SEGMENT_ANIMATION_MAX } from '../../../src/client/components/stackedBar'
-import { type PartsPart } from '../../../src/client/categories'
+import { markUnrecorded, type PartsPart } from '../../../src/client/categories'
 import { type ContextReserve } from '../../../src/client/reserve'
 import { click, hover, makeKit, mount, query, queryAll, tipRows, unhover, surfaceNode, text } from '../helpers/kit'
 import { makeRequestDetail } from '../../../src/client/components/requestDetail'
@@ -19,6 +19,21 @@ const Legend = makeLegend(kit)
 function part(key: string, value: number, raw?: number): PartsPart {
   return { key, color: '#123456', value, ...(raw !== undefined ? { raw } : {}) }
 }
+
+test('marks only unrecorded zero parts and excludes them from signed-change labels', async () => {
+  const raw = [part('system', 0), part('tools', 0, 8), part('skill', 0, 0), part('system', 1, 0)]
+  assert.equal(markUnrecorded(raw), raw)
+  const parts = markUnrecorded(raw, ['system', 'tools'])
+  assert.deepEqual(parts, [{ ...raw[0], unrecorded: true }, ...raw.slice(1)])
+  const m = await mount(h(Legend, { parts: parts.slice(0, 3) }))
+  const chip = query(m.container, '.lc-chip-unrecorded')
+  assert.equal(chip.getAttribute('aria-label'), 'System Prompt Not recorded')
+  assert.equal(query(chip, '.lc-chip-nums').textContent, '—')
+  await m.update(h(Legend, { parts: parts.slice(0, 3), delta: true }))
+  assert.equal(m.container.querySelector('.lc-chip-unrecorded'), null)
+  assert.equal(query(m.container, '.lc-chip-nums').textContent, '0')
+  await m.unmount()
+})
 
 function HoverHarness(props: { parts: PartsPart[]; max?: number; minBand?: number; reserve?: ContextReserve }) {
   const [hoverKey, setHoverKey] = useState<string | null>(null)

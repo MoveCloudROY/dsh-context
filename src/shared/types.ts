@@ -216,8 +216,11 @@ export interface SurfaceNodeWindow {
   archiveFloor?: number
 }
 
+export type UnrecordedCategory = 'system' | 'tools'
+
 export interface Snapshot extends SurfaceNodeWindow {
   ok: boolean
+  unrecorded?: readonly UnrecordedCategory[]
   unsupported?: {
     current: string
     minimum: string
@@ -536,6 +539,7 @@ export interface ContextHeaders {
 
 export interface HeaderEpochContent {
   system?: string
+  truncated?: true
   tools: Array<{
     name: string
     description?: string

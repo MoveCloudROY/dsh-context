@@ -816,6 +816,7 @@ export function makeContextView(
                 )}
               <RequestDetail
                 request={activeReq}
+                unrecorded={data.unrecorded}
                 prev={timelineMode === 'delta' && activeIdx >= 0 ? (activeIdx > 0 ? displayRequests[activeIdx - 1] : null) : undefined}
                 /* v8 ignore next 1 */
                 marker={activeReq !== null ? markerOf(activeReq) : undefined}

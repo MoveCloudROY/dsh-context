@@ -1,4 +1,5 @@
 import { estimateSystemTokens } from '../shared/estimate'
+import { isUnrecordedKey, unrecordedOf } from '../shared/categories'
 import type { ActivityDay, ActivityTally, ContextActivity, ContextBreakdown, ContextHeaders, ContextPressure, ContextTimeline, CostConfidence, CostModelUsage, SystemPromptNode, TimingTotals, TokenUsage, ToolTimingTotals } from '../shared/types'
 
 import { asRecord } from '../shared/decode'
@@ -191,6 +192,14 @@ function costFastOk(value: unknown): boolean {
   })
 }
 
+function unrecordedFastOk(value: unknown): boolean {
+  if (!Array.isArray(value)) return value === undefined
+  const first: unknown = value[0]
+  const second: unknown = value[1]
+  return isUnrecordedKey(first)
+    && (value.length === 1 || (value.length === 2 && isUnrecordedKey(second) && first !== second))
+}
+
 export function timelineOf(value: unknown): ContextTimeline | null {
   const data = asRecord(value)
   if (data === null) return null
@@ -203,6 +212,7 @@ export function timelineOf(value: unknown): ContextTimeline | null {
     && recordsOnly(data.events)
     && recordsOnly(data.nodes)
     && recordsOnly(data.archive)
+    && unrecordedFastOk(data.unrecorded)
     && systemsFastOk(data.systems)
     && timingFastOk(data.timing)
     && costFastOk(data.cost)
@@ -222,8 +232,10 @@ export function timelineOf(value: unknown): ContextTimeline | null {
   const generatedReasoning = optNumOf(data.generatedReasoning)
   const generatedAnswerTokens = optNumOf(data.generatedAnswerTokens)
   const generatedCallTokens = optNumOf(data.generatedCallTokens)
+  const unrecorded = unrecordedOf(data.unrecorded)
   const safe: ContextTimeline = {
     ok: true,
+    ...(unrecorded === undefined ? {} : { unrecorded }),
     ...(unsupported !== null ? { unsupported } : {}),
     ...(typeof data.model === 'string' ? { model: data.model } : {}),
     ...(typeof data.provider === 'string' ? { provider: data.provider } : {}),

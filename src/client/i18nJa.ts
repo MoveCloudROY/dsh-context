@@ -20,6 +20,8 @@ export const DICT_JA = {
   'cat.skill': 'スキル注入',
   'cat.assistant': 'アシスタントメッセージ',
   'cat.tool': 'ツール結果',
+  'cat.unrecorded': '未記録',
+  'cat.unrecordedTip': 'セッションログにこの項目の記録がありません。',
   'overview.title': '現在のコンテキスト',
   'overview.estimate': 'Token（推定）',
   'overview.free': '空きウィンドウ',

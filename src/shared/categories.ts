@@ -1,10 +1,11 @@
-import type { Category, ContextBreakdown, RequestRecord, Snapshot, TokenUsage } from './types'
+import type { Category, ContextBreakdown, RequestRecord, Snapshot, TokenUsage, UnrecordedCategory } from './types'
 
 export interface PartsPart {
   key: string
   color: string
   value: number
   raw?: number
+  unrecorded?: boolean
   label?: string
   group?: string
 }
@@ -22,6 +23,32 @@ export const CATS: { key: Category | 'system' | 'tools'; color: string }[] = [
 export const CAT_COLOR = Object.fromEntries(CATS.map(c => [c.key, c.color])) as Record<Category | 'system' | 'tools', string>
 
 export const MESSAGE_CATS: readonly (Category | 'system' | 'tools')[] = ['user', 'inject', 'skill', 'assistant', 'tool']
+
+export function isUnrecordedKey(value: unknown): value is UnrecordedCategory {
+  return value === 'system' || value === 'tools'
+}
+
+export function unrecordedOf(value: unknown): UnrecordedCategory[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const categories: UnrecordedCategory[] = []
+  for (const category of value) {
+    if (!isUnrecordedKey(category) || categories.includes(category)) continue
+    categories.push(category)
+    if (categories.length === 2) return categories
+  }
+  return categories.length > 0 ? categories : undefined
+}
+
+export function isUnrecordedCategory(key: string, unrecorded?: readonly UnrecordedCategory[]): boolean {
+  return unrecorded?.some(category => category === key) === true
+}
+
+export function markUnrecorded(parts: PartsPart[], unrecorded?: readonly UnrecordedCategory[]): PartsPart[] {
+  if (unrecorded === undefined) return parts
+  return parts.map(p => p.value === 0 && (p.raw ?? 0) === 0 && isUnrecordedCategory(p.key, unrecorded)
+    ? { ...p, unrecorded: true }
+    : p)
+}
 
 export function partsOf(breakdown: Snapshot['current'] | RequestRecord): PartsPart[] {
   return CATS.map((c) => {

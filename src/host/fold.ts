@@ -48,13 +48,11 @@ function categoryOf(type: string, message: { source?: MessageSource } | undefine
 function bumpDetailRev(st: TimelineState): void {
   st.detailRev = (st.detailRev ?? 0) + 1
 }
-
 function sumSystemTokens(systems: readonly SystemPromptNode[]): number {
   let tokens = 0
   for (const system of systems) tokens += system.tokens
   return tokens
 }
-
 function dropSystems(st: TimelineState, keep: (node: SystemPromptNode) => boolean): number {
   const systems = st.systems
   if (systems === undefined || systems.length === 0) return 0
@@ -66,16 +64,13 @@ function dropSystems(st: TimelineState, keep: (node: SystemPromptNode) => boolea
   st.systemTokens = keptTokens
   return dropped
 }
-
 function pushSystem(st: TimelineState, node: SystemPromptNode): void {
   st.systems = [...(st.systems ?? []), node]
   st.systemTokens += node.tokens
 }
 
 const PENDING_CODE_OPS_MAX = 200
-
 const PENDING_CODE_CMDS_MAX = 200
-
 const PENDING_CODE_STARTS_MAX = 200
 
 function argsRawOf(value: unknown): string | undefined {
@@ -332,14 +327,12 @@ function applyTimelineEvent(state: TimelineState, event: TimelineEvent, bounds: 
     }
     return st
   }
-
   const bumpTrimmedCommand = (callId: string): TimelineState | undefined => {
     if (bounds.headOnly !== true || (state.commandCallsOverflow !== true && state.commandCalls?.includes(callId) !== true)) return undefined
     const s = ensure([])
     bumpDetailRev(s)
     return s
   }
-
   const data = event.data
   try {
     switch (event.type) {
@@ -348,9 +341,10 @@ function applyTimelineEvent(state: TimelineState, event: TimelineEvent, bounds: 
           tools?: unknown[]
           config?: { model?: unknown; provider?: unknown; reasoningEffort?: unknown; maxTokens?: unknown }
         }
-        const tools = Array.isArray(header.tools) ? header.tools : []
+        const tools = Array.isArray(header.tools) ? header.tools : undefined
         const s = ensure(['events'])
-        s.toolsTokens = estimateToolsTotal(tools)
+        if (tools !== undefined) s.toolsRecorded = true
+        s.toolsTokens = estimateToolsTotal(tools ?? [])
         if (header.config && typeof header.config.model === 'string') s.model = header.config.model
         if (header.config && typeof header.config.provider === 'string') s.provider = header.config.provider
         if (header.config && typeof header.config.reasoningEffort === 'string' && header.config.reasoningEffort !== '') {
@@ -374,6 +368,7 @@ function applyTimelineEvent(state: TimelineState, event: TimelineEvent, bounds: 
       }
       case 'system/message': {
         const s = ensure(['surface', 'sums', 'archived'])
+        s.systemRecorded = true
         delete s.pendingShadowedSeqs
         delete s.pendingShadowEventSeq
         const op = replaceRangeOf(event.surfaceOp)
@@ -991,14 +986,12 @@ function applyTimelineEvent(state: TimelineState, event: TimelineEvent, bounds: 
   } catch {
     st = undefined
   }
-
   if (st !== undefined) {
     trimState(st, bounds)
     return st
   }
   return state
 }
-
 export { skillNameOf }
 export { createTimelineState, trimToLastTurns, type TimelineEvent, type TimelineState } from './foldState'
 export { addBilledUsage, isBeijingPeak, tokenCountOf, type BilledUsage, type UsageLike } from './foldMetering'

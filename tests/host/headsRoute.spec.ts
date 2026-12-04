@@ -417,12 +417,15 @@ describe('dsh-context heads route cold fallback', () => {
       observeSession: () => Promise.resolve(observationOf(HEAD_EVENTS)),
       cost: COST,
     })
-    const read = await callRoute(harness.routes, { ids: ['cold-fold'] })
+    const externalId = 'ext:codex:cold-fold'
+    const read = await callRoute(harness.routes, { ids: ['cold-fold', externalId] })
     const picked = read.value?.['cold-fold']
     assert.ok(picked !== undefined)
     assert.equal(picked.head.ok, true)
     assert.equal(picked.asOfSeq, 1)
     assert.deepEqual(picked.head.costRead, { usd: 0.5, ready: true })
+    assert.ok(!('unrecorded' in picked.head))
+    assert.deepEqual(read.value?.[externalId]?.head.unrecorded, ['system', 'tools'])
   })
 
   test('an unreadable observation, a non-array event log and a rejecting observe drop only that id', async () => {

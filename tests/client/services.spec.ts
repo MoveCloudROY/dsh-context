@@ -100,6 +100,22 @@ describe('timelineOf — head tallies on the safe path', () => {
 describe('timelineOf', () => {
   const current = { system: 1, tools: 2, user: 3, inject: 4, skill: 0, assistant: 5, assistantReasoning: 3, assistantAnswerTokens: 2, assistantCallTokens: 1, tool: 6, total: 7 }
 
+  test('validates recording gaps on both timeline decoding paths', () => {
+    const base = { current, requests: [], events: [], nodes: [], archive: [] }
+    const valid = { ...base, unrecorded: ['system', 'tools'] }
+    assert.equal(timelineOf(valid), valid)
+    assert.deepEqual(timelineOf({ ...valid, requests: undefined })?.unrecorded, ['system', 'tools'])
+    assert.deepEqual(timelineOf({ ...base, unrecorded: ['system', 'ignore', null, 'tools'] })?.unrecorded, ['system', 'tools'])
+    const single = { ...base, unrecorded: ['system'] }
+    assert.equal(timelineOf(single), single)
+    for (const unrecorded of ['system', [], ['skill']]) {
+      assert.ok(!('unrecorded' in (timelineOf({ ...base, unrecorded }) ?? {})))
+    }
+    assert.deepEqual(timelineOf({ ...base, unrecorded: ['tools', 'tools'] })?.unrecorded, ['tools'])
+    assert.deepEqual(timelineOf({ ...base, unrecorded: ['tools', 'tools', 'system', 'tools'] })?.unrecorded, ['tools', 'system'])
+    assert.deepEqual(timelineOf({ ...base, unrecorded: ['system', 'skill'] })?.unrecorded, ['system'])
+  })
+
   test('a well-formed wire value passes through by reference; non-records stay null', () => {
     const wire = {
       ok: true,
