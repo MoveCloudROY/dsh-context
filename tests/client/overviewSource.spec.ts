@@ -229,6 +229,28 @@ describe('useOverviewSummary', () => {
     await probe.m.unmount()
   })
 
+  test('decodes host counts and labels and omits invalid or all-host scopes on the wire', async () => {
+    vi.useFakeTimers()
+    const mod = await fresh()
+    const calls = stubRoutes(() => summaryValue({ summary: summaryRaw({
+      hostCounts: { local: 2, runner: 0, 'other-host': 5, 'bad/key': 4, all: 42, fraction: 1.5, negative: -1, text: '2' },
+      hostLabels: { local: 'Local', runner: ' Runner ', 'bad/key': 'Bad', all: 'All', empty: ' ', numeric: 8 },
+    }) }))
+    const probe = await mountSummary(mod, { coverage: 'all', host: 'all' })
+    await advance(0)
+    const result = lastOf(probe.states).data?.summary
+    assert.deepEqual(result?.hostCounts, { local: 2, runner: 0, 'other-host': 5 })
+    assert.deepEqual(result?.hostLabels, { local: 'Local', runner: 'Runner' })
+    assert.deepEqual(calls[0].body.scope, { coverage: 'all' })
+    await probe.update({ coverage: 'all', host: 'bad/key' })
+    await advance(0)
+    assert.equal(calls.length, 1)
+    await probe.update({ coverage: 'all', host: 'runner' })
+    await advance(0)
+    assert.deepEqual(calls[1].body.scope, { coverage: 'all', host: 'runner' })
+    await probe.m.unmount()
+  })
+
   test('resolved-window nulls and hostile fields degrade without dropping the summary', async () => {
     vi.useFakeTimers()
     const mod = await fresh()

@@ -3,6 +3,7 @@ import type { AgentHeads } from '../agentHeads'
 import { agentSelfOf } from '../agentTree'
 import { displayCurrencyOf } from '../cost'
 import { mergeComms, mergeDelegations } from '../fleetDetail'
+import { isOverviewRemoteHost } from '../externalSources'
 import { attestedNamesOf, commsAgentsOf } from '../fleetAgents'
 import { mergedDetailOf, useFleetDetails, useFleetModel } from '../fleetModel'
 import { teamOfProjection, teamWithSummaryRosterOf } from '../fleetTeam'
@@ -22,7 +23,7 @@ import { MissionPulse, PulseHeader } from './missionPulse'
 import { makeUpgradeGate } from './upgradeGate'
 import { useConversationSurface } from './useConversationSurface'
 import type { FleetViewProps } from './externalInspector'
-import { isExternalSessionId } from '../../shared/external'
+import { parseExternalSessionId } from '../../shared/external'
 
 export function makeFleetView(
   ctx: ClientCtx,
@@ -105,15 +106,22 @@ export function makeFleetView(
       [attestedNames, forest, leadRoster, team, t],
     )
     const openExternal = (id: string): boolean => {
-      if (!isExternalSessionId(id)) return false
+      const external = parseExternalSessionId(id)
+      if (external === null) return false
       if (props.onOpenExternal === undefined) return true
       const row = details.summary?.family?.find(entry => entry.id === id)
       const node = byId.get(id)
-      props.onOpenExternal(row ?? {
+      const hostId = row?.hostId ?? (isOverviewRemoteHost(external.hostId) ? external.hostId : undefined)
+      const parent = props.externalRow
+      const hostLabel = row?.hostLabel ?? (hostId !== undefined && hostId === parent?.hostId ? parent.hostLabel : undefined)
+      props.onOpenExternal({
         id,
         updatedAt: node?.updatedAt ?? 0,
         ...(node === undefined ? {} : { title: node.label }),
-        ...(id.startsWith('ext:paseo:') ? { fidelity: 'metadata-only' as const } : {}),
+        ...(external.source === 'paseo' ? { fidelity: 'metadata-only' as const } : {}),
+        ...row,
+        ...(hostId === undefined ? {} : { hostId }),
+        ...(hostLabel === undefined ? {} : { hostLabel }),
       })
       return true
     }

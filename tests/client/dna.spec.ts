@@ -419,6 +419,8 @@ describe('createContextSettings defaults', () => {
       balanceSource: 'account',
       promptPrefix: '',
       promptSuffix: '',
+      externalPaseoRemotes: '',
+      externalPaseoSavedHosts: 'off',
       writable: false,
     })
   })
@@ -559,6 +561,8 @@ describe('attach', () => {
         balanceSource: 'api',
         promptPrefix: 'Be terse.',
         promptSuffix: 'Sign as Atlas.',
+        externalPaseoRemotes: '  gpu=ssh://user@host  ',
+        externalPaseoSavedHosts: 'on',
       },
       writable: true,
     })
@@ -578,6 +582,8 @@ describe('attach', () => {
       balanceSource: 'api',
       promptPrefix: 'Be terse.',
       promptSuffix: 'Sign as Atlas.',
+      externalPaseoRemotes: 'gpu=ssh://user@host',
+      externalPaseoSavedHosts: 'on',
       writable: true,
     })
     const defaults = createContextSettings()
@@ -626,6 +632,8 @@ describe('attach', () => {
         balanceSource: 'account',
         promptPrefix: '',
         promptSuffix: '',
+        externalPaseoRemotes: '',
+        externalPaseoSavedHosts: 'off',
         writable: false,
       })
     }
@@ -769,6 +777,8 @@ describe('attach', () => {
       balanceSource: 'account',
       promptPrefix: '',
       promptSuffix: '',
+      externalPaseoRemotes: '',
+      externalPaseoSavedHosts: 'off',
       writable: true,
     })
   })

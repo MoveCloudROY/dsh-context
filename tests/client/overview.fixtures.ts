@@ -17,7 +17,7 @@ export const MIDNIGHT = new Date(new Date(NOW).setHours(0, 0, 0, 0)).getTime()
 
 export const COMPLETE_COVERAGE = { complete: true, running: false, remaining: 0, failed: 0, total: 3, covered: 3, unsupported: 0, unreadable: 0 }
 
-export interface ServerRow extends Pick<OverviewRow, 'source' | 'orchestrator' | 'fidelity' | 'cotFidelity'> {
+export interface ServerRow extends Pick<OverviewRow, 'source' | 'orchestrator' | 'fidelity' | 'cotFidelity' | 'hostId' | 'hostLabel'> {
   id: string
   title: string
   cwd?: string
@@ -279,6 +279,8 @@ export function panelPageValue(
         ...(row.orchestrator === undefined ? {} : { orchestrator: row.orchestrator }),
         ...(row.fidelity === undefined ? {} : { fidelity: row.fidelity }),
         ...(row.cotFidelity === undefined ? {} : { cotFidelity: row.cotFidelity }),
+        ...(row.hostId === undefined ? {} : { hostId: row.hostId }),
+        ...(row.hostLabel === undefined ? {} : { hostLabel: row.hostLabel }),
         ...(row.cwd === undefined ? {} : { cwd: row.cwd }),
         updatedAt: row.updatedAt,
         running: row.running === true,

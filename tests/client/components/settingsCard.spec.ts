@@ -19,7 +19,7 @@ function hookFor(state: SettingsState) {
 }
 
 function stateOf(partial: Partial<SettingsState> = {}): SettingsState {
-  return { status: 'ready', placement: 'all', granularity: 'step', mode: 'total', deltaBase: 'step', toolSort: 'count', fileSort: 'count', insightsEntry: 'show', overviewAutoSteps: '100', overviewRange: '30d', fleetTab: 'show', balanceSource: 'account', promptPrefix: '', promptSuffix: '', writable: true, ...partial }
+  return { status: 'ready', placement: 'all', granularity: 'step', mode: 'total', deltaBase: 'step', toolSort: 'count', fileSort: 'count', insightsEntry: 'show', overviewAutoSteps: '100', overviewRange: '30d', fleetTab: 'show', balanceSource: 'account', promptPrefix: '', promptSuffix: '', externalPaseoRemotes: '', externalPaseoSavedHosts: 'off', writable: true, ...partial }
 }
 
 function menuItems(): HTMLElement[] {
@@ -34,7 +34,12 @@ const clearOf = (area: HTMLTextAreaElement): HTMLElement | null =>
 describe('PluginConfigCard (the Plugins-page seat)', () => {
   test('reads and changes external source preferences through the configuration form', async () => {
     const settings = createContextSettings()
-    const raw = { externalSources: 'on', externalClaudeDir: '/sessions/claude', externalCodexDir: 42 }
+    assert.equal(settings.store.getSnapshot().externalPaseoRemotes, '')
+    assert.equal(settings.store.getSnapshot().externalPaseoSavedHosts, 'off')
+    const raw = {
+      externalSources: 'on', externalClaudeDir: '/sessions/claude', externalCodexDir: 42,
+      externalPaseoRemotes: '  gpu=ssh://user@host  ', externalPaseoSavedHosts: 'on',
+    }
     const set = async (field: string, value: string): Promise<void> => {
       Object.assign(raw, { [field]: value })
     }
@@ -43,15 +48,36 @@ describe('PluginConfigCard (the Plugins-page seat)', () => {
       subscribe: () => () => {},
       set,
     })
-    const m = await mount(h(PluginConfigCard, {
-      useContextSettings: hookFor(settings.store.getSnapshot()),
-      set: settings.set,
-    }))
+    const card = () => h(PluginConfigCard, {
+      useContextSettings: hookFor(settings.store.getSnapshot()), set: settings.set,
+    })
+    const m = await mount(card())
     const group = query(m.container, '[aria-label="External sources"]')
     const paths = queryAll<HTMLTextAreaElement>(group, 'textarea')
-    assert.equal(paths.length, 4)
+    assert.equal(paths.length, 5)
     assert.equal(paths[0].value, '/sessions/claude')
     assert.equal(paths[1].value, '')
+    const remotes = query<HTMLTextAreaElement>(group, '.lc-ext-remotes-input')
+    assert.equal(remotes.value, 'gpu=ssh://user@host')
+    assert.equal(remotes.getAttribute('spellcheck'), 'false')
+    assert.equal(remotes.getAttribute('autocomplete'), 'off')
+    assert.equal(paths[0].getAttribute('spellcheck'), null)
+    assert.equal(paths[0].getAttribute('autocomplete'), null)
+    assert.equal(remotes.labels?.[0]?.textContent, DICT_EN['settings.external.remotes'])
+    assert.equal(document.getElementById(remotes.getAttribute('aria-describedby')!)?.textContent, DICT_EN['settings.external.remotesTip'])
+    await focus(remotes)
+    await typeText(remotes, '  gpu=ssh://user@host\nrelay=https://app.paseo.sh/#offer=example  ')
+    await blur(remotes)
+    assert.equal(raw.externalPaseoRemotes, 'gpu=ssh://user@host\nrelay=https://app.paseo.sh/#offer=example')
+    const saved = query<HTMLButtonElement>(group, '[role=switch]')
+    assert.equal(saved.getAttribute('aria-checked'), 'true')
+    assert.equal(saved.title, DICT_EN['settings.external.savedHostsTip'])
+    await click(saved)
+    assert.equal(raw.externalPaseoSavedHosts, 'off')
+    await m.update(card())
+    assert.equal(saved.getAttribute('aria-checked'), 'false')
+    await click(saved)
+    assert.equal(raw.externalPaseoSavedHosts, 'on')
     await click(query(group, 'button[aria-haspopup=menu]'))
     await click(menuItems().find(item => text(item) === 'Disabled')!)
     assert.equal(raw.externalSources, 'off')
@@ -59,8 +85,31 @@ describe('PluginConfigCard (the Plugins-page seat)', () => {
     await typeText(paths[1], ' /sessions/codex ')
     await blur(paths[1])
     assert.equal(raw.externalCodexDir, '/sessions/codex')
+    await m.update(card())
+    assert.equal(queryAll(group, '.lc-ext-remotes-input, [role=switch]').length, 0)
     await m.unmount()
     detach()
+  })
+
+  test('restores the remote preferences when the active host refuses a write', async () => {
+    const settings = createContextSettings()
+    let finish!: (accepted: boolean) => void
+    const scope = {
+      getSnapshot: () => ({ status: 'ready', value: { externalPaseoRemotes: 'gpu=ssh://user@host' }, writable: true }),
+      subscribe: () => () => {},
+      set: () => new Promise<boolean>(resolve => { finish = resolve }),
+    }
+    const detach = settings.attach(scope)
+    settings.set('externalPaseoSavedHosts', 'on')
+    assert.equal(settings.store.getSnapshot().externalPaseoSavedHosts, 'on')
+    finish(false)
+    await act(async () => {})
+    assert.equal(settings.store.getSnapshot().externalPaseoSavedHosts, 'off')
+    settings.set('externalPaseoRemotes', '')
+    detach()
+    finish(false)
+    await act(async () => {})
+    assert.equal(settings.store.getSnapshot().externalPaseoRemotes, '')
   })
 
   test('renders nothing without a settings hook or when the namespace is unavailable', async () => {

@@ -23,3 +23,16 @@ test('translates both recording-gap labels in all eight locales', () => {
     expect(new Set(labels).size).toBe(8)
   }
 })
+
+test('translates every remote host filter and preference label in all eight locales', () => {
+  const keys = [
+    'external.host', 'external.hostAll', 'external.hostLocal', 'external.hostSyncing', 'external.hostOffline',
+    'settings.external.remotes', 'settings.external.remotesPlaceholder', 'settings.external.remotesTip',
+    'settings.external.savedHosts', 'settings.external.savedHostsTip',
+  ] as const
+  for (const key of keys) {
+    const labels = Object.values(DICTS).map(dict => dict[key].trim())
+    expect(labels.every(label => label !== '')).toBe(true)
+    expect(new Set(labels).size).toBe(8)
+  }
+})

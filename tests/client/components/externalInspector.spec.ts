@@ -3,7 +3,8 @@ import { afterEach, expect, test, vi } from 'vitest'
 import { ExternalInspector, type FleetViewProps } from '../../../src/client/components/externalInspector'
 import { makeOverviewCard } from '../../../src/client/components/overviewCard'
 import { DICTS } from '../../../src/client/i18n'
-import { resetInvalidations } from '../../../src/client/invalidation'
+import { invalidate, resetInvalidations } from '../../../src/client/invalidation'
+import { readExternalCapabilities } from '../../../src/client/externalSources'
 import { takeContextFocusRequest } from '../../../src/client/viewFocus'
 import type { ContextViewProps } from '../../../src/client/services'
 import {
@@ -19,6 +20,7 @@ const stub = { id: 'ext:paseo:worker', updatedAt: 2, fidelity: 'metadata-only' a
 afterEach(() => {
   vi.unstubAllGlobals()
   resetInvalidations()
+  vi.useRealTimers()
 })
 
 test('renders metadata, switches views locally, and handles back without opening a native session', async () => {
@@ -101,6 +103,7 @@ test('uses full-scope counts, sends the filter across the overview, and returns 
   const buttons = () => queryAll(m.container, '.lc-ext-filters button')
   await until(() => buttons().length === 5, 'source list did not land')
   expect(buttons().map(text)).toEqual(['All2', 'DSH1', 'Claude0', 'Codex1', 'Paseo1'])
+  expect(queryAll(m.container, '.lc-ext-hosts')).toHaveLength(0)
   expect(scopeOf(overviewBodies(calls, 'summary')[0])).not.toHaveProperty('source')
   await typeText(query<HTMLInputElement>(m.container, 'input.lc-ov-search'), 'fix')
   await click(buttons()[3])
@@ -132,6 +135,102 @@ test('uses full-scope counts, sends the filter across the overview, and returns 
   ctx.dispose()
 })
 
+test('uses host totals across the overview and refreshes the open inspector without losing the filters or scroll', async () => {
+  const id = 'ext:codex@remote-1:thread'
+  const rows = panelRows().slice(0, 2)
+  const initial = { ...rows[0], id, source: 'codex' as const, hostId: 'remote-1', fidelity: 'metadata-only' as const }
+  rows[0] = initial
+  const calls = stubPanelRoutes({
+    rows,
+    summary: () => ({
+      revision: 'summary-host', pricingReady: true,
+      summary: panelSummaryRaw({
+        sourceCounts: { dsh: 1, codex: 1 },
+        hostCounts: { local: 1, 'remote-1': 7, 'remote-3': 2 },
+        hostLabels: { 'remote-1': 'GPU runner' },
+      }),
+    }),
+    page: body => {
+      const host = scopeOf(body).host
+      const visible = host === undefined ? rows : rows.filter(row => (row.hostId ?? 'local') === host)
+      return panelPageValue(body, visible)
+    },
+  })
+  const baseFetch = globalThis.fetch
+  const capabilities = vi.fn(() => Promise.resolve(Response.json({
+    ok: true, value: {
+      sources: [{ source: 'codex', enabled: true }],
+      remotes: [
+        { hostId: 'remote-1', label: 'Ignored older label', transport: 'ssh', status: 'syncing' },
+        { hostId: 'remote-2', label: 'Relay', transport: 'relay', status: 'offline' },
+      ],
+    },
+  })))
+  vi.stubGlobal('fetch', (route: RequestInfo, init: RequestInit) => String(route).endsWith('/external/sources')
+    ? capabilities() : baseFetch(route, init))
+  const ctx = makeCtx()
+  const { m } = await openPanel(ctx)
+  const hosts = () => queryAll<HTMLButtonElement>(m.container, '.lc-ext-hosts button')
+  const cards = () => queryAll(m.container, '.lc-ov-session')
+  await until(() => hosts().length === 5, 'remote hosts did not land')
+  expect(query(m.container, '.lc-ext-hosts').getAttribute('aria-label')).toBe('Host')
+  expect(capabilities).toHaveBeenCalledTimes(1)
+  expect(hosts().map(text)).toEqual(['All hosts', 'Local1', 'GPU runner7', 'Relay0', 'remote-32'])
+  expect(hosts().map(button => button.title)).toEqual(['', '', 'Syncing remote mirror', 'Remote host offline', ''])
+  expect(scopeOf(overviewBodies(calls, 'summary')[0])).not.toHaveProperty('host')
+  await click(hosts()[1])
+  await until(() => scopeOf(overviewBodies(calls, 'page').at(-1)!).host === 'local', 'local scope did not land')
+  await click(hosts()[2])
+  await click(query(m.container, '.lc-ext-filters button[aria-label="Codex 1"]'))
+  await until(() => cards().length === 1 && text(cards()[0]).includes('remote-1')
+    && ['summary', 'days', 'page', 'tally', 'projects'].every(part => {
+      const scope = scopeOf(overviewBodies(calls, part).at(-1)!)
+      return scope.host === 'remote-1' && scope.source === 'codex'
+    }), 'host and source did not reach all overview parts')
+  expect(text(query(cards()[0], '.lc-ext-host'))).toBe('remote-1')
+  const scroll = query(m.container, '.lc-ov-pagescroll')
+  await act(async () => {
+    scroll.scrollTop = 161
+    scroll.dispatchEvent(new Event('scroll'))
+  })
+  await click(cards()[0])
+  expect(text(query(m.container, '.lc-ext-metadata'))).toContain('read-only metadata')
+  expect(text(query(m.container, '.lc-ext-host'))).toBe('remote-1')
+
+  rows[0] = { ...initial, fidelity: 'full' }
+  const pageRequests = overviewBodies(calls, 'page').length
+  invalidate('overview')
+  await until(() => overviewBodies(calls, 'page').length > pageRequests
+    && queryAll(m.container, '.lc-ext-metadata').length === 0, 'inspector fidelity did not refresh')
+  expect(text(query(m.container, 'h1'))).toBe(initial.title)
+  expect(text(query(m.container, '.lc-ext-host'))).toBe('remote-1')
+
+  rows[0] = { ...rows[0], hostLabel: 'GPU runner' }
+  invalidate('overview')
+  await until(() => text(query(m.container, '.lc-ext-host')) === 'GPU runner', 'inspector host label did not refresh')
+  expect(text(query(m.container, 'h1'))).toBe(initial.title)
+
+  rows[0] = { ...rows[0], title: 'Mirrored thread' }
+  invalidate('overview')
+  await until(() => text(query(m.container, 'h1')) === 'Mirrored thread', 'inspector title did not refresh')
+  const refreshedRequests = overviewBodies(calls, 'page').length
+  rows.shift()
+  invalidate('overview')
+  await until(() => overviewBodies(calls, 'page').length > refreshedRequests, 'overview page was not refreshed')
+  expect(text(query(m.container, 'h1'))).toBe('Mirrored thread')
+  expect(text(query(m.container, '.lc-ext-host'))).toBe('GPU runner')
+  rows.unshift({ ...initial, title: 'Mirrored thread', fidelity: 'full', hostLabel: 'GPU runner' })
+
+  await click(query(m.container, '.lc-ext-back'))
+  expect(query(m.container, '.lc-ov-pagescroll').scrollTop).toBe(161)
+  expect(text(query(m.container, '.lc-ext-filters [aria-pressed=true]'))).toBe('Codex1')
+  expect(text(query(m.container, '.lc-ext-hosts [aria-pressed=true]'))).toBe('GPU runner7')
+  await click(hosts()[0])
+  await until(() => !Object.hasOwn(scopeOf(overviewBodies(calls, 'page').at(-1)!), 'host'), 'clearing the host did not remove the scope')
+  await m.unmount()
+  ctx.dispose()
+})
+
 test('renders summary fidelity and allows read-only inspection of archived external cards', async () => {
   const Card = makeOverviewCard(makeKit())
   const onOpen = vi.fn()
@@ -150,7 +249,7 @@ test('localizes every external UI label in all eight dictionaries and preserves 
   expect(Object.keys(DICTS).sort()).toEqual(['de', 'en', 'es', 'fr', 'ja', 'pt', 'ru', 'zh'])
   const keys = (Object.keys(DICTS.en) as (keyof typeof DICTS.en)[])
     .filter(key => key.startsWith('external.') || key.startsWith('settings.external.'))
-  expect(keys).toHaveLength(13)
+  expect(keys).toHaveLength(23)
   for (const key of keys) {
     const labels = Object.values(DICTS).map(dictionary => dictionary[key])
     expect(labels.every(label => label.trim().length > 0)).toBe(true)
@@ -168,28 +267,32 @@ test('shows source counts when capability discovery fails and preserves the clea
   const { OverviewSources } = await import('../../../src/client/components/overviewSources')
   const translate = makeKit().t
   const onChange = vi.fn()
+  const filters = { onChange, host: 'all', onHostChange: vi.fn(), t: translate }
   const summary = {
     ...panelSummaryRaw({ sessions: 3 }),
     sourceCounts: { claude: 2 },
   } as unknown as NonNullable<Parameters<typeof OverviewSources>[0]['summary']>
   const fetch = vi.fn().mockResolvedValue(Response.json({ ok: true, value: {} }))
   vi.stubGlobal('fetch', fetch)
-  const m = await mount(h(OverviewSources, { summary, onChange, source: 'all', t: translate }))
+  const m = await mount(h(OverviewSources, { ...filters, summary, source: 'all' }))
   const buttonText = () => queryAll(m.container, 'button').map(text)
   expect(buttonText()).toEqual(['All3', 'DSH0', 'Claude2'])
-  await m.update(h(OverviewSources, { summary, onChange, source: 'codex', t: translate }))
+  await m.update(h(OverviewSources, { ...filters, summary, source: 'codex' }))
   expect(buttonText()).toEqual(['All', 'DSH0', 'Claude2', 'Codex0'])
-  await m.update(h(OverviewSources, { summary: null, onChange, source: 'codex', t: translate }))
+  await m.update(h(OverviewSources, { ...filters, summary: null, source: 'codex' }))
   expect(buttonText()).toEqual(['All', 'DSH', 'Codex'])
   await click(query(m.container, 'button'))
   expect(onChange).toHaveBeenCalledWith('all')
+  await m.update(h(OverviewSources, { ...filters, summary: null, source: 'all', host: 'local' }))
+  expect(buttonText()).toEqual(['All hosts', 'Local'])
+  expect(query(m.container, '.lc-ext-hosts [aria-pressed=true]').textContent).toBe('Local')
   await m.unmount()
 
   let resolve!: (response: Response) => void
   const pending = new Promise<Response>(done => { resolve = done })
   fetch.mockReturnValueOnce(pending)
   const noCounts = { ...summary, sourceCounts: {} }
-  const closing = await mount(h(OverviewSources, { summary: noCounts, onChange, source: 'all', t: translate }))
+  const closing = await mount(h(OverviewSources, { ...filters, summary: noCounts, source: 'all' }))
   expect(queryAll(closing.container, 'button')).toHaveLength(0)
   const signal = fetch.mock.calls.at(-1)?.[1]?.signal as AbortSignal
   await closing.unmount()
@@ -198,16 +301,143 @@ test('shows source counts when capability discovery fails and preserves the clea
   await flush()
 })
 
+test('decodes host capabilities from a single request and ignores malformed entries', async () => {
+  const valid = { hostId: 'runner', label: ' Runner ', transport: 'ssh', status: 'ready', lastSyncAt: 500 }
+  const fetch = vi.fn(() => Promise.resolve(Response.json({
+    ok: true, value: {
+      sources: [{ source: 'unknown', enabled: true }, { source: 'paseo', enabled: true }],
+      remotes: [
+        null, { ...valid, hostId: 'not/a/host' }, { ...valid, hostId: 'all' }, { ...valid, hostId: 'local' },
+        { ...valid, label: ' ' }, { ...valid, label: 42 }, { ...valid, transport: 'http' }, { ...valid, status: 'unknown' },
+        valid, { hostId: 'other', label: 'Other', transport: 'relay', status: 'idle' },
+        { ...valid, hostId: 'offline', status: 'offline', lastSyncAt: -3 },
+      ],
+    },
+  })))
+  vi.stubGlobal('fetch', fetch)
+  expect(await readExternalCapabilities()).toEqual({
+    enabled: ['paseo'],
+    remotes: [
+      { ...valid, label: 'Runner' },
+      { hostId: 'other', label: 'Other', transport: 'relay', status: 'idle' },
+      { hostId: 'offline', label: 'Runner', transport: 'ssh', status: 'offline' },
+    ],
+  })
+  expect(fetch).toHaveBeenCalledExactlyOnceWith('api/dsh-context/external/sources', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  })
+})
+
+test('refreshes remote status in a visible overview without overlapping capability reads', async () => {
+  const { OverviewSources } = await import('../../../src/client/components/overviewSources')
+  vi.useFakeTimers()
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  let resolve!: (response: Response) => void
+  const fetch = vi.fn()
+    .mockImplementationOnce(() => new Promise<Response>(done => { resolve = done }))
+    .mockImplementation(() => Promise.resolve(Response.json({
+      ok: true, value: { sources: [], remotes: [{ hostId: 'runner', label: 'Runner', transport: 'relay', status: 'offline' }] },
+    })))
+  vi.stubGlobal('fetch', fetch)
+  const m = await mount(h(OverviewSources, {
+    summary: panelSummaryRaw({ sourceCounts: {}, hostCounts: { runner: 1 } }) as unknown as NonNullable<Parameters<typeof OverviewSources>[0]['summary']>,
+    source: 'all', host: 'all', onChange: vi.fn(), onHostChange: vi.fn(), t: makeKit().t,
+  }))
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  expect(fetch).toHaveBeenCalledTimes(1)
+  await act(async () => {
+    resolve(Response.json({ ok: true, value: { sources: [] } }))
+  })
+  visibility.mockReturnValue('hidden')
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  expect(fetch).toHaveBeenCalledTimes(1)
+  visibility.mockReturnValue('visible')
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  expect(query(m.container, 'button[title="Remote host offline"]').getAttribute('aria-label')).toBe('Runner 1')
+  await m.unmount()
+  visibility.mockRestore()
+})
+
+test('clears capabilities when external sources are disabled and leaves no interval without remotes', async () => {
+  const { OverviewSources } = await import('../../../src/client/components/overviewSources')
+  type Summary = NonNullable<Parameters<typeof OverviewSources>[0]['summary']>
+  vi.useFakeTimers()
+  const interval = vi.spyOn(globalThis, 'setInterval')
+  const filters = { onChange: vi.fn(), host: 'all', onHostChange: vi.fn(), source: 'all' as const, t: makeKit().t }
+  const native = panelSummaryRaw() as unknown as Summary
+  const external = { ...native, sourceCounts: {} }
+  const fetch = vi.fn()
+    .mockImplementationOnce(() => Promise.resolve(Response.json({ ok: true, value: {
+      sources: [{ source: 'paseo', enabled: true }],
+      remotes: [{ hostId: 'runner', label: 'Runner', transport: 'relay', status: 'offline' }],
+    } })))
+    .mockImplementation(() => Promise.resolve(Response.json({ ok: true, value: { sources: [] } })))
+  vi.stubGlobal('fetch', fetch)
+  const m = await mount(h(OverviewSources, { ...filters, summary: native }))
+  expect(fetch).not.toHaveBeenCalled()
+  expect(interval).not.toHaveBeenCalled()
+
+  await m.update(h(OverviewSources, { ...filters, summary: external }))
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(queryAll(m.container, '.lc-ext-filters button').map(text)).toContain('Paseo0')
+  expect(text(query(m.container, 'button[title="Remote host offline"]'))).toBe('Runner')
+  expect(interval).toHaveBeenCalledTimes(1)
+
+  await m.update(h(OverviewSources, { ...filters, summary: native }))
+  expect(queryAll(m.container, '.lc-ext-hosts, .lc-ext-filters')).toHaveLength(0)
+  await act(async () => { await vi.advanceTimersByTimeAsync(90_000) })
+  expect(fetch).toHaveBeenCalledTimes(1)
+
+  await m.update(h(OverviewSources, { ...filters, summary: external }))
+  expect(fetch).toHaveBeenCalledTimes(2)
+  expect(queryAll(m.container, '.lc-ext-hosts, .lc-ext-filters')).toHaveLength(0)
+  expect(interval).toHaveBeenCalledTimes(1)
+  await act(async () => { await vi.advanceTimersByTimeAsync(90_000) })
+  expect(fetch).toHaveBeenCalledTimes(2)
+  await m.unmount()
+  interval.mockRestore()
+})
+
+test.each([
+  { hostCounts: { runner: 1 } },
+  { hostLabels: { runner: 'Runner' } },
+])('refreshes capabilities once when the overview first reports %o', async (evidence) => {
+  const { OverviewSources } = await import('../../../src/client/components/overviewSources')
+  type Summary = NonNullable<Parameters<typeof OverviewSources>[0]['summary']>
+  const summary = panelSummaryRaw({ sourceCounts: {} }) as unknown as Summary
+  const filters = { onChange: vi.fn(), host: 'all', onHostChange: vi.fn(), source: 'all' as const, t: makeKit().t }
+  const fetch = vi.fn()
+    .mockImplementationOnce(() => Promise.resolve(Response.json({ ok: true, value: { sources: [] } })))
+    .mockImplementation(() => Promise.resolve(Response.json({ ok: true, value: {
+      sources: [],
+      remotes: [{ hostId: 'runner', label: 'Runner', transport: 'ssh', status: 'syncing' }],
+    } })))
+  vi.stubGlobal('fetch', fetch)
+  const m = await mount(h(OverviewSources, { ...filters, summary }))
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(queryAll(m.container, '.lc-ext-hosts')).toHaveLength(0)
+
+  await m.update(h(OverviewSources, { ...filters, summary: { ...summary, ...evidence } }))
+  expect(fetch).toHaveBeenCalledTimes(2)
+  expect(text(query(m.container, 'button[title="Syncing remote mirror"]'))).toContain('Runner')
+  await m.update(h(OverviewSources, { ...filters, summary: { ...summary, ...evidence, sessions: 5 } }))
+  expect(fetch).toHaveBeenCalledTimes(2)
+  await m.unmount()
+})
+
 test('opens cross-harness Fleet members in the inspector and retains native navigation for DSH members', async () => {
   const { makeFleetView } = await import('../../../src/client/components/fleetView')
   const { projectionsFor, richTimeline } = await import('./contextViewHarness')
+  const root = { ...full, id: 'ext:codex@remote-1:thread', hostId: 'remote-1', hostLabel: 'GPU runner' }
   const child = {
-    ...stub, parentId: full.id, title: 'Paseo child', cwd: '/work/worker', source: 'paseo', cotFidelity: 'none',
+    ...stub, id: 'ext:paseo@other:worker', parentId: root.id, title: 'Paseo child', cwd: '/work/worker',
+    source: 'paseo', cotFidelity: 'none', hostId: 'other', hostLabel: 'Other host',
   }
-  const native = { id: 'native-agent', parentId: full.id, updatedAt: 3 }
-  const linked = { id: 'ext:claude:linked', label: 'Fallback Claude', createdAt: 5 }
-  const orphan = { id: 'ext:paseo:orphan', name: 'Fallback Paseo' }
-  const ids = [child.id, native.id, linked.id, orphan.id, 'ext:codex:unknown', 'plugin-target']
+  const native = { id: 'native-agent', parentId: root.id, updatedAt: 3 }
+  const linked = { id: 'ext:claude@remote-1:linked', label: 'Fallback Claude', createdAt: 5 }
+  const orphan = { id: 'ext:paseo@remote-1:orphan', name: 'Fallback Paseo' }
+  const ids = [child.id, native.id, linked.id, orphan.id, 'ext:codex@relay:unknown', 'ext:codex:local',
+    'ext:codex@all:reserved', 'ext:paseo@local:reserved', 'plugin-target']
   const delegates = ids.map((to, i) => ({ seq: i + 1, time: 10 + i, to, mode: i === 1 ? 'one-shot' : 'external' }))
   const detail = { messages: [], delegations: delegates, truncated: false }
   vi.stubGlobal('fetch', (route: RequestInfo, init: RequestInit) => {
@@ -217,9 +447,9 @@ test('opens cross-harness Fleet members in the inspector and retains native navi
       if (body.batch !== undefined) value = { rows: {}, missing: body.batch.ids, total: body.batch.ids.length }
       else if (body.summary === true) {
         value = {
-          rootId: full.id, detail, familySize: ids.length + 1, counts: {},
-          family: [full, child, native, { id: '' }, null],
-          members: [{ id: full.id }, { id: child.id }, linked, orphan],
+          rootId: root.id, detail, familySize: ids.length + 1, counts: {},
+          family: [root, child, native, { id: '' }, null],
+          members: [{ id: root.id }, { id: child.id }, linked, orphan],
         }
       } else value = { messages: [], truncated: false }
     }
@@ -233,10 +463,10 @@ test('opens cross-harness Fleet members in the inspector and retains native navi
   const kit = makeKit()
   const Fleet = makeFleetView(ctx as never, kit, { headOf: async () => null })
   const m = await mount(h(Fleet, {
-    sessionId: full.id, externalRow: full, onOpenExternal: openExternal, useProjection: projectionsFor(richTimeline()),
+    sessionId: root.id, externalRow: root, onOpenExternal: openExternal, useProjection: projectionsFor(richTimeline()),
   }))
   await until(() => queryAll(m.container, '.lc-agent-card').length === 5, 'family graph did not land')
-  expect(text(query(m.container, '[data-agent="ext:paseo:worker"]'))).toContain('Paseo child')
+  expect(text(query(m.container, '[data-agent="' + child.id + '"]'))).toContain('Paseo child')
   expect(refreshSubagents).not.toHaveBeenCalled()
   const items = () => queryAll(m.container, '.lc-comms-event[data-kind=delegation] .lc-comms-hit')
   await until(() => items().length === ids.length, 'delegations did not land')
@@ -253,23 +483,27 @@ test('opens cross-harness Fleet members in the inspector and retains native navi
   }
   expect(openExternal.mock.calls.map(([row]) => row)).toEqual([
     child,
-    { id: linked.id, title: linked.label, updatedAt: 5 },
-    { id: orphan.id, title: orphan.name, updatedAt: 0, fidelity: 'metadata-only' },
-    { id: 'ext:codex:unknown', updatedAt: 0 },
+    { id: linked.id, title: linked.label, updatedAt: 5, hostId: 'remote-1', hostLabel: 'GPU runner' },
+    { id: orphan.id, title: orphan.name, updatedAt: 0, fidelity: 'metadata-only', hostId: 'remote-1', hostLabel: 'GPU runner' },
+    { id: 'ext:codex@relay:unknown', updatedAt: 0, hostId: 'relay' },
+    { id: 'ext:codex:local', updatedAt: 0 },
+    { id: 'ext:codex@all:reserved', updatedAt: 0 },
+    { id: 'ext:paseo@local:reserved', updatedAt: 0, fidelity: 'metadata-only' },
   ])
   expect(openSession).toHaveBeenCalledTimes(1)
-  await click(query(m.container, '[data-task="ext:paseo:worker"] .lc-pulse-work-focus'))
-  await click(query(m.container, '[data-task="ext:paseo:worker"] .lc-pulse-work-actions button'))
+  const childTask = '[data-task="' + child.id + '"]'
+  await click(query(m.container, childTask + ' .lc-pulse-work-focus'))
+  await click(query(m.container, childTask + ' .lc-pulse-work-actions button'))
   expect(openExternal).toHaveBeenLastCalledWith(child)
   const openResource = vi.fn()
   ctx.setService('sidebarRight', { openResource })
-  await m.update(h(Fleet, { sessionId: full.id, externalRow: full, useProjection: projectionsFor(richTimeline()) }))
-  const actions = queryAll(m.container, '[data-task="ext:paseo:worker"] .lc-pulse-work-actions button')
+  await m.update(h(Fleet, { sessionId: root.id, externalRow: root, useProjection: projectionsFor(richTimeline()) }))
+  const actions = queryAll(m.container, childTask + ' .lc-pulse-work-actions button')
   expect(actions).toHaveLength(2)
   for (const action of actions) await click(action)
   expect(openResource).not.toHaveBeenCalled()
   expect(openSession).toHaveBeenCalledTimes(1)
-  expect(localStorage.getItem('dsh.conversation.ext:paseo:worker')).toBeNull()
+  expect(localStorage.getItem('dsh.conversation.' + child.id)).toBeNull()
   await m.unmount()
   ctx.dispose()
 })

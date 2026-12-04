@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode } from 'react'
-import { Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useEffect, useId, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode } from 'react'
+import { Menu, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { IconChevronDown } from '../primitives'
 import { seatKeyOf, seatOf } from '../services'
 import { ClearButton, clearOnEscape } from './clearableInput'
@@ -88,6 +88,10 @@ type Translate = ViewKit['t']
 
 interface PromptTextRowProps {
   label: string
+  tip?: string
+  className?: string
+  spellCheck?: boolean
+  autoComplete?: string
   placeholder: string
   value: string
   disabled: boolean
@@ -96,6 +100,7 @@ interface PromptTextRowProps {
 }
 
 function PromptTextRow(props: PromptTextRowProps): ReactElement {
+  const inputId = useId()
   const [draft, setDraft] = useState(props.value)
   const [focused, setFocused] = useState(false)
   const areaRef = useRef<HTMLTextAreaElement>(null)
@@ -113,11 +118,16 @@ function PromptTextRow(props: PromptTextRowProps): ReactElement {
   }
   return (
     <div className="lc-settings-row lc-settings-textrow">
-      <span className="lc-settings-label">{props.label}</span>
+      <label htmlFor={inputId} className="lc-settings-label">{props.label}</label>
+      {props.tip !== undefined && <p id={inputId + '-tip'} className="lc-settings-note">{props.tip}</p>}
       <div className="lc-settings-textwrap">
         <textarea
           ref={areaRef}
-          className="lc-settings-textarea"
+          id={inputId}
+          className={props.className === undefined ? 'lc-settings-textarea' : 'lc-settings-textarea ' + props.className}
+          aria-describedby={props.tip === undefined ? undefined : inputId + '-tip'}
+          spellCheck={props.spellCheck}
+          autoComplete={props.autoComplete}
           rows={rows}
           placeholder={props.placeholder}
           disabled={props.disabled}
@@ -298,6 +308,35 @@ function PreferenceRows(props: { t: Translate; state: SettingsState; set?: Setti
               onCommit={(text) => { set?.(field, text.trim()) }}
             />
           ))}
+          {state.externalSources !== 'off' && (
+            <>
+              <div className="lc-settings-row">
+                <div className="lc-settings-label">
+                  {t('settings.external.savedHosts')}
+                  <p className="lc-settings-note">{t('settings.external.savedHostsTip')}</p>
+                </div>
+                <Switch
+                  label={t('settings.external.savedHosts')}
+                  title={t('settings.external.savedHostsTip')}
+                  checked={state.externalPaseoSavedHosts === 'on'}
+                  disabled={disabled}
+                  onChange={(checked) => { set?.('externalPaseoSavedHosts', checked ? 'on' : 'off') }}
+                />
+              </div>
+              <PromptTextRow
+                label={t('settings.external.remotes')}
+                tip={t('settings.external.remotesTip')}
+                className="lc-ext-remotes-input"
+                spellCheck={false}
+                autoComplete="off"
+                placeholder={t('settings.external.remotesPlaceholder')}
+                value={state.externalPaseoRemotes}
+                disabled={disabled}
+                clearLabel={t('field.clear')}
+                onCommit={(value) => { set?.('externalPaseoRemotes', value) }}
+              />
+            </>
+          )}
         </Group>
       )}
       <Group title={t('settings.group.prompt')}>

@@ -107,6 +107,13 @@ describe.skipIf(staging.artifactsMissing())('bundle smoke — the built lib/clie
     assert.deepEqual(state.plugin?.inject, ['slots', 'locale'])
   })
 
+  test('remote host controls keep the browser artifact free of host-only modules', () => {
+    const client = readFileSync(join(staging.REPO, 'lib', 'client.js'), 'utf8')
+    assert.doesNotMatch(client, /node:child_process|remoteMirror|remoteTransport/)
+    assert.ok(staging.moduleRequiresOf(client).every(spec =>
+      ['react', 'react/jsx-runtime', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'].includes(spec)))
+  })
+
   test('CSS channel: plugin-owned style tags, one per sheet, minified', () => {
     assert.ok(styleTags().length > 1, 'plugin-owned <style data-plugin> tags injected at factory execution')
     const tagIds = styleTags().map(tag => tag.dataset.pluginCss)

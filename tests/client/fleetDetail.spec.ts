@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { afterEach, describe, test, vi } from 'vitest'
-import { detailBytes, FleetDetailCache, fleetBatchOf, fleetDetailOf, fleetSummaryOf, makeFleetBatchFetcher, makeFleetDetailFetcher, makeFleetSummaryFetcher, mergeComms, mergeDelegations, settledVariantOf, type CommsRow } from '../../src/client/fleetDetail'
+import { detailBytes, FleetDetailCache, fleetBatchOf, fleetDetailOf, fleetFamilySnapshotOf, fleetSummaryOf, makeFleetBatchFetcher, makeFleetDetailFetcher, makeFleetSummaryFetcher, mergeComms, mergeDelegations, settledVariantOf, type CommsRow } from '../../src/client/fleetDetail'
 import { type FleetDetail, type FleetMemberInfo, type FleetSummaryMember } from '../../src/shared/types'
 import { LEAD_HUE, familyHue, type AgentNode } from '../../src/client/agentTree'
 import { agentResolverOf, attestedNamesOf, commsAgentsOf, fallbackAgentOf } from '../../src/client/fleetAgents'
@@ -131,6 +131,27 @@ describe('fleetSummaryOf and fleetBatchOf — the wire decoders', () => {
     assert.equal(fleetSummaryOf(null), null)
     assert.equal(fleetSummaryOf(42), null)
     assert.equal(fleetSummaryOf({ rootId: 'root', detail: null, members: 'nope', counts: null }), null)
+  })
+
+  test('decodes fleet host identity without admitting invalid IDs or orphaned labels', () => {
+    const summary = fleetSummaryOf({
+      rootId: 'ext:codex@runner:root', detail: { messages: [], truncated: false },
+      family: [
+        { id: 'ext:codex@runner:root', hostId: 'runner', hostLabel: ' Runner ' },
+        { id: 'ext:claude@runner:child', hostId: 'runner', hostLabel: 42 },
+        { id: 'ext:paseo:stub', hostId: 'bad/id', hostLabel: 'Invalid' },
+        { id: 'local', hostLabel: 'Orphaned label' },
+      ],
+    })
+    assert.deepEqual(summary?.family, [
+      { id: 'ext:codex@runner:root', updatedAt: 0, hostId: 'runner', hostLabel: 'Runner' },
+      { id: 'ext:claude@runner:child', updatedAt: 0, hostId: 'runner' },
+      { id: 'ext:paseo:stub', updatedAt: 0 },
+      { id: 'local', updatedAt: 0 },
+    ])
+    assert.deepEqual(fleetFamilySnapshotOf(summary ?? undefined).byId['ext:codex@runner:root'], {
+      title: undefined, updatedAt: 0,
+    })
   })
 
   test('a batch decodes rows, missing and the fallback total', () => {

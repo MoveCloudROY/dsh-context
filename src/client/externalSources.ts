@@ -1,6 +1,6 @@
-import type { CotFidelity, SessionFidelity } from '../shared/external'
+import { isRemoteHostId, type CotFidelity, type RemoteHostSummary, type SessionFidelity } from '../shared/external'
 import type { OverviewSourceFilter, OverviewSummary } from '../shared/types'
-import { asRecord } from '../shared/decode'
+import { asPlainObject, asRecord } from '../shared/decode'
 import { EXTERNAL_SOURCES_ROUTE } from './apiRoutes'
 import { postRouteQuietly } from './route'
 
@@ -34,13 +34,72 @@ export function sourceCountsOf(value: unknown): OverviewSummary['sourceCounts'] 
   return counts
 }
 
-export async function readEnabledExternalSources(signal: AbortSignal): Promise<readonly string[]> {
+export function isOverviewRemoteHost(value: unknown): value is string {
+  return isRemoteHostId(value) && value !== 'all' && value !== 'local'
+}
+
+function hostTableOf<T>(value: unknown, decode: (entry: unknown) => T | undefined): Record<string, T> | undefined {
+  const record = asPlainObject(value)
+  if (record === null) return undefined
+  const table: Record<string, T> = {}
+  for (const [key, entry] of Object.entries(record)) {
+    if (key !== 'local' && !isOverviewRemoteHost(key)) continue
+    const decoded = decode(entry)
+    if (decoded !== undefined) table[key] = decoded
+  }
+  return table
+}
+
+function hostLabelOf(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim() || undefined : undefined
+}
+
+export function hostCountsOf(value: unknown): OverviewSummary['hostCounts'] {
+  return hostTableOf(value, entry =>
+    typeof entry === 'number' && Number.isSafeInteger(entry) && entry >= 0 ? entry : undefined)
+}
+
+export function hostLabelsOf(value: unknown): OverviewSummary['hostLabels'] {
+  return hostTableOf(value, hostLabelOf)
+}
+
+export function remoteHostFieldsOf(row: Record<string, unknown>): { hostId?: string; hostLabel?: string } {
+  if (!isOverviewRemoteHost(row.hostId)) return {}
+  const hostLabel = hostLabelOf(row.hostLabel)
+  return { hostId: row.hostId, ...(hostLabel === undefined ? {} : { hostLabel }) }
+}
+
+function remoteHostOf(value: unknown): RemoteHostSummary[] {
+  const row = asRecord(value)
+  if (row === null) return []
+  const { hostId, transport, status, lastSyncAt } = row
+  const label = hostLabelOf(row.label)
+  if (!isOverviewRemoteHost(hostId) || label === undefined
+    || (transport !== 'ssh' && transport !== 'relay')
+    || (status !== 'idle' && status !== 'syncing' && status !== 'ready' && status !== 'offline')) return []
+  return [{
+    hostId,
+    label,
+    transport,
+    status,
+    ...(typeof lastSyncAt === 'number' && Number.isFinite(lastSyncAt) && lastSyncAt >= 0 ? { lastSyncAt } : {}),
+  }]
+}
+
+export interface ExternalCapabilities {
+  enabled: readonly string[]
+  remotes: readonly RemoteHostSummary[]
+}
+
+export async function readExternalCapabilities(signal?: AbortSignal): Promise<ExternalCapabilities | null> {
   return await postRouteQuietly(EXTERNAL_SOURCES_ROUTE, {}, (value) => {
     const data = asRecord(value)
     if (!Array.isArray(data?.sources)) return null
-    return data.sources.flatMap((raw: unknown) => {
+    const enabled = data.sources.flatMap((raw: unknown) => {
       const row = asRecord(raw)
-      return row?.enabled === true && typeof row.source === 'string' ? [row.source] : []
+      const source = oneOf(EXTERNAL_SOURCES, row?.source)
+      return row?.enabled === true && source !== undefined ? [source] : []
     })
-  }, { label: 'external sources', signal }) ?? []
+    return { enabled, remotes: Array.isArray(data.remotes) ? data.remotes.flatMap(remoteHostOf) : [] }
+  }, { label: 'external sources', ...(signal === undefined ? {} : { signal }) })
 }

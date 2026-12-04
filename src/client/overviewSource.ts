@@ -10,7 +10,10 @@ import { postRoute, postRouteAction } from './route'
 import { asRecord } from './services'
 import { invalidate, subscribeInvalidations } from './invalidation'
 import { notePricingPending } from './costRefresh'
-import { COT_FIDELITIES, FIDELITIES, oneOf, SESSION_SOURCES, sourceCountsOf } from './externalSources'
+import {
+  COT_FIDELITIES, FIDELITIES, hostCountsOf, hostLabelsOf, isOverviewRemoteHost, oneOf, remoteHostFieldsOf,
+  SESSION_SOURCES, sourceCountsOf,
+} from './externalSources'
 
 const POLL_MS = 30_000
 
@@ -134,6 +137,8 @@ function summaryOf(value: unknown): OverviewSummary | null {
   if (costUsd === null && data.costUsd !== null) return null
   const sourceCounts = sourceCountsOf(data.sourceCounts)
   const sourceAllCount = nonNegativeOf(data.sourceAllCount)
+  const hostCounts = hostCountsOf(data.hostCounts)
+  const hostLabels = hostLabelsOf(data.hostLabels)
   const cacheHit = data.cacheHit === null ? null : stringOf(data.cacheHit) ?? null
   return {
     sessions,
@@ -153,6 +158,8 @@ function summaryOf(value: unknown): OverviewSummary | null {
     coverage,
     ...(sourceCounts === undefined ? {} : { sourceCounts }),
     ...(sourceAllCount === null ? {} : { sourceAllCount }),
+    ...(hostCounts === undefined ? {} : { hostCounts }),
+    ...(hostLabels === undefined ? {} : { hostLabels }),
   }
 }
 
@@ -197,6 +204,7 @@ function pageOf(value: unknown): OverviewPage | null {
       ...(row.orchestrator === 'paseo' ? { orchestrator: row.orchestrator } : {}),
       ...(fidelity === undefined ? {} : { fidelity }),
       ...(cotFidelity === undefined ? {} : { cotFidelity }),
+      ...remoteHostFieldsOf(row),
       title,
       ...(stringOf(row.cwd) === undefined ? {} : { cwd: row.cwd as string }),
       updatedAt,
@@ -317,8 +325,16 @@ function heldFor<T>(held: HeldPart<T> | null, key: string): HeldPart<T> | null {
   return held !== null && held.key === key ? held : null
 }
 
+function overviewRequestOf(request: PartOptions<unknown>['request']): PartOptions<unknown>['request'] {
+  const scope = request?.scope
+  if (request === null || scope?.host === undefined || scope.host === 'local' || isOverviewRemoteHost(scope.host)) return request
+  const { host: _host, ...unfiltered } = scope
+  return { ...request, scope: unfiltered }
+}
+
 function useOverviewPart<T>(options: PartOptions<T>): PartState<T> {
-  const { request, enabled, pick } = options
+  const { enabled, pick } = options
+  const request = overviewRequestOf(options.request)
   const key = request === null ? '' : JSON.stringify(request)
   const pickRef = useRef(pick)
   pickRef.current = pick

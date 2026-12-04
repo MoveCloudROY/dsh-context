@@ -9,7 +9,7 @@ import type {
   FleetSummary,
   FleetSummaryMember,
 } from '../shared/types'
-import { SESSION_SOURCES, FIDELITIES, COT_FIDELITIES, oneOf } from './externalSources'
+import { SESSION_SOURCES, FIDELITIES, COT_FIDELITIES, oneOf, remoteHostFieldsOf } from './externalSources'
 import { stringOf } from '../shared/decode'
 import { FLEET_ROUTE } from './apiRoutes'
 import { postRoute } from './route'
@@ -167,6 +167,7 @@ function familyRowOf(value: unknown): FleetFamilyRow | null {
     ...(row.orchestrator === 'paseo' ? { orchestrator: row.orchestrator } : {}),
     ...(fidelity === undefined ? {} : { fidelity }),
     ...(cotFidelity === undefined ? {} : { cotFidelity }),
+    ...remoteHostFieldsOf(row),
   }
 }
 

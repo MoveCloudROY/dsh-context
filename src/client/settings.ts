@@ -9,7 +9,7 @@ export function overviewThresholdOf(value: OverviewAutoSteps): number | null {
 export interface SettingsScopeLike {
   getSnapshot(): { status: string; value: unknown; writable: boolean }
   subscribe(listener: () => void): () => void
-  set(field: string, value: unknown): Promise<void>
+  set(field: string, value: unknown): Promise<boolean | void>
 }
 
 export interface ConfigFormsFace {
@@ -27,6 +27,7 @@ export const EXTERNAL_DIRECTORY_FIELDS = {
 const EXTERNAL_DIRS = Object.values(EXTERNAL_DIRECTORY_FIELDS)
 
 type ExternalSettings = Pick<PluginSettings, 'externalSources' | typeof EXTERNAL_DIRS[number]>
+type RemoteSettings = Required<Pick<PluginSettings, 'externalPaseoRemotes' | 'externalPaseoSavedHosts'>>
 
 function externalSettingsOf(value: Partial<Record<keyof ExternalSettings, unknown>> | undefined): ExternalSettings {
   const settings: ExternalSettings = {}
@@ -38,7 +39,7 @@ function externalSettingsOf(value: Partial<Record<keyof ExternalSettings, unknow
   return settings
 }
 
-export interface SettingsState extends ExternalSettings {
+export interface SettingsState extends ExternalSettings, RemoteSettings {
   status: 'loading' | 'ready' | 'unavailable'
   placement: DefaultPlacement
   granularity: DefaultGranularity
@@ -73,7 +74,7 @@ export interface ContextSettings {
   set(field: SettingsField, value: string): void
 }
 
-type Prefs = ExternalSettings & {
+type Prefs = ExternalSettings & Partial<RemoteSettings> & {
   placement?: DefaultPlacement
   granularity?: DefaultGranularity
   mode?: DefaultTimelineMode
@@ -94,6 +95,8 @@ function prefsOf(value: unknown): Prefs {
   const v = value as Record<string, unknown>
   return {
     ...externalSettingsOf(v),
+    ...(typeof v.externalPaseoRemotes === 'string' ? { externalPaseoRemotes: v.externalPaseoRemotes.trim() } : {}),
+    ...(v.externalPaseoSavedHosts === 'on' || v.externalPaseoSavedHosts === 'off' ? { externalPaseoSavedHosts: v.externalPaseoSavedHosts } : {}),
     ...(v.defaultPlacement === 'all' || v.defaultPlacement === 'tab' || v.defaultPlacement === 'sidebar' || v.defaultPlacement === 'hide' ? { placement: v.defaultPlacement } : {}),
     ...(v.defaultGranularity === 'step' || v.defaultGranularity === 'turn' ? { granularity: v.defaultGranularity } : {}),
     ...(v.defaultTimelineMode === 'total' || v.defaultTimelineMode === 'delta' ? { mode: v.defaultTimelineMode } : {}),
@@ -111,7 +114,25 @@ function prefsOf(value: unknown): Prefs {
 }
 
 export function createContextSettings(): ContextSettings {
-  let state: SettingsState = { status: 'loading', placement: 'all', granularity: 'step', mode: 'total', deltaBase: 'step', toolSort: 'count', fileSort: 'lines', insightsEntry: 'show', overviewAutoSteps: '100', overviewRange: '30d', fleetTab: 'show', balanceSource: 'account', promptPrefix: '', promptSuffix: '', writable: false }
+  let state: SettingsState = {
+    status: 'loading',
+    placement: 'all',
+    granularity: 'step',
+    mode: 'total',
+    deltaBase: 'step',
+    toolSort: 'count',
+    fileSort: 'lines',
+    insightsEntry: 'show',
+    overviewAutoSteps: '100',
+    overviewRange: '30d',
+    fleetTab: 'show',
+    balanceSource: 'account',
+    promptPrefix: '',
+    promptSuffix: '',
+    externalPaseoRemotes: '',
+    externalPaseoSavedHosts: 'off',
+    writable: false,
+  }
   let scope: SettingsScopeLike | undefined
   const listeners = new Set<() => void>()
   const unchanged = (a: SettingsState, b: SettingsState): boolean =>
@@ -144,6 +165,8 @@ export function createContextSettings(): ContextSettings {
       balanceSource: prefs.balanceSource ?? state.balanceSource,
       promptPrefix: prefs.promptPrefix ?? (raw?.promptPrefix === undefined ? state.promptPrefix : ''),
       promptSuffix: prefs.promptSuffix ?? (raw?.promptSuffix === undefined ? state.promptSuffix : ''),
+      externalPaseoRemotes: prefs.externalPaseoRemotes ?? '',
+      externalPaseoSavedHosts: prefs.externalPaseoSavedHosts ?? 'off',
       ...externalSettingsOf(state),
       ...externalSettingsOf(raw),
       writable: snap.writable,
@@ -179,17 +202,20 @@ export function createContextSettings(): ContextSettings {
       }
     },
     set(field, value) {
+      if (field === 'externalPaseoRemotes') value = value.trim()
       publish({ ...state, ...prefsOf({ [field]: value }) })
       const bound = scope
       if (bound === undefined) return
-      void bound.set(field, value).catch(() => {
+      const restore = (): void => {
+        if (scope !== bound) return
         const truth = sync(bound)
         const refused: Partial<SettingsState> = {}
         if (field === 'defaultPlacement' && truth.placement === undefined) refused.placement = 'all'
         else if (field === 'insightsEntry' && truth.insightsEntry === undefined) refused.insightsEntry = 'show'
         else if (field === 'fleetTab' && truth.fleetTab === undefined) refused.fleetTab = 'show'
         if (Object.keys(refused).length > 0) publish({ ...state, ...refused })
-      })
+      }
+      void bound.set(field, value).then((accepted) => { if (accepted === false) restore() }, restore)
     },
   }
 }
