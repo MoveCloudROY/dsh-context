@@ -626,32 +626,36 @@ describe('MissionPulse boundary parties', () => {
 
   test('jumps to a selected record the windowed event list has not rendered', async () => {
     stubRowRects('lc-comms-event', () => 60, 4)
-    const rows: CommsRow[] = Array.from({ length: 70 }, (_, index) => ({
-      key: `child:${index + 1}:${(index + 1) * 1000}:relay`,
-      to: 'child',
-      seq: index + 1,
-      time: (index + 1) * 1000,
-      kind: 'relay' as const,
-      from: 'root',
-      text: `event ${index}`,
-    }))
-    const mounted = await mount(pulseOf(rows))
-    const list = query<HTMLElement>(mounted.container, '.lc-pulse-event-list')
-    Object.defineProperty(list, 'clientHeight', { configurable: true, value: 640 })
-    Object.defineProperty(list, 'scrollTop', { configurable: true, value: 0, writable: true })
-    pinBox(list, 0, 640)
-    await act(async () => { list.dispatchEvent(new Event('scroll')) })
-    await until(() => queryAll(mounted.container, '[data-comms-key]').length < 70, 'event list never windowed')
-    assert.equal(queryAll(mounted.container, '[data-comms-key="child:41:41000:relay"]').length, 0, 'the target row starts outside the window')
-    await click(query(mounted.container, '[data-event-key="child:41:41000:relay"]'))
-    await until(() => list.scrollTop > 0, 'the window never scrolled to the selected record')
-    await until(() => queryAll(mounted.container, '[data-comms-key="child:41:41000:relay"]').length === 1, 'the selected record never entered the window')
-    list.dispatchEvent(new Event('pointerdown'))
-    list.scrollTop = 500
-    await mounted.update(pulseOf([...rows]))
-    assert.equal(list.scrollTop, 500)
-    await mounted.unmount()
-    restoreLayout()
+    try {
+      const rows: CommsRow[] = Array.from({ length: 70 }, (_, index) => ({
+        key: `child:${index + 1}:${(index + 1) * 1000}:relay`,
+        to: 'child',
+        seq: index + 1,
+        time: (index + 1) * 1000,
+        kind: 'relay' as const,
+        from: 'root',
+        text: `event ${index}`,
+      }))
+      const mounted = await mount(pulseOf(rows))
+      const list = query<HTMLElement>(mounted.container, '.lc-pulse-event-list')
+      Object.defineProperty(list, 'clientHeight', { configurable: true, value: 640 })
+      Object.defineProperty(list, 'scrollTop', { configurable: true, value: 0, writable: true })
+      pinBox(list, 0, 640)
+      await act(async () => { list.dispatchEvent(new Event('scroll')) })
+      await until(() => queryAll(mounted.container, '[data-comms-key]').length < 70, 'event list never windowed')
+      assert.equal(queryAll(mounted.container, '[data-comms-key="child:41:41000:relay"]').length, 0, 'the target row starts outside the window')
+      await click(query(mounted.container, '[data-event-key="child:41:41000:relay"]'))
+      await until(() => list.scrollTop > 0, 'the window never scrolled to the selected record')
+      await act(async () => { list.dispatchEvent(new Event('scroll')) })
+      await until(() => queryAll(mounted.container, '[data-comms-key="child:41:41000:relay"]').length === 1, 'the selected record never entered the window')
+      list.dispatchEvent(new Event('pointerdown'))
+      list.scrollTop = 500
+      await mounted.update(pulseOf([...rows]))
+      assert.equal(list.scrollTop, 500)
+      await mounted.unmount()
+    } finally {
+      restoreLayout()
+    }
   })
 
   test('stacks the model, usage and work counts under each agent name', async () => {
