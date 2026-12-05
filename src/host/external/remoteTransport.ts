@@ -27,6 +27,8 @@ const MAX_COMMAND_BYTES = 16 * 1024 * 1024
 const TERMINAL_TIMEOUT = 10_000
 const CAPTURE_TIMEOUT = 10_000
 const FRAME_ATTEMPTS = 3
+const RELAY_LINE_CHARS = 250
+const RELAY_SEND_BYTES = 512
 const unsafeArgument = /[\s\p{Cc}]/u
 const uuid = '[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}'
 const credentialNames = ['config.json', 'daemon-keypair.json', 'push-tokens.json', 'local-credential.json']
@@ -111,17 +113,26 @@ function stdoutOf(result: CommandResult | null): Buffer | null {
   return result?.code === 0 ? result.stdout : null
 }
 
-function jsonOf(data: Buffer | null): unknown {
+export function parseCliJson(data: Buffer | null): unknown {
   if (data === null) return null
+  const text = data.toString().trim()
+  if (text === '') return null
   try {
-    return JSON.parse(data.toString())
+    return JSON.parse(text)
   } catch {
+    for (let index = text.indexOf('\n'); index >= 0; index = text.indexOf('\n', index + 1)) {
+      const candidate = text.slice(index + 1).trimStart()
+      if (!candidate.startsWith('{') && !candidate.startsWith('[')) continue
+      try {
+        return JSON.parse(candidate)
+      } catch {}
+    }
     return null
   }
 }
 
 function daemonInfo(data: Buffer | null): RemoteDaemonInfo | null {
-  const row = asPlainObject(jsonOf(data))
+  const row = asPlainObject(parseCliJson(data))
   if (row === null || (row.connectedDaemon !== undefined && row.connectedDaemon !== 'reachable')) return null
   const serverId = stringOf(row.serverId)
   const hostname = stringOf(row.hostname)
@@ -140,7 +151,6 @@ const remoteScript = String.raw`
 import base64, errno, gzip, hashlib, json, os, re, socket, stat, struct, sys
 
 roots, regex, secrets, max_file = json.loads(${JSON.stringify(remotePolicy)})
-mode, args, nonce = json.loads(sys.argv[1])
 pattern = re.compile(regex, re.ASCII)
 home = os.path.realpath(os.environ["HOME"])
 home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
@@ -296,23 +306,48 @@ def probe():
         pass
     return json.dumps(info).encode()
 
-action = {
-    "list": lambda: gzip.compress(listing(*args), compresslevel=1),
-    "chunk": lambda: chunk(*args),
-    "probe": probe,
-}[mode]
-try:
+def dispatch(mode, args, nonce):
+    action = {
+        "list": lambda: gzip.compress(listing(*args), compresslevel=1),
+        "chunk": lambda: chunk(*args),
+        "probe": probe,
+    }[mode]
     data = action()
+    if nonce:
+        payload = base64.b64encode(data).decode()
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        print("\x1b[3J\x1b[2J\x1b[H\nDSHCTX_BEGIN:" + nonce + ":" + digest)
+        print(payload)
+        print("DSHCTX_END:" + nonce, flush=True)
+    else:
+        sys.stdout.buffer.write(data)
+
+try:
+    if len(sys.argv) > 1:
+        dispatch(*json.loads(sys.argv[1]))
+    else:
+        print("DSHCTX_" + "READY", flush=True)
+        parts = []
+        for line in sys.stdin:
+            text = line.strip()
+            if not text:
+                continue
+            if text != ".":
+                parts.append(text)
+                continue
+            raw = "".join(parts)
+            parts.clear()
+            if not raw:
+                continue
+            nonce = ""
+            try:
+                mode, args, nonce = json.loads(base64.b64decode(raw))
+                dispatch(mode, args, nonce)
+            except Exception:
+                if nonce:
+                    print("\x1b[3J\x1b[2J\x1b[H\nDSHCTX_ERR:" + nonce, flush=True)
 finally:
     os.close(home_fd)
-if nonce:
-    payload = base64.b64encode(data).decode()
-    digest = hashlib.sha256(payload.encode()).hexdigest()
-    print("\nDSHCTX_BEGIN:" + nonce + ":" + digest)
-    print(payload)
-    print("DSHCTX_END:" + nonce, flush=True)
-else:
-    sys.stdout.buffer.write(data)
 `
 
 type RemoteMode = 'probe' | 'list' | 'chunk'
@@ -330,24 +365,33 @@ function sshCommand(mode: RemoteMode, args: RemoteArgs): string {
   return `python3 -c ${shellQuote(remoteProgram)} ${shellQuote(inputs)}`
 }
 
-function terminalLines(base64: string): string {
-  return base64.replace(/.{512}(?=.)/gu, '$&\n')
+function relayLines(base64: string, terminator: string): string[] {
+  const lines: string[] = []
+  for (let offset = 0; offset < base64.length; offset += RELAY_LINE_CHARS) {
+    lines.push(base64.slice(offset, offset + RELAY_LINE_CHARS))
+  }
+  lines.push(terminator)
+  return lines
 }
 
-function relayCommand(mode: RemoteMode, args: RemoteArgs, nonce: string): string {
-  const input = Buffer.from(JSON.stringify([mode, args, nonce])).toString('base64')
-  const delimiter = `DSHCTX_PY_${nonce}`
-  return [
-    `python3 - <<'${delimiter}'`,
-    'import base64, gzip, sys',
-    'sys.argv[1:] = [base64.b64decode("""',
-    terminalLines(input),
-    '""").decode()]',
-    'exec(gzip.decompress(base64.b64decode("""',
-    terminalLines(encodedScript),
-    '""")))',
-    delimiter,
-  ].join('\n')
+function relayBatches(lines: readonly string[]): string[] {
+  const batches: string[] = []
+  let current = ''
+  for (const line of lines) {
+    const next = current === '' ? line : `${current}\n${line}`
+    if (current !== '' && Buffer.byteLength(next) + 1 > RELAY_SEND_BYTES) {
+      batches.push(`${current}\n`)
+      current = line
+    } else {
+      current = next
+    }
+  }
+  batches.push(current)
+  return batches
+}
+
+function relayLauncher(boot: string): string {
+  return `stty -echo 2>/dev/null; exec python3 -u -c 'import base64,gzip,sys;print("DSHCTX_"+"BOOT:${boot}",flush=True);exec(gzip.decompress(base64.b64decode("".join(iter(sys.stdin.readline,"END\\n")))))'`
 }
 
 function inflate(data: Buffer, limit: number): Buffer | null {
@@ -399,7 +443,7 @@ async function listFiles(
   for (let pageNumber = 0; pageNumber < MAX_LIST_PAGES && !signal?.aborted; pageNumber++) {
     const frame = await read('list', [cursor, limit, ids !== undefined && ids.size > 0], signal)
     if (frame === null) return null
-    const page = asPlainObject(jsonOf(inflate(frame, limit)))
+    const page = asPlainObject(parseCliJson(inflate(frame, limit)))
     if (!Array.isArray(page?.files) || typeof page.more !== 'boolean') return null
     total += page.files.length
     if (total > MAX_LIST_FILES) return null
@@ -450,8 +494,13 @@ export function createSshTransport(sshTarget: string, runner: CommandRunner = ru
   }
 }
 
-function relayFrame(data: Buffer, nonce: string): Buffer | 'mismatch' | null {
-  const text = stripVTControlCharacters(data.toString()).replace(/\s+/gu, '')
+function relayText(data: Buffer): string {
+  return stripVTControlCharacters(data.toString()).replace(/\s+/gu, '')
+}
+
+function relayFrame(data: Buffer, nonce: string): Buffer | 'mismatch' | 'error' | null {
+  const text = relayText(data)
+  if (text.includes(`DSHCTX_ERR:${nonce}`)) return 'error'
   const begin = `DSHCTX_BEGIN:${nonce}:`
   const marker = text.indexOf(begin)
   if (marker < 0) return null
@@ -468,24 +517,15 @@ function relayFrame(data: Buffer, nonce: string): Buffer | 'mismatch' | null {
 export function createPaseoRelayTransport(endpoint: string, runner: CommandRunner = runCommand): RemoteTransport {
   const lifetime = new AbortController()
   let pending = Promise.resolve<unknown>(null)
-  let terminal: { name: string; id?: string } | null = null
+  let terminal: { name: string; id?: string; ready?: boolean } | null = null
   const call = (args: readonly string[], signal?: AbortSignal, timeoutMs = TERMINAL_TIMEOUT) => isRemoteEndpointArgument(endpoint)
     ? invoke(runner, 'paseo', ['--host', endpoint, ...args], timeoutMs, signal)
     : Promise.resolve(null)
   const cli = async (args: readonly string[], signal?: AbortSignal, timeoutMs?: number) => stdoutOf(await call(args, signal, timeoutMs))
 
-  async function getTerminal(): Promise<string | undefined> {
-    if (terminal !== null && terminal.id === undefined) await killTerminal()
-    if (terminal !== null) return terminal.id
-    const name = `dsh-ctx-sync-${randomBytes(8).toString('hex')}`
-    terminal = { name }
-    const row = asPlainObject(jsonOf(await cli(['terminal', 'create', '--name', name, '--cwd', '/', '--json'])))
-    const id = stringOf(row?.id) ?? stringOf(row?.terminalId)
-    if (id !== undefined && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/u.test(id)) terminal = { name, id }
-    return terminal.id
-  }
-
-  async function capture(id: string, nonce: string, signal: AbortSignal): Promise<Buffer | 'mismatch' | null> {
+  async function pollCapture<T>(
+    id: string, signal: AbortSignal, parse: (output: Buffer) => T | null,
+  ): Promise<T | null> {
     const deadline = performance.now() + CAPTURE_TIMEOUT
     let backoff = 150
     while (true) {
@@ -493,22 +533,51 @@ export function createPaseoRelayTransport(endpoint: string, runner: CommandRunne
       if (remaining <= 0) return null
       const output = await cli(['terminal', 'capture', '-S', id], signal, remaining)
       if (output === null) return null
-      const frame = relayFrame(output, nonce)
-      if (frame !== null) return frame
+      const parsed = parse(output)
+      if (parsed !== null) return parsed
       const wait = Math.min(backoff, deadline - performance.now())
       if (wait > 0) await delay(wait, null, { signal })
       backoff = Math.min(backoff * 2, 1000)
     }
   }
 
-  async function exchange(mode: RemoteMode, args: RemoteArgs, signal: AbortSignal): Promise<Buffer | null> {
-    const id = await getTerminal()
+  async function sendBatches(id: string, batches: readonly string[], signal: AbortSignal): Promise<boolean> {
+    for (const batch of batches) {
+      if (await cli(['terminal', 'send-keys', '-l', id, batch], signal) === null) return false
+    }
+    return await cli(['terminal', 'send-keys', id, 'Enter'], signal) !== null
+  }
+
+  async function getTerminal(signal: AbortSignal): Promise<string | undefined> {
+    if (terminal !== null && terminal.ready !== true) await killTerminal()
+    if (terminal !== null) return terminal.id
+    const name = `dsh-ctx-sync-${randomBytes(8).toString('hex')}`
+    terminal = { name }
+    const row = asPlainObject(parseCliJson(await cli(['terminal', 'create', '--name', name, '--cwd', '/', '--json'])))
+    const id = stringOf(row?.id) ?? stringOf(row?.terminalId)
+    if (id === undefined || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/u.test(id)) return undefined
+    terminal = { name, id }
+    const boot = randomBytes(8).toString('hex')
+    if (!(await sendBatches(id, [relayLauncher(boot)], signal))) return undefined
+    if (await pollCapture(id, signal, output => relayText(output).includes(`DSHCTX_BOOT:${boot}`) ? true : null) === null) {
+      return undefined
+    }
+    if (!(await sendBatches(id, relayBatches(relayLines(encodedScript, 'END')), signal))) return undefined
+    if (await pollCapture(id, signal, output => relayText(output).includes('DSHCTX_READY') ? true : null) === null) {
+      return undefined
+    }
+    terminal = { name, id, ready: true }
+    return id
+  }
+
+  async function exchange(mode: RemoteMode, args: RemoteArgs, signal: AbortSignal): Promise<Buffer | 'error' | null> {
+    const id = await getTerminal(signal)
     if (id === undefined) return null
     for (let attempt = 0; attempt < FRAME_ATTEMPTS; attempt++) {
       const nonce = randomBytes(8).toString('hex')
-      const sent = await cli(['terminal', 'send-keys', '-l', id, relayCommand(mode, args, nonce)], signal)
-      if (sent === null || await cli(['terminal', 'send-keys', id, 'Enter'], signal) === null) return null
-      const frame = await capture(id, nonce, signal)
+      const input = Buffer.from(JSON.stringify([mode, args, nonce])).toString('base64')
+      if (!(await sendBatches(id, relayBatches(relayLines(input, '.')), signal))) return null
+      const frame = await pollCapture(id, signal, output => relayFrame(output, nonce))
       if (frame !== 'mismatch') return frame
     }
     return null
@@ -520,7 +589,7 @@ export function createPaseoRelayTransport(endpoint: string, runner: CommandRunne
     terminal = { name }
     const result = await call(['terminal', 'kill', id ?? name, '--json'])
     if (result === null) return
-    const error = asPlainObject(asPlainObject(jsonOf(Buffer.from(result.stderr)))?.error)
+    const error = asPlainObject(asPlainObject(parseCliJson(Buffer.from(result.stderr)))?.error)
     if (result.code === 0 || error?.code === 'TERMINAL_NOT_FOUND') terminal = null
   }
 
@@ -530,7 +599,7 @@ export function createPaseoRelayTransport(endpoint: string, runner: CommandRunne
       if (combined.aborted) return null
       const data = await exchange(mode, args, combined).catch(() => null)
       if (data === null) await killTerminal()
-      return data
+      return data === 'error' ? null : data
     })
     pending = task.then(() => null)
     return task

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { Buffer } from 'node:buffer'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmod, link, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from 'node:fs/promises'
@@ -11,6 +12,7 @@ import {
   createRemoteTransport,
   createSshTransport,
   isAllowedRemoteRelPath,
+  parseCliJson,
   parseSshTarget,
   runCommand,
 } from '../../src/host/external/remoteTransport'
@@ -25,28 +27,38 @@ const empty = Buffer.alloc(0)
 const expectedSshFlags = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new']
 const relayBytes = 32 * 1024
 
-const canonicalShell = String.raw`
-import os, pty, subprocess, sys, termios
+const canonicalPtyDriver = String.raw`
+import os, pty, select, subprocess, sys, termios
 
 master, slave = pty.openpty()
 attributes = termios.tcgetattr(slave)
-attributes[3] = (attributes[3] | termios.ICANON) & ~termios.ECHO
+attributes[3] = attributes[3] | termios.ICANON | termios.ECHO
 termios.tcsetattr(slave, termios.TCSANOW, attributes)
-with subprocess.Popen(["sh"], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as shell:
-    os.close(slave)
-    for line in (sys.argv[1] + "\nexit\n").encode().splitlines(keepends=True):
-        assert len(line) <= 513
-        os.write(master, line)
-    try:
-        stdout, stderr = shell.communicate(timeout=5)
-    except subprocess.TimeoutExpired:
-        shell.kill()
-        shell.communicate()
-        raise
-os.close(master)
-sys.stdout.buffer.write(stdout)
-sys.stderr.buffer.write(stderr)
-sys.exit(shell.returncode)
+shell = subprocess.Popen(["sh"], stdin=slave, stdout=slave, stderr=slave)
+os.close(slave)
+os.set_blocking(master, False)
+stdin_fd = sys.stdin.fileno()
+try:
+    while True:
+        ready, _, _ = select.select([master, stdin_fd], [], [], 0.2)
+        if stdin_fd in ready:
+            chunk = os.read(stdin_fd, 4096)
+            if not chunk:
+                break
+            os.write(master, chunk)
+        if master in ready:
+            try:
+                out = os.read(master, 65536)
+            except OSError:
+                break
+            if not out:
+                break
+            sys.stdout.buffer.write(out)
+            sys.stdout.buffer.flush()
+finally:
+    os.close(master)
+    shell.terminate()
+    shell.wait(timeout=5)
 `
 
 function result(stdout: string | Buffer = empty, code = 0): CommandResult {
@@ -84,24 +96,62 @@ function shellFrame(nonce: string, data: Buffer, digest?: string, wrapped = fals
 function relayRunner(options: {
   capture?: (nonce: string) => CommandResult | Promise<CommandResult>
   create?: CommandResult | Promise<CommandResult>
-  send?: CommandResult
-  enter?: CommandResult
+  send?: CommandResult | ((call: number, text: string) => CommandResult)
+  enter?: CommandResult | ((call: number) => CommandResult)
+  boot?: CommandResult | (() => CommandResult | null)
+  ready?: CommandResult | (() => CommandResult | null)
   kill?: CommandResult
   status?: CommandResult
 } = {}) {
+  let stage: 'boot' | 'ready' | 'run' = 'boot'
+  let boot = ''
+  let buffer = ''
   let nonce = ''
+  let sendCalls = 0
+  let enterCalls = 0
   const runner = vi.fn<CommandRunner>().mockImplementation((_command, args) => {
     const [, , family, action, flag] = args
     if (family === 'status') return Promise.resolve(options.status ?? result('{"serverId":"srv_demo","connectedDaemon":"reachable"}'))
     switch (action) {
-      case 'create': return Promise.resolve(options.create ?? result(JSON.stringify({ id: shellId })))
+      case 'create':
+        stage = 'boot'
+        boot = ''
+        buffer = ''
+        nonce = ''
+        return Promise.resolve(options.create ?? result(JSON.stringify({ id: shellId })))
       case 'send-keys':
         if (flag === '-l') {
-          nonce = /DSHCTX_PY_([a-f0-9]{16})$/u.exec(args[6])?.[1] ?? ''
-          return Promise.resolve(options.send ?? result())
+          const text = args[6]
+          sendCalls++
+          if (stage === 'boot') {
+            boot = /BOOT:([a-f0-9]{16})/u.exec(text)?.[1] ?? ''
+          } else if (stage === 'run') {
+            buffer += text
+            const lines = buffer.split('\n').map(line => line.trim()).filter(Boolean)
+            if (lines.at(-1) === '.') {
+              const decoded = JSON.parse(Buffer.from(lines.slice(0, -1).join(''), 'base64').toString()) as [string, unknown[], string]
+              nonce = decoded[2]
+              buffer = ''
+            }
+          }
+          return Promise.resolve(typeof options.send === 'function' ? options.send(sendCalls, text) : options.send ?? result())
         }
-        return Promise.resolve(options.enter ?? result())
-      case 'capture': return Promise.resolve(options.capture?.(nonce) ?? result(shellFrame(nonce, listing([]))))
+        enterCalls++
+        return Promise.resolve(typeof options.enter === 'function' ? options.enter(enterCalls) : options.enter ?? result())
+      case 'capture':
+        if (stage === 'boot') {
+          const override = typeof options.boot === 'function' ? options.boot() : options.boot
+          const response = override ?? result(`DSHCTX_BOOT:${boot}\n`)
+          if (response.code === 0 && response.stdout.toString().includes(`DSHCTX_BOOT:${boot}`)) stage = 'ready'
+          return Promise.resolve(response)
+        }
+        if (stage === 'ready') {
+          const override = typeof options.ready === 'function' ? options.ready() : options.ready
+          const response = override ?? result('DSHCTX_READY\n')
+          if (response.code === 0 && response.stdout.toString().includes('DSHCTX_READY')) stage = 'run'
+          return Promise.resolve(response)
+        }
+        return Promise.resolve(options.capture?.(nonce) ?? result(shellFrame(nonce, listing([]))))
       case 'kill': return Promise.resolve(options.kill ?? result())
       default: throw new Error('Unexpected terminal operation')
     }
@@ -301,36 +351,76 @@ describe('Paseo relay transport', () => {
       [], { data: Buffer.from('abc'), size: 9, eof: true },
     ])
     await Promise.all([relay.dispose?.(), relay.dispose?.()])
-    expect(relayActions(runner)).toEqual([
-      'status --json', 'terminal create', 'terminal send-keys', 'terminal send-keys', 'terminal capture',
-      'terminal send-keys', 'terminal send-keys', 'terminal capture', 'terminal kill',
-    ])
+    const actions = relayActions(runner)
+    expect(actions[0]).toBe('status --json')
+    expect(actions[1]).toBe('terminal create')
+    expect(actions.filter(action => action === 'terminal create')).toHaveLength(1)
+    expect(actions.filter(action => action === 'terminal capture')).toHaveLength(4)
+    expect(actions.at(-1)).toBe('terminal kill')
     expect(runner.mock.calls[1][1]).toEqual([
       '--host', relayEndpoint, 'terminal', 'create', '--name', expect.stringMatching(/^dsh-ctx-sync-[a-f0-9]{16}$/u), '--cwd', '/', '--json',
     ])
-    expect(runner.mock.calls[8][1]).toEqual(['--host', relayEndpoint, 'terminal', 'kill', shellId, '--json'])
+    expect(runner.mock.calls.at(-1)?.[1]).toEqual(['--host', relayEndpoint, 'terminal', 'kill', shellId, '--json'])
     expect(await relay.listFiles()).toBeNull()
   })
 
-  it('allows Relay reads up to the scrollback cap and validates gzip after framing', async () => {
+  it('allows Relay reads up to the scrollback cap, splits long payloads within PTY limits and keeps the worker alive on remote file errors', async () => {
     const bytes = Buffer.alloc(relayBytes, 7)
-    const runner = relayRunner({ create: result('{"terminalId":"fallback-id"}'), capture: nonce => result(shellFrame(nonce, chunk(relayBytes + 1, bytes))) })
+    let calls = 0
+    const runner = relayRunner({
+      create: result('18:53:40 [desktop] app startup\n{"terminalId":"fallback-id"}\n'),
+      capture: nonce => {
+        calls++
+        if (calls === 1) return result(shellFrame(nonce, chunk(relayBytes + 1, bytes)))
+        if (calls === 2) return result(`DSHCTX_ERR:${nonce}\n`)
+        return result(shellFrame(nonce, listing([])))
+      },
+    })
     const relay = createPaseoRelayTransport(relayEndpoint, runner)
     const deep = { ...sample, absPath: '/long-directory'.repeat(80) + sample.absPath }
     expect(await relay.readChunk(deep, 0, 4 * 1024 * 1024)).toEqual({ data: bytes, size: relayBytes + 1, eof: false })
-    const command = runner.mock.calls[1][1][6]
-    const encoded = command.split('"""')[1]
-    const input: unknown = JSON.parse(Buffer.from(encoded, 'base64').toString())
-    expect(input).toEqual(['chunk', [deep.relPath, deep.absPath, 0, relayBytes], expect.stringMatching(/^[a-f0-9]{16}$/u)])
-    expect(Math.max(...command.split('\n').map(line => Buffer.byteLength(line)))).toBeLessThanOrEqual(512)
+    const literalSends = runner.mock.calls.filter(([, args]) => args[3] === 'send-keys' && args[4] === '-l').map(([, args]) => args[6])
+    for (const batch of literalSends) {
+      expect(Buffer.byteLength(batch)).toBeLessThanOrEqual(512)
+      expect(Math.max(...batch.split('\n').map(line => Buffer.byteLength(line)))).toBeLessThanOrEqual(250)
+    }
+    const afterReady = runner.mock.calls.findIndex(([, args], index) =>
+      args[3] === 'capture' && index > runner.mock.calls.findIndex(([, first]) => first[3] === 'capture'))
+    const requestPayload = runner.mock.calls
+      .slice(afterReady + 1)
+      .filter(([, args]) => args[3] === 'send-keys' && args[4] === '-l')
+      .map(([, args]) => args[6])
+      .join('')
+      .split('\n')
+      .map(line => line.trim())
+      .filter(line => line !== '' && line !== '.')
+      .join('')
+    expect(JSON.parse(Buffer.from(requestPayload, 'base64').toString())).toEqual([
+      'chunk', [deep.relPath, deep.absPath, 0, relayBytes], expect.stringMatching(/^[a-f0-9]{16}$/u),
+    ])
     expect(await relay.readChunk(sample, 0, 16)).toBeNull()
+    expect(await relay.listFiles()).toEqual([])
+    expect(relayActions(runner).filter(action => action === 'terminal create')).toHaveLength(1)
+    expect(relayActions(runner).filter(action => action === 'terminal kill')).toHaveLength(0)
     await relay.dispose?.()
+  })
+
+  it('parses CLI JSON even when desktop launcher logs precede stdout', () => {
+    expect(parseCliJson(null)).toBeNull()
+    expect(parseCliJson(Buffer.from('   '))).toBeNull()
+    expect(parseCliJson(Buffer.from('{"ok":true}'))).toEqual({ ok: true })
+    expect(parseCliJson(Buffer.from('[desktop] startup\n{bad\n[1,2]\n'))).toEqual([1, 2])
+    expect(parseCliJson(Buffer.from('[desktop] startup\nnot-json\n'))).toBeNull()
   })
 
   it('polls incomplete frames, ignores other nonces and retries digest mismatches twice', async () => {
     let captures = 0
+    let bootPolls = 0
+    let readyPolls = 0
     const nonces: string[] = []
     const runner = relayRunner({
+      boot: () => ++bootPolls === 1 ? result('starting zsh...') : null,
+      ready: () => ++readyPolls === 1 ? result('loading...') : null,
       capture: nonce => {
         nonces.push(nonce)
         captures++
@@ -356,7 +446,7 @@ describe('Paseo relay transport', () => {
       const runner = relayRunner({ capture })
       const relay = createPaseoRelayTransport(relayEndpoint, runner)
       expect(await relay.listFiles()).toBeNull()
-      expect(relayActions(runner).filter(action => action === 'terminal capture')).toHaveLength(3)
+      expect(relayActions(runner).filter(action => action === 'terminal capture')).toHaveLength(5)
       expect(relayActions(runner).at(-1)).toBe('terminal kill')
       await relay.dispose?.()
     }
@@ -374,7 +464,7 @@ describe('Paseo relay transport', () => {
     const relay = createPaseoRelayTransport(relayEndpoint, runner)
     try {
       expect(await relay.listFiles()).toEqual(delivered ? [] : null)
-      const captures = runner.mock.calls.filter(([, args]) => args[3] === 'capture')
+      const captures = runner.mock.calls.filter(([, args]) => args[3] === 'capture').slice(2)
       expect(captures.map(([, , options]) => options?.timeoutMs)).toEqual([10_000, 5_000])
     } finally {
       clock.mockRestore()
@@ -387,7 +477,10 @@ describe('Paseo relay transport', () => {
       { create: result('{"id":"-other-terminal"}') },
       { create: result('invalid json'), kill: result('', 1) },
       { send: result('', 1) },
-      { enter: result('', 1) },
+      { boot: result('', 1) },
+      { send: (call: number) => call === 2 ? result('', 1) : result() },
+      { ready: result('', 1) },
+      { enter: (call: number) => call === 3 ? result('', 1) : result() },
       { capture: () => result('', 1) },
     ]
     for (const options of configs) {
@@ -409,7 +502,7 @@ describe('Paseo relay transport', () => {
     let captures = 0
     runner.mockImplementation((command, args, options) => {
       if (args[3] === 'kill' && ++kills === 1) return Promise.resolve(result('', 1))
-      if (args[3] === 'capture' && ++captures === 1) return Promise.resolve(result('', 1))
+      if (args[3] === 'capture' && ++captures === 3) return Promise.resolve(result('', 1))
       return dispatch?.(command, args, options) ?? Promise.resolve(result('', 1))
     })
     const relay = createPaseoRelayTransport(relayEndpoint, runner)
@@ -427,7 +520,8 @@ describe('Paseo relay transport', () => {
     expect(await relay.listFiles()).toBeNull()
     expect(await relay.listFiles()).toEqual([])
     await relay.dispose?.()
-    expect(relayActions(runner)).toHaveLength(7)
+    expect(relayActions(runner).filter(action => action === 'terminal create')).toHaveLength(2)
+    expect(relayActions(runner).filter(action => action === 'terminal kill')).toHaveLength(2)
   })
 
   it('aborts capture and still kills the terminal, even when disposed during creation', async () => {
@@ -573,17 +667,35 @@ describe('remote transport routing and commands', () => {
       const binary = randomBytes(relayBytes + 1)
       await writeFile(absolute, binary)
 
-      let captured: CommandResult = result()
-      const terminal = vi.fn<CommandRunner>().mockImplementation((_command, args, options) => {
-        if (args[3] === 'send-keys' && args[4] === '-l') {
-          return runCommand('env', ['HOME=' + folder, 'python3', '-c', canonicalShell, args[6]], options).then(output => {
-            const lines = output.stdout.toString().split('\n').flatMap(line => line.match(/.{1,48}/gu) ?? [''])
-            captured = result(lines.slice(-1000).map(line => line.padEnd(48)).join('\r\n'))
-            return output.code === 0 ? result() : output
+      let screen = ''
+      let child: ReturnType<typeof spawn> | null = null
+      const terminal = vi.fn<CommandRunner>().mockImplementation((_command, args) => {
+        if (args[3] === 'create') {
+          screen = ''
+          child = spawn('env', ['HOME=' + folder, 'python3', '-u', '-c', canonicalPtyDriver], { stdio: ['pipe', 'pipe', 'pipe'] })
+          child.stdout?.on('data', (chunkData: Buffer) => {
+            screen += chunkData.toString()
+            const cleared = screen.lastIndexOf('\x1b[3J\x1b[2J\x1b[H')
+            if (cleared >= 0) screen = screen.slice(cleared + 11)
           })
+          return Promise.resolve(result(JSON.stringify({ id: shellId })))
         }
-        if (args[3] === 'capture') return Promise.resolve(captured)
-        if (args[3] === 'create') return Promise.resolve(result(JSON.stringify({ id: shellId })))
+        if (args[3] === 'send-keys') {
+          const text = args[4] === '-l' ? args[6] : '\n'
+          expect(Buffer.byteLength(text)).toBeLessThanOrEqual(512)
+          child?.stdin?.write(text)
+          return Promise.resolve(result())
+        }
+        if (args[3] === 'capture') {
+          const lines = screen.split('\n').flatMap(line => line.match(/.{1,48}/gu) ?? [''])
+          return Promise.resolve(result(lines.slice(-1000).map(line => line.padEnd(48)).join('\r\n')))
+        }
+        if (args[3] === 'kill') {
+          child?.stdin?.end()
+          child?.kill('SIGTERM')
+          child = null
+          return Promise.resolve(result())
+        }
         return Promise.resolve(result())
       })
       const relay = createPaseoRelayTransport(relayEndpoint, terminal)
@@ -591,10 +703,12 @@ describe('remote transport routing and commands', () => {
         expect(await relay.readChunk({ relPath, absPath: absolute }, 0, relayBytes + 1)).toEqual({
           data: binary.subarray(0, relayBytes), size: relayBytes + 1, eof: false,
         })
+        expect(await relay.readChunk({ relPath: 'paseo/agents/group/missing.json', absPath: join(folder, '.paseo/agents/group/missing.json') }, 0, 8)).toBeNull()
         expect((await relay.listFiles())?.map(entry => entry.relPath)).toEqual([
           lateCodex, codexRel, relPath, ...moreNames.map(name => 'paseo/agents/group/' + name),
         ])
-        expect(relayActions(terminal).filter(action => action === 'terminal capture').length).toBeGreaterThan(2)
+        expect(relayActions(terminal).filter(action => action === 'terminal create')).toHaveLength(1)
+        expect(relayActions(terminal).filter(action => action === 'terminal capture').length).toBeGreaterThan(4)
       } finally {
         await relay.dispose?.()
       }

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { isIP } from 'node:net'
 import { asPlainObject, stringOf } from '../../shared/decode'
-import { isRemoteEndpointArgument, parseSshTarget, runCommand } from './remoteTransport'
+import { isRemoteEndpointArgument, parseCliJson, parseSshTarget, runCommand } from './remoteTransport'
 import type { CommandRunner, RemotePaseoSpec, RemoteTransportKind } from './remoteTypes'
 
 const MAX_REMOTES = 16
@@ -134,7 +134,7 @@ async function addSavedHosts(
       ...(signal === undefined ? {} : { signal }),
     })
     if (result.code !== 0 || signal?.aborted) return
-    const payload: unknown = JSON.parse(result.stdout.toString())
+    const payload: unknown = parseCliJson(result.stdout)
     const rows: unknown = Array.isArray(payload) ? payload : asPlainObject(payload)?.hosts
     if (!Array.isArray(rows)) return
     for (const value of rows as unknown[]) {
