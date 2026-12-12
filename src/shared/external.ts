@@ -14,6 +14,10 @@ export function isRemoteHostId(value: unknown): value is string {
   return typeof value === 'string' && REMOTE_HOST_ID.test(value)
 }
 
+export function isSelectableRemoteHostId(value: unknown): value is string {
+  return isRemoteHostId(value) && value !== 'all' && value !== 'local'
+}
+
 export function parseExternalSessionId(id: unknown): { source: ExternalSourceKind; nativeId: string; hostId?: string } | null {
   if (typeof id !== 'string') return null
   const match = EXTERNAL_ID.exec(id)
@@ -75,12 +79,17 @@ export interface ExternalSessionMeta {
   inheritedEventCount?: number
 }
 
+export type RemoteSyncPhase = 'connecting' | 'listing' | 'metadata' | 'transcripts'
+
 export interface RemoteHostSummary {
   hostId: string
   label: string
   transport: 'ssh' | 'relay'
   status: 'idle' | 'syncing' | 'ready' | 'offline'
   lastSyncAt?: number
+  phase?: RemoteSyncPhase
+  syncedFiles?: number
+  totalFiles?: number
 }
 
 export interface ExternalContentRequest {

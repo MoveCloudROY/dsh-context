@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { chmod, link, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
-import { gzipSync } from 'node:zlib'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import { describe, expect, it, vi } from 'vitest'
 import {
   ALLOWED_MAX_FILE_BYTES,
@@ -97,7 +97,6 @@ function relayRunner(options: {
   capture?: (nonce: string) => CommandResult | Promise<CommandResult>
   create?: CommandResult | Promise<CommandResult>
   send?: CommandResult | ((call: number, text: string) => CommandResult)
-  enter?: CommandResult | ((call: number) => CommandResult)
   boot?: CommandResult | (() => CommandResult | null)
   ready?: CommandResult | (() => CommandResult | null)
   kill?: CommandResult
@@ -108,7 +107,7 @@ function relayRunner(options: {
   let buffer = ''
   let nonce = ''
   let sendCalls = 0
-  let enterCalls = 0
+  const defaultReady = 'DSHCTX_READY:' + Buffer.from('{"hostname":"remote","serverId":"srv_ready"}').toString('base64') + ':END\n'
   const runner = vi.fn<CommandRunner>().mockImplementation((_command, args) => {
     const [, , family, action, flag] = args
     if (family === 'status') return Promise.resolve(options.status ?? result('{"serverId":"srv_demo","connectedDaemon":"reachable"}'))
@@ -129,15 +128,14 @@ function relayRunner(options: {
             buffer += text
             const lines = buffer.split('\n').map(line => line.trim()).filter(Boolean)
             if (lines.at(-1) === '.') {
-              const decoded = JSON.parse(Buffer.from(lines.slice(0, -1).join(''), 'base64').toString()) as [string, unknown[], string]
+              const decoded = JSON.parse(gunzipSync(Buffer.from(lines.slice(0, -1).join(''), 'base64')).toString()) as [string, unknown[], string]
               nonce = decoded[2]
               buffer = ''
             }
           }
           return Promise.resolve(typeof options.send === 'function' ? options.send(sendCalls, text) : options.send ?? result())
         }
-        enterCalls++
-        return Promise.resolve(typeof options.enter === 'function' ? options.enter(enterCalls) : options.enter ?? result())
+        return Promise.resolve(result())
       case 'capture':
         if (stage === 'boot') {
           const override = typeof options.boot === 'function' ? options.boot() : options.boot
@@ -147,8 +145,8 @@ function relayRunner(options: {
         }
         if (stage === 'ready') {
           const override = typeof options.ready === 'function' ? options.ready() : options.ready
-          const response = override ?? result('DSHCTX_READY\n')
-          if (response.code === 0 && response.stdout.toString().includes('DSHCTX_READY')) stage = 'run'
+          const response = override ?? result(defaultReady)
+          if (response.code === 0 && response.stdout.toString().includes('DSHCTX_READY:') && response.stdout.toString().includes(':END')) stage = 'run'
           return Promise.resolve(response)
         }
         return Promise.resolve(options.capture?.(nonce) ?? result(shellFrame(nonce, listing([]))))
@@ -345,7 +343,7 @@ describe('Paseo relay transport', () => {
     expect(relay.kind).toBe('relay')
     expect(await relay.probe()).toEqual({ serverId: 'srv', hostname: 'build', homeDir: '/paseo', version: '0.14.0' })
     expect(runner).toHaveBeenCalledExactlyOnceWith('paseo', ['--host', relayEndpoint, 'status', '--json'], {
-      timeoutMs: 10_000, signal: expect.any(AbortSignal),
+      timeoutMs: 30_000, signal: expect.any(AbortSignal),
     })
     expect(await Promise.all([relay.listFiles(), relay.readChunk(sample, 6, 3)])).toEqual([
       [], { data: Buffer.from('abc'), size: 9, eof: true },
@@ -381,7 +379,7 @@ describe('Paseo relay transport', () => {
     expect(await relay.readChunk(deep, 0, 4 * 1024 * 1024)).toEqual({ data: bytes, size: relayBytes + 1, eof: false })
     const literalSends = runner.mock.calls.filter(([, args]) => args[3] === 'send-keys' && args[4] === '-l').map(([, args]) => args[6])
     for (const batch of literalSends) {
-      expect(Buffer.byteLength(batch)).toBeLessThanOrEqual(512)
+      expect(Buffer.byteLength(batch)).toBeLessThanOrEqual(768)
       expect(Math.max(...batch.split('\n').map(line => Buffer.byteLength(line)))).toBeLessThanOrEqual(250)
     }
     const afterReady = runner.mock.calls.findIndex(([, args], index) =>
@@ -395,7 +393,7 @@ describe('Paseo relay transport', () => {
       .map(line => line.trim())
       .filter(line => line !== '' && line !== '.')
       .join('')
-    expect(JSON.parse(Buffer.from(requestPayload, 'base64').toString())).toEqual([
+    expect(JSON.parse(gunzipSync(Buffer.from(requestPayload, 'base64')).toString())).toEqual([
       'chunk', [deep.relPath, deep.absPath, 0, relayBytes], expect.stringMatching(/^[a-f0-9]{16}$/u),
     ])
     expect(await relay.readChunk(sample, 0, 16)).toBeNull()
@@ -452,20 +450,85 @@ describe('Paseo relay transport', () => {
     }
   })
 
+  it('probes via status error details or falls back to persistent terminal bootstrap when status times out', async () => {
+    const detailsRunner = relayRunner({
+      status: result('{"error":{"code":"DAEMON_REQUEST_TIMEOUT","details":{"connectedDaemon":"reachable","serverId":"srv_det","daemonVersion":"0.14.0"}}}', 1),
+    })
+    const fromDetails = createPaseoRelayTransport(relayEndpoint, detailsRunner)
+    expect(await fromDetails.probe()).toEqual({ serverId: 'srv_det', version: '0.14.0' })
+    expect(relayActions(detailsRunner)).toEqual(['status --json'])
+
+    const timeoutRunner = relayRunner({
+      status: result('{"error":{"code":"DAEMON_UNREACHABLE","message":"Connection timed out"}}', 1),
+    })
+    const fallback = createPaseoRelayTransport(relayEndpoint, timeoutRunner)
+    expect(await fallback.probe()).toEqual({ hostname: 'remote', serverId: 'srv_ready' })
+    expect(await fallback.listFiles({ prefixes: ['paseo'] })).toEqual([])
+    expect(relayActions(timeoutRunner).filter(action => action === 'terminal create')).toHaveLength(1)
+    await fallback.dispose?.()
+
+    const badReady = relayRunner({
+      status: result('', 1),
+      ready: result('DSHCTX_READY:not-json:END\n'),
+    })
+    const fallbackEmpty = createPaseoRelayTransport(relayEndpoint, badReady)
+    expect(await fallbackEmpty.probe()).toEqual({})
+    await fallbackEmpty.dispose?.()
+
+    const failedFallback = relayRunner({ status: result('', 1), create: result('', 1) })
+    const failed = createPaseoRelayTransport(relayEndpoint, failedFallback)
+    expect(await failed.probe()).toBeNull()
+    await failed.dispose?.()
+  })
+
+  it('reads validated file batches over SSH and Relay and rejects malformed batch payloads', async () => {
+    const batchPayload = (rows: unknown) => gzipSync(JSON.stringify(rows))
+    const sshRunner = processMock(batchPayload([[sample.relPath, 3, Buffer.from('abc').toString('base64')]]))
+    const ssh = createSshTransport('u@host', sshRunner)
+    expect(await ssh.readBatch?.([sample, { relPath: '../bad', absPath: '/etc/passwd' }])).toEqual([
+      { relPath: sample.relPath, size: 3, data: Buffer.from('abc') },
+    ])
+    expect(await ssh.readBatch?.([{ relPath: '../bad', absPath: '/etc/passwd' }])).toEqual([])
+    for (const bad of [
+      batchPayload('not-array'),
+      batchPayload([null]),
+      batchPayload([['paseo/agents/proj/other.json', 1, 'YQ==']]),
+      batchPayload([[sample.relPath, -1, '']]),
+      batchPayload([[sample.relPath, 1, 123]]),
+      batchPayload([[sample.relPath, 5, Buffer.from('ab').toString('base64')]]),
+      batchPayload([[sample.relPath, 1, 'YQ=='], [sample.relPath, 1, 'Yg==']]),
+    ]) {
+      sshRunner.mockResolvedValueOnce(result(bad))
+      expect(await ssh.readBatch?.([sample])).toBeNull()
+    }
+    const sampleTwo = { relPath: 'paseo/agents/proj/two.json', absPath: `${home}/.paseo/agents/proj/two.json` }
+    sshRunner.mockResolvedValueOnce(result(batchPayload([[sample.relPath, 1, 'YQ=='], [sample.relPath, 1, 'Yg==']])))
+    expect(await ssh.readBatch?.([sample, sampleTwo])).toBeNull()
+    sshRunner.mockResolvedValueOnce(result('', 1))
+    expect(await ssh.readBatch?.([sample])).toBeNull()
+
+    const relayRun = relayRunner({
+      capture: nonce => result(shellFrame(nonce, batchPayload([[sample.relPath, 2, Buffer.from('ok').toString('base64')]]))),
+    })
+    const relay = createPaseoRelayTransport(relayEndpoint, relayRun)
+    expect(await relay.readBatch?.([sample])).toEqual([{ relPath: sample.relPath, size: 2, data: Buffer.from('ok') }])
+    await relay.dispose?.()
+  })
+
   it.each([true, false])('polls within a shared deadline when a frame arrives: %s', async (delivered) => {
     let now = 0
     const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
     const runner = relayRunner({
       capture: nonce => {
-        now += 5_000
-        return delivered && now === 10_000 ? result(shellFrame(nonce, listing([]))) : result('shell prompt')
+        now += 15_000
+        return delivered && now === 30_000 ? result(shellFrame(nonce, listing([]))) : result('shell prompt')
       },
     })
     const relay = createPaseoRelayTransport(relayEndpoint, runner)
     try {
       expect(await relay.listFiles()).toEqual(delivered ? [] : null)
       const captures = runner.mock.calls.filter(([, args]) => args[3] === 'capture').slice(2)
-      expect(captures.map(([, , options]) => options?.timeoutMs)).toEqual([10_000, 5_000])
+      expect(captures.map(([, , options]) => options?.timeoutMs)).toEqual([25_000, 10_000])
     } finally {
       clock.mockRestore()
       await relay.dispose?.()
@@ -480,7 +543,7 @@ describe('Paseo relay transport', () => {
       { boot: result('', 1) },
       { send: (call: number) => call === 2 ? result('', 1) : result() },
       { ready: result('', 1) },
-      { enter: (call: number) => call === 3 ? result('', 1) : result() },
+      { send: (_call: number, text: string) => text.endsWith('\n.\n') ? result('', 1) : result() },
       { capture: () => result('', 1) },
     ]
     for (const options of configs) {
@@ -535,7 +598,7 @@ describe('Paseo relay transport', () => {
     const relay = createPaseoRelayTransport(relayEndpoint, runner)
     expect(await relay.listFiles(undefined, controller.signal)).toBeNull()
     expect(relayActions(runner).at(-1)).toBe('terminal kill')
-    expect(runner.mock.calls.at(-1)?.[2]).toEqual({ timeoutMs: 10_000 })
+    expect(runner.mock.calls.at(-1)?.[2]).toEqual({ timeoutMs: 30_000 })
 
     let finishCreate: (output: CommandResult) => void = () => undefined
     const opened = new Promise<CommandResult>(resolve => { finishCreate = resolve })
@@ -559,6 +622,47 @@ describe('Paseo relay transport', () => {
     const valid = createPaseoRelayTransport(relayEndpoint, runner)
     expect(await valid.probe(AbortSignal.abort())).toBeNull()
     expect(runner).not.toHaveBeenCalled()
+    expect(await createSshTransport('u@box', processMock('{"connectedDaemon":"unreachable"}')).probe()).toBeNull()
+  })
+
+  it('handles partial ready markers, queued probe aborts, and terminal bootstrap abort errors', async () => {
+    let readyCalls = 0
+    const partial = relayRunner({
+      status: result('', 1),
+      ready: () => ++readyCalls === 1
+        ? result('DSHCTX_READY:incomplete')
+        : result('DSHCTX_READY:' + Buffer.from('{"hostname":"ready-host"}').toString('base64') + ':END\n'),
+    })
+    const relayPartial = createPaseoRelayTransport(relayEndpoint, partial)
+    expect(await relayPartial.probe()).toEqual({ hostname: 'ready-host' })
+    await relayPartial.dispose?.()
+
+    let finishCreate: (output: CommandResult) => void = () => undefined
+    const opened = new Promise<CommandResult>(resolve => { finishCreate = resolve })
+    const queued = relayRunner({ status: result('', 1), create: opened })
+    const relayQueued = createPaseoRelayTransport(relayEndpoint, queued)
+    const first = relayQueued.listFiles()
+    await Promise.resolve()
+    const queuedController = new AbortController()
+    const second = relayQueued.probe(queuedController.signal)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    queuedController.abort()
+    finishCreate(result(JSON.stringify({ id: shellId })))
+    expect(await second).toBeNull()
+    expect(await first).toEqual([])
+    await relayQueued.dispose?.()
+
+    const abortController = new AbortController()
+    const aborting = relayRunner({
+      status: result('', 1),
+      ready: () => {
+        setTimeout(() => { abortController.abort() }, 10)
+        return result('waiting')
+      },
+    })
+    const relayAbort = createPaseoRelayTransport(relayEndpoint, aborting)
+    expect(await relayAbort.probe(abortController.signal)).toBeNull()
+    await relayAbort.dispose?.()
   })
 })
 
@@ -579,6 +683,13 @@ describe('remote transport routing and commands', () => {
     expect(await hybrid.listFiles()).toEqual([])
     expect(await hybrid.readChunk(sample, 0, 1)).toEqual({ data: Buffer.from('x'), size: 1, eof: true })
     expect(runner.mock.calls.map(([command]) => command)).toEqual(['paseo', 'paseo', 'ssh', 'ssh', 'ssh'])
+
+    const hybridTimeout = processMock('', 1)
+      .mockResolvedValueOnce(result('', 1))
+      .mockResolvedValueOnce(result('{"serverId":"ssh-fallback"}'))
+    const hybridTransport = createRemoteTransport({ ...spec, sshTarget: 'u@box' }, hybridTimeout)
+    expect(await hybridTransport.probe()).toEqual({ serverId: 'ssh-fallback' })
+    expect(hybridTimeout.mock.calls.map(([command]) => command)).toEqual(['paseo', 'ssh'])
   })
 
   it('cancels an in-flight hybrid Relay probe on disposal without starting a fallback', async () => {
@@ -682,7 +793,7 @@ describe('remote transport routing and commands', () => {
         }
         if (args[3] === 'send-keys') {
           const text = args[4] === '-l' ? args[6] : '\n'
-          expect(Buffer.byteLength(text)).toBeLessThanOrEqual(512)
+          expect(Buffer.byteLength(text)).toBeLessThanOrEqual(768)
           child?.stdin?.write(text)
           return Promise.resolve(result())
         }

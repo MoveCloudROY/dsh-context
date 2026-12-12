@@ -249,7 +249,7 @@ test('localizes every external UI label in all eight dictionaries and preserves 
   expect(Object.keys(DICTS).sort()).toEqual(['de', 'en', 'es', 'fr', 'ja', 'pt', 'ru', 'zh'])
   const keys = (Object.keys(DICTS.en) as (keyof typeof DICTS.en)[])
     .filter(key => key.startsWith('external.') || key.startsWith('settings.external.'))
-  expect(keys).toHaveLength(23)
+  expect(keys).toHaveLength(28)
   for (const key of keys) {
     const labels = Object.values(DICTS).map(dictionary => dictionary[key])
     expect(labels.every(label => label.trim().length > 0)).toBe(true)
@@ -309,8 +309,14 @@ test('decodes host capabilities from a single request and ignores malformed entr
       remotes: [
         null, { ...valid, hostId: 'not/a/host' }, { ...valid, hostId: 'all' }, { ...valid, hostId: 'local' },
         { ...valid, label: ' ' }, { ...valid, label: 42 }, { ...valid, transport: 'http' }, { ...valid, status: 'unknown' },
-        valid, { hostId: 'other', label: 'Other', transport: 'relay', status: 'idle' },
-        { ...valid, hostId: 'offline', status: 'offline', lastSyncAt: -3 },
+        valid, {
+          hostId: 'other', label: 'Other', transport: 'relay', status: 'syncing',
+          phase: 'metadata', syncedFiles: 12, totalFiles: 40,
+        },
+        {
+          ...valid, hostId: 'offline', status: 'offline', lastSyncAt: -3,
+          phase: 'bad', syncedFiles: -1, totalFiles: 1.5,
+        },
       ],
     },
   })))
@@ -319,11 +325,19 @@ test('decodes host capabilities from a single request and ignores malformed entr
     enabled: ['paseo'],
     remotes: [
       { ...valid, label: 'Runner' },
-      { hostId: 'other', label: 'Other', transport: 'relay', status: 'idle' },
+      { hostId: 'other', label: 'Other', transport: 'relay', status: 'syncing', phase: 'metadata', syncedFiles: 12, totalFiles: 40 },
       { hostId: 'offline', label: 'Runner', transport: 'ssh', status: 'offline' },
     ],
   })
   expect(fetch).toHaveBeenCalledExactlyOnceWith('api/dsh-context/external/sources', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  })
+  await readExternalCapabilities(undefined, 'runner')
+  expect(fetch).toHaveBeenLastCalledWith('api/dsh-context/external/sources', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ syncHost: 'runner' }),
+  })
+  await readExternalCapabilities(undefined, 'local')
+  expect(fetch).toHaveBeenLastCalledWith('api/dsh-context/external/sources', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
   })
 })
@@ -423,6 +437,83 @@ test.each([
   await m.update(h(OverviewSources, { ...filters, summary: { ...summary, ...evidence, sessions: 5 } }))
   expect(fetch).toHaveBeenCalledTimes(2)
   await m.unmount()
+})
+
+test('renders remote sync progress phases, fast-polls while syncing, invalidates overview, and retries offline hosts', async () => {
+  const { OverviewSources } = await import('../../../src/client/components/overviewSources')
+  const { subscribeInvalidations } = await import('../../../src/client/invalidation')
+  type Summary = NonNullable<Parameters<typeof OverviewSources>[0]['summary']>
+  vi.useFakeTimers()
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  const invalidated = vi.fn()
+  const stop = subscribeInvalidations(event => { if (event.kind === 'overview') invalidated() })
+  const responses = [
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'idle' }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'connecting' }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'listing' }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'metadata', syncedFiles: 10, totalFiles: 40 }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'transcripts', syncedFiles: 3, totalFiles: 6 }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'offline' }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'offline' }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'offline' }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'connecting' }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'ready', lastSyncAt: 10 }],
+    [],
+    [],
+  ]
+  const fetch = vi.fn(() => {
+    const remotes = responses.shift() ?? [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'ready', lastSyncAt: 10 }]
+    return Promise.resolve(Response.json({ ok: true, value: { sources: [], remotes } }))
+  })
+  vi.stubGlobal('fetch', fetch)
+  const summary = panelSummaryRaw({ sourceCounts: {} }) as unknown as Summary
+  const props = { summary, source: 'all' as const, host: 'all', onChange: vi.fn(), onHostChange: vi.fn(), remoteConfigKey: 'a', t: makeKit().t }
+  const m = await mount(h(OverviewSources, props))
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Connecting to Citrus')
+  expect(query(m.container, '.lc-ext-sync-fill-indet')).toBeTruthy()
+  expect(invalidated).not.toHaveBeenCalled()
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Connecting to Citrus')
+  expect(invalidated).toHaveBeenCalledTimes(1)
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Listing sessions on Citrus')
+  expect(invalidated).toHaveBeenCalledTimes(1)
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Syncing Citrus metadata (10/40)')
+  expect((query(m.container, '.lc-ext-sync-fill') as HTMLElement).style.width).toBe('25%')
+  expect(invalidated).toHaveBeenCalledTimes(2)
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Syncing Citrus transcripts (3/6)')
+  expect((query(m.container, '.lc-ext-sync-fill') as HTMLElement).style.width).toBe('50%')
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Could not reach Citrus')
+  await click(query(m.container, '.lc-ext-sync-retry'))
+  expect(fetch).toHaveBeenLastCalledWith('api/dsh-context/external/sources', expect.objectContaining({
+    body: JSON.stringify({ syncHost: 'citrus' }),
+  }))
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Could not reach Citrus')
+  await click(query(m.container, '.lc-ext-sync-retry'))
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Connecting to Citrus')
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(queryAll(m.container, '.lc-ext-sync-strip')).toHaveLength(0)
+  expect(queryAll(m.container, '.lc-ext-host-dot')).toHaveLength(0)
+
+  const callsBeforeConfig = fetch.mock.calls.length
+  await m.update(h(OverviewSources, { ...props, remoteConfigKey: '|on' }))
+  expect(queryAll(m.container, '.lc-ext-sync-strip')).toHaveLength(0)
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(fetch).toHaveBeenCalledTimes(callsBeforeConfig + 2)
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+  expect(fetch).toHaveBeenCalledTimes(callsBeforeConfig + 2)
+  await m.unmount()
+  stop()
+  visibility.mockRestore()
 })
 
 test('opens cross-harness Fleet members in the inspector and retains native navigation for DSH members', async () => {

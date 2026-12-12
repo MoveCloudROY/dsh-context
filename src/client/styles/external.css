@@ -5,6 +5,20 @@
 .lc-ext-filters + .lc-ext-hosts { margin-top: -6px; }
 .lc-ext-hosts .lc-ov-chip { min-width: 0; overflow-wrap: anywhere; text-align: start; }
 .lc-ext-hosts .lc-ov-chip-n { flex: none; white-space: nowrap; }
+.lc-ext-host-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; align-self: center; }
+.lc-ext-host-dot-syncing { background: var(--color-blue-500); animation: lc-ext-pulse 1.2s ease-in-out infinite; }
+.lc-ext-host-dot-offline { background: var(--color-orange-500, #f59e0b); }
+.lc-ext-sync-strip { display: flex; flex-direction: column; gap: 6px; margin: -6px 0 14px; }
+.lc-ext-sync-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 10px; border-radius: 8px; font-size: 11px; line-height: 1.4; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); }
+.lc-ext-sync-text { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+.lc-ext-sync-bar { flex: 0 1 140px; min-width: 72px; height: 4px; border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-border-l2) 85%, transparent); overflow: hidden; }
+.lc-ext-sync-fill { display: block; height: 100%; border-radius: inherit; background: var(--color-blue-500); transition: width 0.25s ease-out; }
+.lc-ext-sync-fill-indet { width: 42%; animation: lc-ext-indet 1.3s ease-in-out infinite; }
+.lc-ext-sync-retry { flex: none; border: var(--lc-line-strong, 1px solid var(--dsw-alias-border-l2)); background: transparent; color: var(--dsw-alias-label-primary); border-radius: 6px; font: inherit; font-size: 11px; line-height: 1.4; padding: 1px 8px; cursor: pointer; }
+.lc-ext-sync-retry:hover { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-label-secondary); }
+.lc-ext-sync-retry:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+@keyframes lc-ext-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+@keyframes lc-ext-indet { 0% { transform: translateX(-100%); } 100% { transform: translateX(250%); } }
 .lc-ext-badge { padding: 1px 6px; border: var(--lc-line-strong, 1px solid var(--dsw-alias-border-l2)); border-radius: 5px; font-size: 11px; line-height: 1.45; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 .lc-ext-host { max-width: 100%; box-sizing: border-box; background: var(--dsw-alias-bg-layer-2); }
 .lc-ext-remotes-input { overflow-wrap: anywhere; }

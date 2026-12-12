@@ -97,6 +97,10 @@ export function makeOverviewPanel(
 
   function OverviewBody(props: OverviewPanelProps): ReactElement | null {
     const configuredRange = useSyncExternalStore(subscribeSettings, () => settings.defaultOverviewRange())
+    const remoteConfigKey = useSyncExternalStore(subscribeSettings, () => {
+      const snap = settings.store.getSnapshot()
+      return `${snap.externalPaseoRemotes}|${snap.externalPaseoSavedHosts}`
+    })
     const [inspected, setInspected] = useState<FleetFamilyRow | null>(null)
     const [source, setSource] = useState<OverviewSourceFilter>('all')
     const [host, setHost] = useState('all')
@@ -343,7 +347,15 @@ export function makeOverviewPanel(
                 </div>
               </div>
             </div>
-            <OverviewSources summary={summary} source={source} onChange={changeSource} host={host} onHostChange={changeHost} t={t} />
+            <OverviewSources
+              summary={summary}
+              source={source}
+              onChange={changeSource}
+              host={host}
+              onHostChange={changeHost}
+              remoteConfigKey={remoteConfigKey}
+              t={t}
+            />
 
             {pageValue === null && pageState.error ? (
               <div className="lc-empty">{t('ov.unavailable')}</div>

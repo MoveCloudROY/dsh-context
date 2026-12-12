@@ -10,10 +10,12 @@ import { asPlainObject, stringOf } from '../../shared/decode'
 import type {
   CommandResult,
   CommandRunner,
+  RemoteBatchItem,
   RemoteChunkResult,
   RemoteDaemonInfo,
   RemoteFileEntry,
   RemotePaseoSpec,
+  RemoteRootGroup,
   RemoteTransport,
 } from './remoteTypes'
 
@@ -21,14 +23,17 @@ export const ALLOWED_MAX_FILE_BYTES = 64 * 1024 * 1024
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024
 const SSH_LIST_BYTES = 1024 * 1024
 const RELAY_BYTES = 32 * 1024
+const RELAY_LIST_BYTES = 256 * 1024
+const RELAY_BATCH_BYTES = 96 * 1024
+const MAX_BATCH_FILES = 64
 const MAX_LIST_PAGES = 1024
 const MAX_LIST_FILES = 65_536
 const MAX_COMMAND_BYTES = 16 * 1024 * 1024
-const TERMINAL_TIMEOUT = 10_000
-const CAPTURE_TIMEOUT = 10_000
+const TERMINAL_TIMEOUT = 30_000
+const CAPTURE_TIMEOUT = 25_000
 const FRAME_ATTEMPTS = 3
 const RELAY_LINE_CHARS = 250
-const RELAY_SEND_BYTES = 512
+const RELAY_SEND_BYTES = 768
 const unsafeArgument = /[\s\p{Cc}]/u
 const uuid = '[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}'
 const credentialNames = ['config.json', 'daemon-keypair.json', 'push-tokens.json', 'local-credential.json']
@@ -132,8 +137,13 @@ export function parseCliJson(data: Buffer | null): unknown {
 }
 
 function daemonInfo(data: Buffer | null): RemoteDaemonInfo | null {
-  const row = asPlainObject(parseCliJson(data))
-  if (row === null || (row.connectedDaemon !== undefined && row.connectedDaemon !== 'reachable')) return null
+  const parsed = asPlainObject(parseCliJson(data))
+  if (parsed === null) return null
+  const error = asPlainObject(parsed.error)
+  const details = asPlainObject(error?.details)
+  const row = error !== null ? details : parsed
+  if (row === null || (error !== null && row.connectedDaemon !== 'reachable')) return null
+  if (row.connectedDaemon !== undefined && row.connectedDaemon !== 'reachable') return null
   const serverId = stringOf(row.serverId)
   const hostname = stringOf(row.hostname)
   const homeDir = stringOf(row.homeDir) ?? stringOf(row.home)
@@ -252,10 +262,13 @@ def entries(fd, logical, physical, depth, cursor, identify):
             if error.errno not in skippable_errnos:
                 raise
 
-def listing(cursor, limit, identify):
+def listing(cursor, limit, identify, prefixes=None):
     rows = []
     size = 32
+    wanted = set(prefixes) if prefixes else None
     for logical, physical, depth in roots:
+        if wanted is not None and logical.split("/", 1)[0] not in wanted:
+            continue
         if cursor.startswith(logical + "/") or logical > cursor:
             try:
                 directory = open_dir(physical)
@@ -306,10 +319,39 @@ def probe():
         pass
     return json.dumps(info).encode()
 
+def read_batch(items, limit):
+    out = []
+    total = 0
+    for rel, absolute in items:
+        if not allowed(rel):
+            continue
+        for logical, physical, _ in roots:
+            if rel.startswith(logical + "/"):
+                path = physical + rel[len(logical):]
+                break
+        if os.path.join(home, path) != absolute:
+            continue
+        try:
+            file, info = open_file(path, limit)
+            with file:
+                data = file.read(info.st_size)
+        except (OSError, ValueError):
+            continue
+        if len(data) != info.st_size:
+            continue
+        if out and total + len(data) > limit:
+            break
+        out.append([rel, info.st_size, base64.b64encode(data).decode()])
+        total += len(data)
+        if total >= limit:
+            break
+    return gzip.compress(json.dumps(out, separators=(",", ":")).encode(), compresslevel=1)
+
 def dispatch(mode, args, nonce):
     action = {
         "list": lambda: gzip.compress(listing(*args), compresslevel=1),
         "chunk": lambda: chunk(*args),
+        "batch": lambda: read_batch(*args),
         "probe": probe,
     }[mode]
     data = action()
@@ -326,7 +368,7 @@ try:
     if len(sys.argv) > 1:
         dispatch(*json.loads(sys.argv[1]))
     else:
-        print("DSHCTX_" + "READY", flush=True)
+        print("DSHCTX_" + "READY:" + base64.b64encode(probe()).decode() + ":END", flush=True)
         parts = []
         for line in sys.stdin:
             text = line.strip()
@@ -341,7 +383,7 @@ try:
                 continue
             nonce = ""
             try:
-                mode, args, nonce = json.loads(base64.b64decode(raw))
+                mode, args, nonce = json.loads(gzip.decompress(base64.b64decode(raw)))
                 dispatch(mode, args, nonce)
             except Exception:
                 if nonce:
@@ -350,8 +392,8 @@ finally:
     os.close(home_fd)
 `
 
-type RemoteMode = 'probe' | 'list' | 'chunk'
-type RemoteArgs = ReadonlyArray<string | number | boolean>
+type RemoteMode = 'probe' | 'list' | 'chunk' | 'batch'
+type RemoteArgs = ReadonlyArray<string | number | boolean | readonly string[] | ReadonlyArray<readonly [string, string]>>
 type RemoteRead = (mode: RemoteMode, args: RemoteArgs, signal?: AbortSignal) => Promise<Buffer | null>
 const encodedScript = gzipSync(remoteScript).toString('base64')
 const remoteProgram = `import base64,gzip;exec(gzip.decompress(base64.b64decode('${encodedScript}')))`
@@ -386,12 +428,12 @@ function relayBatches(lines: readonly string[]): string[] {
       current = next
     }
   }
-  batches.push(current)
+  batches.push(`${current}\n`)
   return batches
 }
 
 function relayLauncher(boot: string): string {
-  return `stty -echo 2>/dev/null; exec python3 -u -c 'import base64,gzip,sys;print("DSHCTX_"+"BOOT:${boot}",flush=True);exec(gzip.decompress(base64.b64decode("".join(iter(sys.stdin.readline,"END\\n")))))'`
+  return `stty -echo 2>/dev/null; exec python3 -u -c 'import base64,gzip,sys;print("DSHCTX_"+"BOOT:${boot}",flush=True);exec(gzip.decompress(base64.b64decode("".join(iter(sys.stdin.readline,"END\\n")))))'\n`
 }
 
 function inflate(data: Buffer, limit: number): Buffer | null {
@@ -435,13 +477,21 @@ function sessionMatches(path: string, sessionId: string | null, ids: ReadonlySet
 }
 
 async function listFiles(
-  read: RemoteRead, limit: number, ids: ReadonlySet<string> | undefined, signal: AbortSignal | undefined,
+  read: RemoteRead,
+  limit: number,
+  ids: ReadonlySet<string> | undefined,
+  prefixes: readonly RemoteRootGroup[] | undefined,
+  signal: AbortSignal | undefined,
 ): Promise<RemoteFileEntry[] | null> {
   const files: RemoteFileEntry[] = []
   let cursor = ''
   let total = 0
   for (let pageNumber = 0; pageNumber < MAX_LIST_PAGES && !signal?.aborted; pageNumber++) {
-    const frame = await read('list', [cursor, limit, ids !== undefined && ids.size > 0], signal)
+    const header = ids !== undefined && ids.size > 0
+    const args: RemoteArgs = prefixes === undefined || prefixes.length === 0
+      ? [cursor, limit, header]
+      : [cursor, limit, header, prefixes]
+    const frame = await read('list', args, signal)
     if (frame === null) return null
     const page = asPlainObject(parseCliJson(inflate(frame, limit)))
     if (!Array.isArray(page?.files) || typeof page.more !== 'boolean') return null
@@ -479,6 +529,38 @@ async function readChunk(
   return { data, size, eof: offset + data.length >= size }
 }
 
+async function readBatch(
+  read: RemoteRead,
+  limit: number,
+  entries: readonly Pick<RemoteFileEntry, 'relPath' | 'absPath'>[],
+  signal: AbortSignal | undefined,
+): Promise<RemoteBatchItem[] | null> {
+  const valid = entries
+    .slice(0, MAX_BATCH_FILES)
+    .filter(({ relPath, absPath }) => isAllowedRemoteRelPath(relPath) && matchesAbsolutePath(relPath, absPath))
+  if (valid.length === 0) return []
+  const allowed = new Set(valid.map(entry => entry.relPath))
+  const pairs: ReadonlyArray<readonly [string, string]> = valid.map(({ relPath, absPath }) => [relPath, absPath])
+  const frame = await read('batch', [pairs, limit], signal)
+  if (frame === null) return null
+  const rows = parseCliJson(inflate(frame, limit * 2 + 65_536))
+  if (!Array.isArray(rows) || rows.length > valid.length) return null
+  const items: RemoteBatchItem[] = []
+  for (const row of rows as unknown[]) {
+    if (!Array.isArray(row)) return null
+    const [relPath, size, encoded] = row as unknown[]
+    if (typeof relPath !== 'string' || !allowed.has(relPath) || typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 || size > limit) {
+      return null
+    }
+    if (typeof encoded !== 'string') return null
+    const data = Buffer.from(encoded, 'base64')
+    if (data.length !== size) return null
+    allowed.delete(relPath)
+    items.push({ relPath, size, data })
+  }
+  return items
+}
+
 export function createSshTransport(sshTarget: string, runner: CommandRunner = runCommand): RemoteTransport {
   const target = parseSshTarget(sshTarget)
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new']
@@ -489,8 +571,9 @@ export function createSshTransport(sshTarget: string, runner: CommandRunner = ru
   return {
     kind: 'ssh',
     async probe(signal) { return daemonInfo(await read('probe', [], signal)) },
-    listFiles: (filter, signal) => listFiles(read, SSH_LIST_BYTES, filter?.sessionIds, signal),
+    listFiles: (filter, signal) => listFiles(read, SSH_LIST_BYTES, filter?.sessionIds, filter?.prefixes, signal),
     readChunk: (entry, offset, maxBytes, signal) => readChunk(read, MAX_CHUNK_BYTES, entry, offset, maxBytes, signal),
+    readBatch: (entries, signal) => readBatch(read, SSH_LIST_BYTES, entries, signal),
   }
 }
 
@@ -514,10 +597,28 @@ function relayFrame(data: Buffer, nonce: string): Buffer | 'mismatch' | 'error' 
   return Buffer.from(payload, 'base64')
 }
 
-export function createPaseoRelayTransport(endpoint: string, runner: CommandRunner = runCommand): RemoteTransport {
+function relayReadyInfo(data: Buffer): RemoteDaemonInfo | null {
+  const text = relayText(data)
+  const begin = 'DSHCTX_READY:'
+  const marker = text.indexOf(begin)
+  if (marker < 0) return null
+  const start = marker + begin.length
+  const end = text.indexOf(':END', start)
+  if (end < 0) return null
+  return daemonInfo(Buffer.from(text.slice(start, end), 'base64')) ?? {}
+}
+
+export function createPaseoRelayTransport(
+  endpoint: string,
+  runner: CommandRunner = runCommand,
+  fallbackTerminal = true,
+): RemoteTransport {
   const lifetime = new AbortController()
   let pending = Promise.resolve<unknown>(null)
-  let terminal: { name: string; id?: string; ready?: boolean } | null = null
+  let terminal:
+    | { name: string; id?: string; ready: false }
+    | { name: string; id: string; ready: true; info: RemoteDaemonInfo }
+    | null = null
   const call = (args: readonly string[], signal?: AbortSignal, timeoutMs = TERMINAL_TIMEOUT) => isRemoteEndpointArgument(endpoint)
     ? invoke(runner, 'paseo', ['--host', endpoint, ...args], timeoutMs, signal)
     : Promise.resolve(null)
@@ -545,39 +646,38 @@ export function createPaseoRelayTransport(endpoint: string, runner: CommandRunne
     for (const batch of batches) {
       if (await cli(['terminal', 'send-keys', '-l', id, batch], signal) === null) return false
     }
-    return await cli(['terminal', 'send-keys', id, 'Enter'], signal) !== null
+    return true
   }
 
-  async function getTerminal(signal: AbortSignal): Promise<string | undefined> {
-    if (terminal !== null && terminal.ready !== true) await killTerminal()
-    if (terminal !== null) return terminal.id
+  async function getTerminal(signal: AbortSignal): Promise<{ id: string; info: RemoteDaemonInfo } | undefined> {
+    if (terminal !== null && !terminal.ready) await killTerminal()
+    if (terminal !== null && terminal.ready) return { id: terminal.id, info: terminal.info }
     const name = `dsh-ctx-sync-${randomBytes(8).toString('hex')}`
-    terminal = { name }
+    terminal = { name, ready: false }
     const row = asPlainObject(parseCliJson(await cli(['terminal', 'create', '--name', name, '--cwd', '/', '--json'])))
     const id = stringOf(row?.id) ?? stringOf(row?.terminalId)
     if (id === undefined || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/u.test(id)) return undefined
-    terminal = { name, id }
+    terminal = { name, id, ready: false }
     const boot = randomBytes(8).toString('hex')
     if (!(await sendBatches(id, [relayLauncher(boot)], signal))) return undefined
     if (await pollCapture(id, signal, output => relayText(output).includes(`DSHCTX_BOOT:${boot}`) ? true : null) === null) {
       return undefined
     }
     if (!(await sendBatches(id, relayBatches(relayLines(encodedScript, 'END')), signal))) return undefined
-    if (await pollCapture(id, signal, output => relayText(output).includes('DSHCTX_READY') ? true : null) === null) {
-      return undefined
-    }
-    terminal = { name, id, ready: true }
-    return id
+    const info = await pollCapture(id, signal, relayReadyInfo)
+    if (info === null) return undefined
+    terminal = { name, id, ready: true, info }
+    return { id, info }
   }
 
   async function exchange(mode: RemoteMode, args: RemoteArgs, signal: AbortSignal): Promise<Buffer | 'error' | null> {
-    const id = await getTerminal(signal)
-    if (id === undefined) return null
+    const ready = await getTerminal(signal)
+    if (ready === undefined) return null
     for (let attempt = 0; attempt < FRAME_ATTEMPTS; attempt++) {
       const nonce = randomBytes(8).toString('hex')
-      const input = Buffer.from(JSON.stringify([mode, args, nonce])).toString('base64')
-      if (!(await sendBatches(id, relayBatches(relayLines(input, '.')), signal))) return null
-      const frame = await pollCapture(id, signal, output => relayFrame(output, nonce))
+      const input = gzipSync(JSON.stringify([mode, args, nonce])).toString('base64')
+      if (!(await sendBatches(ready.id, relayBatches(relayLines(input, '.')), signal))) return null
+      const frame = await pollCapture(ready.id, signal, output => relayFrame(output, nonce))
       if (frame !== 'mismatch') return frame
     }
     return null
@@ -586,7 +686,7 @@ export function createPaseoRelayTransport(endpoint: string, runner: CommandRunne
   async function killTerminal(): Promise<void> {
     if (terminal === null) return
     const { id, name } = terminal
-    terminal = { name }
+    terminal = { name, ready: false }
     const result = await call(['terminal', 'kill', id ?? name, '--json'])
     if (result === null) return
     const error = asPlainObject(asPlainObject(parseCliJson(Buffer.from(result.stderr)))?.error)
@@ -609,10 +709,28 @@ export function createPaseoRelayTransport(endpoint: string, runner: CommandRunne
     kind: 'relay',
     async probe(signal) {
       const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
-      return daemonInfo(await cli(['status', '--json'], combined))
+      const status = await call(['status', '--json'], combined)
+      const parsed = asPlainObject(parseCliJson(status === null ? null : status.stdout))
+      if (parsed !== null && parsed.error === undefined && parsed.connectedDaemon !== undefined && parsed.connectedDaemon !== 'reachable') {
+        return null
+      }
+      const direct = daemonInfo(status === null ? null : status.stdout)
+      if (direct !== null || combined.aborted || !fallbackTerminal) return direct
+      const task = pending.then(async () => {
+        if (combined.aborted) return null
+        const ready = await getTerminal(combined).catch(() => undefined)
+        if (ready === undefined) {
+          await killTerminal()
+          return null
+        }
+        return ready.info
+      })
+      pending = task.then(() => null)
+      return task
     },
-    listFiles: (filter, signal) => listFiles(read, RELAY_BYTES, filter?.sessionIds, signal),
+    listFiles: (filter, signal) => listFiles(read, RELAY_LIST_BYTES, filter?.sessionIds, filter?.prefixes, signal),
     readChunk: (entry, offset, maxBytes, signal) => readChunk(read, RELAY_BYTES, entry, offset, maxBytes, signal),
+    readBatch: (entries, signal) => readBatch(read, RELAY_BATCH_BYTES, entries, signal),
     async dispose() {
       lifetime.abort()
       const cleanup = pending.then(killTerminal)
@@ -624,7 +742,7 @@ export function createPaseoRelayTransport(endpoint: string, runner: CommandRunne
 
 export function createRemoteTransport(spec: RemotePaseoSpec, runner: CommandRunner = runCommand): RemoteTransport {
   if (spec.transport === 'ssh') return createSshTransport(spec.endpoint, runner)
-  const relay = createPaseoRelayTransport(spec.endpoint, runner)
+  const relay = createPaseoRelayTransport(spec.endpoint, runner, spec.sshTarget === undefined)
   if (spec.sshTarget === undefined) return relay
   const ssh = createSshTransport(spec.sshTarget, runner)
   let disposed = false

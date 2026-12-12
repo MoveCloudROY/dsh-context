@@ -125,7 +125,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.effect(() => () => { catalog.dispose() }, 'dsh-context: catalog cache')
   ctx.effect(() => () => { registry.dispose() }, 'dsh-context: external registry')
   ctx.effect(() => () => { external.dispose() }, 'dsh-context: external corpus')
-  watchExternalRoutes(ctx, registry, coldReads, config, () => { external.refreshRemotes() })
+  watchExternalRoutes(ctx, registry, coldReads, config, (syncHost) => { external.refreshRemotes(syncHost) })
   watchVersionChannel(ctx, catalog)
   watchBalanceChannel(ctx, harnessVersion ?? '0.0.0')
   watchRecomChannel(ctx)

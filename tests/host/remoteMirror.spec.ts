@@ -139,7 +139,11 @@ describe('remote mirror scope and reuse', () => {
     expect(fixture.readChunk.mock.calls.map(([entry, offset, bytes]) => [entry.relPath, offset, bytes])).toEqual(
       [...paseo.map(file => file.entry.relPath), codex, antigravity, claude, child].map(path => [path, 0, 256 * 1024]),
     )
-    expect(fixture.listFiles.mock.calls.map(([filter]) => filter)).toEqual([undefined, { sessionIds: new Set(['thread']) }])
+    expect(fixture.listFiles.mock.calls.map(([filter]) => filter)).toEqual([
+      { prefixes: ['paseo'] },
+      { prefixes: ['claude', 'codex', 'antigravity'] },
+      { sessionIds: new Set(['thread']), prefixes: ['codex'] },
+    ])
     expect(fixture.dispose).toHaveBeenCalledOnce()
     expect(changed).toHaveBeenCalledExactlyOnceWith(hostId)
     expect(manager.hosts()).toEqual([{ hostId, label: 'remote-machine', transport: 'ssh', status: 'ready', lastSyncAt: now }])
@@ -176,24 +180,93 @@ describe('remote mirror scope and reuse', () => {
     const manager = managerFor(fixture, {}, [custom])
     expect(await manager.syncHost(hostId, { prioritySessionIds: ['urgent-thread', otherId] })).toBe(true)
     expect(fixture.listFiles.mock.calls.map(([filter]) => filter?.sessionIds)).toEqual([
-      undefined, new Set(['normal-thread']), new Set(['urgent-thread', otherId]),
+      undefined, undefined, new Set(['normal-thread']), new Set(['urgent-thread', otherId]),
     ])
     expect(fixture.readChunk.mock.calls.slice(2).map(([entry]) => entry.relPath)).toEqual([otherClaude, otherCodex, codex, claude])
     expect(manager.hosts()[0].label).toBe(custom.label)
     fixture.listFiles.mockClear()
     expect(await manager.syncHost(hostId, { prioritySessionIds: ['normal-thread'] })).toBe(true)
-    expect(fixture.listFiles.mock.calls.map(([filter]) => filter?.sessionIds)).toEqual([undefined, new Set(['normal-thread'])])
+    expect(fixture.listFiles.mock.calls.map(([filter]) => filter?.sessionIds)).toEqual([undefined, undefined, new Set(['normal-thread'])])
   })
 
   it('avoids Codex header scans with no candidates or references', async () => {
     const fixture = transportFixture([fixtureFile(codex, 'unused', {}, 'unused')])
     const manager = managerFor(fixture)
     expect(await manager.syncHost(hostId)).toBe(true)
-    expect(fixture.listFiles).toHaveBeenCalledOnce()
+    expect(fixture.listFiles).toHaveBeenCalledTimes(2)
     expect(fixture.readChunk).not.toHaveBeenCalled()
     fixture.files.clear()
     expect(await manager.ensureSessionSynced(hostId, 'not-present', new AbortController().signal)).toBe(true)
-    expect(fixture.listFiles).toHaveBeenCalledTimes(2)
+    expect(fixture.listFiles).toHaveBeenCalledTimes(4)
+  })
+
+  it('batches small Paseo metadata files via readBatch and falls back cleanly on large or partial responses', async () => {
+    const smallA = metadata('claude', 'batch-a', claudeId)
+    const smallB = metadata('codex', 'batch-b', 'thread-b')
+    const smallC = metadata('claude', 'batch-c', otherId)
+    const largeMeta = fixtureFile('paseo/agents/proj/large.json', 'x'.repeat(20_000), { mtimeMs: 5 })
+    const fixture = transportFixture([smallA, smallB, smallC, largeMeta])
+    const readBatch = vi.fn().mockImplementation(async (entries: readonly { relPath: string }[]) =>
+      entries.map(entry => {
+        const stored = fixture.files.get(entry.relPath)!
+        return { relPath: entry.relPath, size: stored.data.length, data: stored.data }
+      }))
+    const observedPhases: string[] = []
+    const origList = fixture.listFiles.getMockImplementation()!
+    fixture.listFiles.mockImplementation(async (filter, signal) => {
+      const host = manager.hosts()[0]
+      if (host?.phase !== undefined) observedPhases.push(host.phase)
+      return origList(filter, signal)
+    })
+    const manager = managerFor(fixture, {
+      transportFactory: spec => ({ ...fixture.factory(spec), readBatch }),
+      onProgress: () => {
+        const host = manager.hosts()[0]
+        if (host?.phase !== undefined) observedPhases.push(`${host.phase}:${host.syncedFiles ?? ''}/${host.totalFiles ?? ''}`)
+      },
+    })
+    const sync = manager.syncHost(hostId)
+    expect(manager.hosts()[0]).toMatchObject({ status: 'syncing', phase: 'connecting' })
+    expect(await sync).toBe(true)
+    expect(readBatch).toHaveBeenCalledTimes(1)
+    expect(fixture.readChunk.mock.calls.map(([entry]) => entry.relPath)).toEqual([largeMeta.entry.relPath])
+    expect(observedPhases).toContain('listing')
+    expect(observedPhases.some(entry => entry.startsWith('metadata:'))).toBe(true)
+    await expect(readFile(local(smallA.entry.relPath), 'utf8')).resolves.toBe(smallA.data.toString())
+
+    fixture.readChunk.mockClear()
+    readBatch.mockResolvedValueOnce(null)
+    smallA.entry.mtimeMs += 1
+    expect(await manager.syncHost(hostId, { force: true })).toBe(true)
+    expect(fixture.readChunk.mock.calls.map(([entry]) => entry.relPath)).toEqual([smallA.entry.relPath])
+
+    fixture.readChunk.mockClear()
+    readBatch.mockResolvedValueOnce([{ relPath: 'paseo/agents/proj/unknown.json', size: 2, data: Buffer.from('{}') }])
+    smallA.entry.mtimeMs += 1
+    expect(await manager.syncHost(hostId, { force: true })).toBe(true)
+    expect(fixture.readChunk.mock.calls.map(([entry]) => entry.relPath)).toEqual([smallA.entry.relPath])
+
+    fixture.readChunk.mockClear()
+    smallA.entry.mtimeMs += 1
+    smallB.entry.mtimeMs += 1
+    smallC.entry.mtimeMs += 1
+    readBatch.mockImplementationOnce(async (entries: readonly { relPath: string }[]) =>
+      entries
+        .filter(entry => entry.relPath !== smallB.entry.relPath)
+        .map(entry => {
+          const stored = fixture.files.get(entry.relPath)!
+          return { relPath: entry.relPath, size: stored.data.length, data: stored.data }
+        }))
+    expect(await manager.syncHost(hostId, { force: true })).toBe(true)
+    expect(fixture.readChunk.mock.calls.map(([entry]) => entry.relPath)).toEqual([smallB.entry.relPath])
+
+    const outside = join(directory, 'batch-outside.json')
+    await writeLocal(outside, 'outside')
+    await unlink(local(smallB.entry.relPath))
+    await symlink(outside, local(smallB.entry.relPath), 'file')
+    smallB.entry.mtimeMs += 1
+    expect(await manager.syncHost(hostId, { force: true })).toBe(true)
+    await expect(readFile(outside, 'utf8')).resolves.toBe('outside')
   })
 
   it('uses the existing DSH storage path by default', async () => {

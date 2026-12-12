@@ -32,16 +32,31 @@ export interface RemoteChunkResult {
   size: number
 }
 
+export type RemoteRootGroup = 'paseo' | 'claude' | 'codex' | 'antigravity'
+
+export interface RemoteBatchItem {
+  relPath: string
+  data: Buffer
+  size: number
+}
+
 export interface RemoteTransport {
   readonly kind: RemoteTransportKind
   probe(signal?: AbortSignal): Promise<RemoteDaemonInfo | null>
-  listFiles(filter?: { sessionIds?: ReadonlySet<string> }, signal?: AbortSignal): Promise<readonly RemoteFileEntry[] | null>
+  listFiles(
+    filter?: { sessionIds?: ReadonlySet<string>; prefixes?: readonly RemoteRootGroup[] },
+    signal?: AbortSignal,
+  ): Promise<readonly RemoteFileEntry[] | null>
   readChunk(
     entry: Pick<RemoteFileEntry, 'absPath' | 'relPath'>,
     offset: number,
     maxBytes: number,
     signal?: AbortSignal,
   ): Promise<RemoteChunkResult | null>
+  readBatch?(
+    entries: readonly Pick<RemoteFileEntry, 'absPath' | 'relPath'>[],
+    signal?: AbortSignal,
+  ): Promise<readonly RemoteBatchItem[] | null>
   dispose?(): Promise<void> | void
 }
 

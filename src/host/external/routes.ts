@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { isExternalSessionId, type ExternalContentRequest } from '../../shared/external'
+import { isExternalSessionId, isSelectableRemoteHostId, type ExternalContentRequest } from '../../shared/external'
 import type { ColdReadGate } from '../coldRead'
 import type { Config } from '../config'
 import { failure, mountPostRoute, readBody, reply } from '../postRoute'
@@ -26,15 +26,17 @@ function contentRequestOf(body: unknown): ExternalContentRequest | null {
 }
 
 export function watchExternalRoutes(
-  ctx: Context, registry: ExternalRegistry, coldReads: ColdReadGate, config: Config, refreshRemotes?: () => void,
+  ctx: Context, registry: ExternalRegistry, coldReads: ColdReadGate, config: Config, refreshRemotes?: (syncHost?: string) => void,
 ): void {
   mountPostRoute({
     ctx,
     deps: ['connection'],
     path: EXTERNAL_SOURCES_ROUTE,
     label: 'dsh-context: external sources route',
-    handler: () => () => {
-      refreshRemotes?.()
+    handler: () => async (request) => {
+      const read = await readBody(request)
+      const syncHost = read.ok ? asRecord(read.body)?.syncHost : undefined
+      refreshRemotes?.(isSelectableRemoteHostId(syncHost) ? syncHost : undefined)
       return reply({ ok: true, value: registry.sources(config) })
     },
   })

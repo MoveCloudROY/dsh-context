@@ -1,4 +1,6 @@
-import { isRemoteHostId, type CotFidelity, type RemoteHostSummary, type SessionFidelity } from '../shared/external'
+import {
+  isSelectableRemoteHostId, type CotFidelity, type RemoteHostSummary, type RemoteSyncPhase, type SessionFidelity,
+} from '../shared/external'
 import type { OverviewSourceFilter, OverviewSummary } from '../shared/types'
 import { asPlainObject, asRecord } from '../shared/decode'
 import { EXTERNAL_SOURCES_ROUTE } from './apiRoutes'
@@ -35,7 +37,7 @@ export function sourceCountsOf(value: unknown): OverviewSummary['sourceCounts'] 
 }
 
 export function isOverviewRemoteHost(value: unknown): value is string {
-  return isRemoteHostId(value) && value !== 'all' && value !== 'local'
+  return isSelectableRemoteHostId(value)
 }
 
 function hostTableOf<T>(value: unknown, decode: (entry: unknown) => T | undefined): Record<string, T> | undefined {
@@ -69,6 +71,12 @@ export function remoteHostFieldsOf(row: Record<string, unknown>): { hostId?: str
   return { hostId: row.hostId, ...(hostLabel === undefined ? {} : { hostLabel }) }
 }
 
+const SYNC_PHASES: readonly RemoteSyncPhase[] = ['connecting', 'listing', 'metadata', 'transcripts']
+
+function countFieldOf(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
 function remoteHostOf(value: unknown): RemoteHostSummary[] {
   const row = asRecord(value)
   if (row === null) return []
@@ -77,12 +85,18 @@ function remoteHostOf(value: unknown): RemoteHostSummary[] {
   if (!isOverviewRemoteHost(hostId) || label === undefined
     || (transport !== 'ssh' && transport !== 'relay')
     || (status !== 'idle' && status !== 'syncing' && status !== 'ready' && status !== 'offline')) return []
+  const phase = oneOf(SYNC_PHASES, row.phase)
+  const syncedFiles = countFieldOf(row.syncedFiles)
+  const totalFiles = countFieldOf(row.totalFiles)
   return [{
     hostId,
     label,
     transport,
     status,
     ...(typeof lastSyncAt === 'number' && Number.isFinite(lastSyncAt) && lastSyncAt >= 0 ? { lastSyncAt } : {}),
+    ...(phase === undefined ? {} : { phase }),
+    ...(syncedFiles === undefined ? {} : { syncedFiles }),
+    ...(totalFiles === undefined ? {} : { totalFiles }),
   }]
 }
 
@@ -91,8 +105,12 @@ export interface ExternalCapabilities {
   remotes: readonly RemoteHostSummary[]
 }
 
-export async function readExternalCapabilities(signal?: AbortSignal): Promise<ExternalCapabilities | null> {
-  return await postRouteQuietly(EXTERNAL_SOURCES_ROUTE, {}, (value) => {
+export async function readExternalCapabilities(
+  signal?: AbortSignal,
+  syncHost?: string,
+): Promise<ExternalCapabilities | null> {
+  const body = isOverviewRemoteHost(syncHost) ? { syncHost } : {}
+  return await postRouteQuietly(EXTERNAL_SOURCES_ROUTE, body, (value) => {
     const data = asRecord(value)
     if (!Array.isArray(data?.sources)) return null
     const enabled = data.sources.flatMap((raw: unknown) => {

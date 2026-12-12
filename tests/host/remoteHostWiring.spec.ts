@@ -166,6 +166,7 @@ test('serves mirrored facts, content, fleet, analysis and host-filtered overview
 
   const sources = await post(fake, EXTERNAL_SOURCES_ROUTE)
   expect(sources).toMatchObject({ value: { remotes: [{ hostId: 'alpha', label: 'alpha' }, { hostId: 'beta', label: 'beta' }] } })
+  expect(await post(fake, EXTERNAL_SOURCES_ROUTE, { syncHost: 'alpha' })).toMatchObject({ ok: true })
   for (const secret of ['endpoint', 'sshTarget', '#offer=', 'invite-token', 'user@private.test']) {
     expect(JSON.stringify(sources)).not.toContain(secret)
   }
@@ -411,6 +412,10 @@ test('keeps cached mirrors visible during offline refresh and retries after the 
   await vi.waitFor(() => { expect(sync).toHaveBeenCalledOnce() })
   const at = Date.now()
   now.mockReturnValue(at + 20_001)
+  const syncHost = vi.spyOn(remotes, 'syncHost').mockResolvedValueOnce(true)
+  corpus.refreshRemotes('alpha')
+  await vi.waitFor(() => { expect(syncHost).toHaveBeenCalledWith('alpha', { force: true, signal: expect.any(AbortSignal) }) })
+  now.mockReturnValue(at + 40_002)
   corpus.refreshRemotes()
   await vi.waitFor(() => { expect(sync).toHaveBeenCalledTimes(2) })
   expect(await corpus.read()).toMatchObject({ hostLabels: { alpha: 'alpha' }, sessions: [{ id: 'ext:codex@alpha:cached' }] })

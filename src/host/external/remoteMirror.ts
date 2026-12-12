@@ -3,12 +3,12 @@ import { constants, type Stats } from 'node:fs'
 import { copyFile, lstat, mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises'
 import { join, posix, resolve, sep } from 'node:path'
 import { asPlainObject, stringOf } from '../../shared/decode'
-import { isRemoteHostId, type RemoteHostSummary } from '../../shared/external'
+import { isRemoteHostId, type RemoteHostSummary, type RemoteSyncPhase } from '../../shared/external'
 import { storagePathOf } from '../storage'
 import { createPaseoAdapter } from './paseo'
 import { redactRemoteEndpoint } from './remoteConfig'
 import { ALLOWED_MAX_FILE_BYTES, createRemoteTransport, isAllowedRemoteRelPath } from './remoteTransport'
-import type { RemoteFileEntry, RemotePaseoSpec, RemoteTransport } from './remoteTypes'
+import type { RemoteFileEntry, RemotePaseoSpec, RemoteRootGroup, RemoteTransport } from './remoteTypes'
 
 interface MirrorManifestFile extends RemoteFileEntry {
   syncedBytes: number
@@ -68,6 +68,9 @@ interface HostState {
   manifest: MirrorManifest
   loaded: Promise<void>
   status: RemoteHostSummary['status']
+  phase?: RemoteSyncPhase
+  syncedFiles?: number
+  totalFiles?: number
   retryAt: number
   backoff: number
   running: SyncPass | null
@@ -203,9 +206,18 @@ function matchesTranscript(path: string, ids: ReadonlySet<string>): boolean {
   return ids.has(posix.basename(path, '.jsonl')) || (parts[4] === 'subagents' && ids.has(parts[3]))
 }
 
-async function listFiles(transport: RemoteTransport, signal: AbortSignal, ids?: ReadonlySet<string>) {
+const PASEO_PREFIXES: readonly RemoteRootGroup[] = ['paseo']
+const TRANSCRIPT_PREFIXES: readonly RemoteRootGroup[] = ['claude', 'codex', 'antigravity']
+const CODEX_PREFIXES: readonly RemoteRootGroup[] = ['codex']
+
+async function listFiles(
+  transport: RemoteTransport,
+  signal: AbortSignal,
+  prefixes: readonly RemoteRootGroup[],
+  ids?: ReadonlySet<string>,
+) {
   signal.throwIfAborted()
-  const entries = await transport.listFiles(ids === undefined ? undefined : { sessionIds: ids }, signal)
+  const entries = await transport.listFiles({ prefixes, ...(ids === undefined ? {} : { sessionIds: ids }) }, signal)
   signal.throwIfAborted()
   if (entries === null) throw new Error('Remote mirror listing failed')
   return entries
@@ -230,7 +242,7 @@ async function selectTranscripts(
   const codexReferences = referenced.codex
   if ((codexReferences.size > 0 || priority.size > 0) && entries.some(entry => entry.relPath.startsWith('codex/'))) {
     const addCodex = async (ids: ReadonlySet<string>, urgent: boolean) => {
-      for (const entry of await listFiles(transport, signal, ids)) {
+      for (const entry of await listFiles(transport, signal, CODEX_PREFIXES, ids)) {
         if (entry.relPath.startsWith('codex/')) selected.set(entry.relPath, { entry, priority: urgent })
       }
     }
@@ -354,12 +366,15 @@ export class RemoteMirrorManager {
   }
 
   hosts(): RemoteHostSummary[] {
-    return [...this.#hosts.values()].map(({ spec, roots, status, manifest: { lastSyncAt } }) => ({
+    return [...this.#hosts.values()].map(({ spec, roots, status, phase, syncedFiles, totalFiles, manifest: { lastSyncAt } }) => ({
       hostId: spec.id,
       label: roots.label,
       transport: spec.transport,
       status,
       ...(lastSyncAt === undefined ? {} : { lastSyncAt }),
+      ...(phase === undefined ? {} : { phase }),
+      ...(syncedFiles === undefined ? {} : { syncedFiles }),
+      ...(totalFiles === undefined ? {} : { totalFiles }),
     }))
   }
 
@@ -390,13 +405,25 @@ export class RemoteMirrorManager {
     const id = host.spec.id
     const controller = new AbortController()
     const signal = AbortSignal.any([host.signal, controller.signal])
+    const immediate = host.running === null
+    const priorStatus = host.status
+    if (immediate) {
+      host.status = 'syncing'
+      this.#setProgress(host, 'connecting')
+    }
     const previous = this.#pending.get(id) ?? Promise.resolve(false)
     const result = previous.then(async () => {
       if (host.queued === pass) host.queued = null
       host.running = pass
       await host.loaded
-      if (signal.aborted) return false
-      return this.#sync(host, priority, signal)
+      if (signal.aborted) {
+        if (immediate) {
+          host.status = priorStatus
+          this.#setProgress(host)
+        }
+        return false
+      }
+      return this.#sync(host, priority, signal, immediate ? priorStatus : host.status)
     }).catch(() => false).then((completed) => {
       host.running = null
       if (this.#pending.get(id) === result) this.#pending.delete(id)
@@ -404,7 +431,7 @@ export class RemoteMirrorManager {
       return completed
     })
     const pass: SyncPass = { controller, priority, result, unbounded: false, waiters: new Set() }
-    if (host.running === null) host.running = pass
+    if (immediate) host.running = pass
     else host.queued = pass
     this.#pending.set(id, result)
     return pass
@@ -443,9 +470,15 @@ export class RemoteMirrorManager {
     this.#hosts.clear()
   }
 
-  async #sync(host: HostState, priority: ReadonlySet<string>, signal: AbortSignal): Promise<boolean> {
-    const previous = host.status
+  #setProgress(host: HostState, phase?: RemoteSyncPhase, syncedFiles?: number, totalFiles?: number): void {
+    host.phase = phase
+    host.syncedFiles = syncedFiles
+    host.totalFiles = totalFiles
+  }
+
+  async #sync(host: HostState, priority: ReadonlySet<string>, signal: AbortSignal, previous: HostState['status']): Promise<boolean> {
     host.status = 'syncing'
+    this.#setProgress(host, 'connecting')
     const progress: SyncProgress = { touched: new Set(), changed: false, dirty: false }
     try {
       const transport = this.#transportFactory(host.spec)
@@ -466,11 +499,13 @@ export class RemoteMirrorManager {
       await this.#save(host, signal, lastSyncAt)
       host.manifest.lastSyncAt = lastSyncAt
       host.status = 'ready'
+      this.#setProgress(host)
       host.retryAt = 0
       host.backoff = 0
       return true
     } catch {
       if (!host.signal.aborted) await this.#checkpoint(host, progress, host.signal).catch(() => null)
+      this.#setProgress(host)
       if (signal.aborted) host.status = previous
       else {
         host.status = 'offline'
@@ -496,25 +531,129 @@ export class RemoteMirrorManager {
     host: HostState, transport: RemoteTransport, priority: ReadonlySet<string>, progress: SyncProgress, signal: AbortSignal,
   ): Promise<void> {
     if (!(await this.#hostDirectory(host, true))) throw new Error('Unsafe remote mirror directory')
-    const entries = await listFiles(transport, signal)
-    for (const entry of entries) {
-      if (entry.relPath.startsWith('paseo/')) await this.#syncFile(host, transport, entry, progress, signal)
-    }
+    this.#setProgress(host, 'listing')
+    const paseoEntries = (await listFiles(transport, signal, PASEO_PREFIXES))
+      .filter(entry => entry.relPath.startsWith('paseo/'))
+      .sort((a, b) => Number(b.relPath.startsWith('paseo/projects/')) - Number(a.relPath.startsWith('paseo/projects/'))
+        || b.mtimeMs - a.mtimeMs)
+    this.#setProgress(host, 'metadata', 0, paseoEntries.length)
+    await this.#syncMetadata(host, transport, paseoEntries, progress, signal)
     await this.#checkpoint(host, progress, signal)
     if (progress.changed) this.#notify(host.spec.id, this.#onProgress)
     if (!(await this.#hostDirectory(host, false))) throw new Error('Unsafe remote mirror directory')
-    const transcripts = await selectTranscripts(host, transport, entries, priority, signal)
+    this.#setProgress(host, 'listing')
+    const transcriptEntries = await listFiles(transport, signal, TRANSCRIPT_PREFIXES)
+    const transcripts = await selectTranscripts(host, transport, transcriptEntries, priority, signal)
+    this.#setProgress(host, 'transcripts', 0, transcripts.length)
     let lastProgress = -Infinity
+    let syncedTranscripts = 0
     for (const entry of transcripts) {
-      if (await this.#syncFile(host, transport, entry, progress, signal)) {
+      const updated = await this.#syncFile(host, transport, entry, progress, signal)
+      syncedTranscripts++
+      this.#setProgress(host, 'transcripts', syncedTranscripts, transcripts.length)
+      if (updated) {
         const now = this.#now()
         if (now - lastProgress >= PROGRESS_INTERVAL_MS) {
           lastProgress = now
+          await this.#checkpoint(host, progress, signal)
           this.#notify(host.spec.id, this.#onProgress)
         }
       }
     }
     await this.#evict(host, progress, signal)
+  }
+
+  async #syncMetadata(
+    host: HostState,
+    transport: RemoteTransport,
+    entries: readonly RemoteFileEntry[],
+    progress: SyncProgress,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const pending: RemoteFileEntry[] = []
+    let completed = 0
+    for (const entry of entries) {
+      const previous = Object.hasOwn(host.manifest.files, entry.relPath) ? host.manifest.files[entry.relPath] : null
+      const path = await this.#filePath(host, entry.relPath, false)
+      const info = typeof path === 'string' ? await statIfPresent(path) : null
+      if (previous !== null && previous.ino === entry.ino && previous.absPath === entry.absPath
+        && info !== null && info.isFile() && info.nlink === 1 && info.size === previous.syncedBytes
+        && previous.syncedBytes === entry.size && previous.size === entry.size && previous.mtimeMs === entry.mtimeMs) {
+        completed++
+      } else {
+        pending.push(entry)
+      }
+    }
+    this.#setProgress(host, 'metadata', completed, entries.length)
+    const fallback: RemoteFileEntry[] = []
+    if (transport.readBatch !== undefined) {
+      const small = pending.filter(entry => entry.size <= 16_384)
+      for (const entry of pending) {
+        if (entry.size > 16_384) fallback.push(entry)
+      }
+      const byPath = new Map(small.map(entry => [entry.relPath, entry]))
+      let cursor = 0
+      while (cursor < small.length) {
+        signal.throwIfAborted()
+        const slice = small.slice(cursor, cursor + 32)
+        const batch = await transport.readBatch(slice, signal)
+        if (batch === null || batch.length === 0) {
+          for (let index = cursor; index < small.length; index++) fallback.push(small[index])
+          break
+        }
+        const received = new Set<string>()
+        for (const item of batch) {
+          const entry = byPath.get(item.relPath)
+          if (entry === undefined) continue
+          const target = await this.#writableFile(host, entry.relPath)
+          if (target === null) continue
+          await writeAtomically(target.path, signal, async (file) => { await file.writeFile(item.data) })
+          host.manifest.files[entry.relPath] = {
+            relPath: entry.relPath,
+            absPath: entry.absPath,
+            ino: entry.ino,
+            mtimeMs: entry.mtimeMs,
+            size: item.size,
+            syncedBytes: item.size,
+            lastAccessedAt: this.#now(),
+          }
+          received.add(entry.relPath)
+          progress.changed = progress.dirty = true
+        }
+        let lastIdx = -1
+        for (let index = 0; index < slice.length; index++) {
+          if (received.has(slice[index].relPath)) lastIdx = index
+        }
+        if (lastIdx < 0) {
+          for (let index = cursor; index < small.length; index++) fallback.push(small[index])
+          break
+        }
+        for (let index = 0; index <= lastIdx; index++) {
+          if (!received.has(slice[index].relPath)) fallback.push(slice[index])
+        }
+        cursor += lastIdx + 1
+        completed += received.size
+        this.#setProgress(host, 'metadata', completed, entries.length)
+        await this.#checkpoint(host, progress, signal)
+        this.#notify(host.spec.id, this.#onProgress)
+      }
+    } else {
+      for (const entry of pending) fallback.push(entry)
+    }
+    let lastProgress = -Infinity
+    for (const entry of fallback) {
+      const updated = await this.#syncFile(host, transport, entry, progress, signal)
+      completed++
+      this.#setProgress(host, 'metadata', completed, entries.length)
+      if (updated) {
+        const now = this.#now()
+        if (now - lastProgress >= PROGRESS_INTERVAL_MS) {
+          lastProgress = now
+          await this.#checkpoint(host, progress, signal)
+          this.#notify(host.spec.id, this.#onProgress)
+        }
+      }
+    }
   }
 
   async #hostDirectory(host: HostState, create: boolean): Promise<boolean | null> {
@@ -536,26 +675,32 @@ export class RemoteMirrorManager {
     return path
   }
 
+  async #writableFile(host: HostState, relPath: string): Promise<{ path: string; size?: number } | null> {
+    const path = await this.#filePath(host, relPath, true)
+    if (typeof path !== 'string') return null
+    const info = await statIfPresent(path)
+    if (info !== null && (!info.isFile() || info.nlink !== 1)) return null
+    return { path, ...(info === null ? {} : { size: info.size }) }
+  }
+
   async #syncFile(
     host: HostState, transport: RemoteTransport, entry: RemoteFileEntry, progress: SyncProgress, signal: AbortSignal,
   ): Promise<boolean> {
     signal.throwIfAborted()
     const { relPath, size, ino, mtimeMs, absPath } = entry
-    const path = await this.#filePath(host, relPath, true)
-    if (typeof path !== 'string') return false
-    const info = await statIfPresent(path)
-    if (info !== null && (!info.isFile() || info.nlink !== 1)) return false
+    const target = await this.#writableFile(host, relPath)
+    if (target === null) return false
     const transcript = !relPath.startsWith('paseo/')
     if (transcript) progress.touched.add(relPath)
     const previous = Object.hasOwn(host.manifest.files, relPath) ? host.manifest.files[relPath] : null
-    const localSize = info?.size
+    const localSize = target.size
     let offset = 0
     if (previous !== null && previous.ino === ino && previous.absPath === absPath && localSize === previous.syncedBytes) {
       if (previous.syncedBytes === size && previous.size === size && previous.mtimeMs === mtimeMs) return false
       if (transcript && size > previous.syncedBytes) offset = previous.syncedBytes
     }
     let syncedBytes = size
-    await writeAtomically(path, signal, async (file) => {
+    await writeAtomically(target.path, signal, async (file) => {
       syncedBytes = await download(file, transport, entry, offset, this.#chunkBytes, signal)
     }, offset > 0)
     host.manifest.files[relPath] = { relPath, absPath, ino, mtimeMs, size: syncedBytes, syncedBytes, lastAccessedAt: this.#now() }

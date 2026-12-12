@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { formatExternalSessionId, parseExternalSessionId, type ExternalSourceKind } from '../../shared/external'
+import { formatExternalSessionId, isSelectableRemoteHostId, parseExternalSessionId, type ExternalSourceKind } from '../../shared/external'
 import type { FleetFamilyRow } from '../../shared/types'
 import type { ColdReadGate } from '../coldRead'
 import { resolveBounds, type Config } from '../config'
@@ -142,7 +142,7 @@ export class ExternalCorpus {
     this.onChange?.()
   }
 
-  refreshRemotes(): void {
+  refreshRemotes(syncHost?: string): void {
     const mirrors = this.mirrors
     if (mirrors === undefined || this.disposed) return
     const previous = this.remoteRefresh
@@ -152,10 +152,14 @@ export class ExternalCorpus {
       this.configureRemotes(mirrors, [])
       return
     }
+    const forceHost = isSelectableRemoteHostId(syncHost) ? syncHost : undefined
     const preferences = remotePreferencesOf(this.config)
     const { raw, saved } = preferences
     const same = previous?.raw === raw && previous.saved === saved
-    if (same && Date.now() < previous.expires) return
+    if (same && Date.now() < previous.expires) {
+      if (forceHost !== undefined) void mirrors.syncHost(forceHost, { force: true })
+      return
+    }
     previous?.controller.abort()
     const controller = new AbortController()
     const refresh: RemoteRefresh = { ...preferences, expires: Infinity, ready: !saved || (same && previous.ready), controller }
@@ -173,7 +177,8 @@ export class ExternalCorpus {
         const resolvedSaved = !refresh.ready
         refresh.ready = true
         this.configureRemotes(mirrors, specs, resolvedSaved)
-        await mirrors.syncAll({ signal })
+        if (forceHost !== undefined) await mirrors.syncHost(forceHost, { force: true, signal })
+        else await mirrors.syncAll({ signal })
       } finally {
         refresh.expires = Date.now() + SCAN_TTL_MS
       }
