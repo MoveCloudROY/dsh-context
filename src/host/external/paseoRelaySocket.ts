@@ -1,7 +1,5 @@
 import { Buffer } from 'node:buffer'
 import {
-  createCipheriv,
-  createDecipheriv,
   createHash,
   createHmac,
   createPublicKey,
@@ -12,6 +10,7 @@ import {
 } from 'node:crypto'
 import { clearInterval, clearTimeout, setInterval, setTimeout } from 'node:timers'
 import { asPlainObject, stringOf } from '../../shared/decode'
+import { chacha20Poly1305Decrypt, chacha20Poly1305Encrypt } from './chacha20poly1305'
 import type { RemoteDaemonInfo } from './remoteTypes'
 
 const NOISE_PROTOCOL = Buffer.from('Noise_NK_25519_ChaChaPoly_SHA256')
@@ -245,20 +244,14 @@ export class NoiseCipherState {
     if (this.#key === null) return Buffer.from(plaintext)
     const nonce = encodeNonce(this.#nonce)
     this.#nonce += 1n
-    const cipher = createCipheriv('chacha20-poly1305', this.#key, nonce, { authTagLength: TAG_BYTES })
-    if (ad.length > 0) cipher.setAAD(ad)
-    const body = Buffer.concat([cipher.update(plaintext), cipher.final()])
-    return Buffer.concat([body, cipher.getAuthTag()])
+    return chacha20Poly1305Encrypt(this.#key, nonce, ad, plaintext)
   }
 
   decrypt(ad: Buffer, ciphertext: Buffer): Buffer {
     if (this.#nonce === MAX_NONCE) throw new Error('Nonce exhausted')
     if (this.#key === null) return Buffer.from(ciphertext)
     if (ciphertext.length < TAG_BYTES) throw new Error('Ciphertext too short')
-    const decipher = createDecipheriv('chacha20-poly1305', this.#key, encodeNonce(this.#nonce), { authTagLength: TAG_BYTES })
-    if (ad.length > 0) decipher.setAAD(ad)
-    decipher.setAuthTag(ciphertext.subarray(ciphertext.length - TAG_BYTES))
-    const plaintext = Buffer.concat([decipher.update(ciphertext.subarray(0, ciphertext.length - TAG_BYTES)), decipher.final()])
+    const plaintext = chacha20Poly1305Decrypt(this.#key, encodeNonce(this.#nonce), ad, ciphertext)
     this.#nonce += 1n
     return plaintext
   }
@@ -667,7 +660,7 @@ export function createPaseoSocketSession(endpoint: string, options: PaseoSocketO
               retryTimer.unref()
             }
           } catch {
-            finish({ status: 'offline' })
+            finish({ status: 'fallback' })
           }
         }
 

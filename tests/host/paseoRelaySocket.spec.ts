@@ -681,7 +681,7 @@ describe('createPaseoSocketSession', () => {
         return s
       },
     })!
-    expect(await sendFailsOnOpen.connect()).toEqual({ status: 'offline' })
+    expect(await sendFailsOnOpen.connect()).toEqual({ status: 'fallback' })
 
     const aborted = new AbortController()
     aborted.abort()
