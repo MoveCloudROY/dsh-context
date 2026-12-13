@@ -16,7 +16,7 @@ import { RemoteMirrorManager } from '../../src/host/external/remoteMirror'
 import * as remoteTransport from '../../src/host/external/remoteTransport'
 import type { RemoteChunkResult, RemotePaseoSpec, RemoteTransport } from '../../src/host/external/remoteTypes'
 import { ExternalRegistry } from '../../src/host/external/registry'
-import { CONTENT_ROUTE, EXTERNAL_SOURCES_ROUTE } from '../../src/host/external/routes'
+import { CONTENT_ROUTE, EXTERNAL_PREPARE_ROUTE, EXTERNAL_SOURCES_ROUTE } from '../../src/host/external/routes'
 import { mergeTopology } from '../../src/host/external/topology'
 import type { CanonicalEvent, DiscoveredExternalSession, HarnessAdapter, OrchestratorNode, OrchestratorSnapshot } from '../../src/host/external/types'
 import { FACTS_ROUTE } from '../../src/host/facts'
@@ -545,4 +545,92 @@ test('keeps local native targets separate from identically named remote targets'
   expect(topology.stubs.get(remote.session.id)?.meta.fidelity).toBe('metadata-only')
   expect(topology.delegationsOf('native')).toEqual([])
   expect(topology.familyOf(remote.session.id)).toMatchObject([{ id: remote.session.id }, { id: child.session.id, parentId: remote.session.id }])
+})
+
+test('prepares remote Paseo stubs via the prepare route with syncing, ready, offline, cooldown, and saturation states', async () => {
+  const manager = new RemoteMirrorManager({ rootDir: root })
+  manager.configure(parseRemotePaseoConfig('alpha=user@alpha.test'))
+  const registry = new ExternalRegistry({ externalCodexDir: '/local' }, manager)
+  cleanup.push(() => manager.dispose(), () => { registry.dispose() })
+  const alphaRoot = manager.mirrorRoots('alpha')?.codex
+  assert.ok(alphaRoot)
+  const files = new Map<string, DiscoveredExternalSession[]>()
+  const child = { ref: join(alphaRoot, 'sessions', 'child.jsonl'), meta: meta('codex', 'child') }
+  registry.register({
+    harness: 'codex', version: 1,
+    discover: ({ root: dir }) => Promise.resolve(files.get(dir) ?? []),
+    stat: () => Promise.resolve({ revision: 'r1' }),
+    readEvents: () => Promise.resolve({ revision: 'r1', events: [] }),
+    readContent: () => Promise.resolve(null),
+  })
+  const snapshot: OrchestratorSnapshot = {
+    ...EMPTY,
+    nodes: [
+      node('target', { targetRef: { harness: 'codex', nativeSessionId: 'child' } }),
+      node('dsh-node', { targetRef: { harness: 'dsh', nativeSessionId: 'native' } }),
+      node('stub'),
+    ],
+  }
+  registry.register({
+    orchestrator: 'paseo', version: 1,
+    discoverTopology: ({ root: dir }) => Promise.resolve(dir === manager.mirrorRoots('alpha')?.paseo ? snapshot : EMPTY),
+  })
+  expect(await registry.prepareRemoteStatus('ext:codex:local')).toEqual({ status: 'metadata-only' })
+  expect(await registry.prepareRemoteStatus('ext:codex@unknown:x')).toEqual({ status: 'metadata-only' })
+  expect(await registry.prepareRemoteStatus('ext:paseo@alpha:stub')).toEqual({ status: 'metadata-only' })
+  expect(await registry.prepareRemoteStatus('ext:paseo@alpha:dsh-node')).toEqual({ status: 'metadata-only' })
+
+  const syncGate = deferred<boolean>()
+  cleanup.push(() => { syncGate.resolve(false) })
+  const prioritize = vi.spyOn(manager, 'prioritizeSession').mockImplementationOnce(() => syncGate.promise)
+  vi.spyOn(manager, 'downloadProgress').mockReturnValueOnce({ syncedBytes: 1024, totalBytes: 4096 })
+  const syncing = await registry.prepareRemoteStatus('ext:paseo@alpha:target', { waitMs: 5 })
+  expect(syncing).toEqual({ status: 'syncing', syncedBytes: 1024, totalBytes: 4096 })
+  expect(prioritize).toHaveBeenCalledWith('alpha', 'child')
+
+  files.set(alphaRoot, [child])
+  syncGate.resolve(true)
+  expect(await registry.prepareRemoteStatus('ext:paseo@alpha:target', { waitMs: 200 })).toEqual({
+    status: 'ready', sessionId: 'ext:codex@alpha:child', fidelity: 'full', cotFidelity: 'summary',
+  })
+  expect(await registry.prepareRemoteStatus('ext:paseo@alpha:target')).toEqual({
+    status: 'ready', sessionId: 'ext:codex@alpha:child', fidelity: 'full', cotFidelity: 'summary',
+  })
+
+  prioritize.mockResolvedValueOnce(false).mockResolvedValueOnce(false)
+  vi.spyOn(manager, 'hosts').mockReturnValueOnce([
+    { hostId: 'alpha', label: 'alpha', transport: 'ssh', status: 'offline' },
+  ]).mockReturnValueOnce([
+    { hostId: 'alpha', label: 'alpha', transport: 'ssh', status: 'offline' },
+  ]).mockReturnValue([
+    { hostId: 'alpha', label: 'alpha', transport: 'ssh', status: 'ready' },
+  ])
+  expect(await registry.prepareRemoteStatus('ext:codex@alpha:missing', { waitMs: 200 })).toEqual({ status: 'offline' })
+  expect(await registry.prepareRemoteStatus('ext:codex@alpha:missing', { waitMs: 200 })).toEqual({ status: 'offline' })
+  expect(await registry.prepareRemoteStatus('ext:codex@alpha:missing', { force: true, waitMs: 200 })).toEqual({ status: 'metadata-only' })
+  prioritize.mockRejectedValueOnce(new Error('transport failed'))
+  expect(await registry.prepareRemoteStatus('ext:codex@alpha:rejected')).toEqual({ status: 'metadata-only' })
+
+  const saturated = deferred<boolean>()
+  cleanup.push(() => { saturated.resolve(false) })
+  prioritize.mockImplementation(() => saturated.promise)
+  const fills = Array.from({ length: 64 }, (_, i) =>
+    registry.prepareRemoteStatus(`ext:codex@alpha:fill-${i}`, { waitMs: 1 }))
+  await Promise.all(fills)
+  expect(await registry.prepareRemoteStatus('ext:codex@alpha:overflow', { waitMs: 1 })).toEqual({ status: 'syncing' })
+  registry.dispose()
+  saturated.resolve(false)
+  expect(await registry.prepareRemoteStatus('ext:codex@alpha:after-dispose')).toEqual({ status: 'metadata-only' })
+  await registry.prepareRemote('ext:codex@alpha:after-dispose')
+
+  const fake = boot({ externalPaseoRemotes: 'alpha=user@alpha.test' }, () => Promise.resolve(null))
+  const prepareRoute = fake.routes.get(EXTERNAL_PREPARE_ROUTE)
+  assert.ok(prepareRoute?.fetch)
+  const invalid = await prepareRoute.fetch(new Request(`http://local${EXTERNAL_PREPARE_ROUTE}`, { method: 'POST', body: '{bad' }))
+  expect(invalid.status).toBe(200)
+  expect(await invalid.json()).toMatchObject({ ok: false })
+  expect(await post(fake, EXTERNAL_PREPARE_ROUTE, { sessionId: 'not-external' })).toMatchObject({ ok: false })
+  expect(await post(fake, EXTERNAL_PREPARE_ROUTE, { sessionId: 'ext:codex:local', force: true })).toEqual({
+    ok: true, value: { status: 'metadata-only' },
+  })
 })

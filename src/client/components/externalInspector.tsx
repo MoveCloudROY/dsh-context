@@ -1,6 +1,9 @@
-import { useState, type ReactElement } from 'react'
+import { useEffect, useRef, useState, type ReactElement } from 'react'
 import type { FleetFamilyRow } from '../../shared/types'
+import { prepareExternalSession } from '../externalSources'
+import { fmtBytes } from '../format'
 import type { Translate } from '../i18n'
+import { invalidate } from '../invalidation'
 import type { ContextViewProps, SessionStandardProps } from '../services'
 import { AnalysisView } from './analysisView'
 import { ExternalBadges } from './externalBadges'
@@ -23,10 +26,70 @@ interface ExternalInspectorProps extends InspectorViews {
 }
 
 const views = ['context', 'fleet', 'analysis'] as const
+const PREPARE_POLL_MS = 2_500
 
 export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, FleetView, t }: ExternalInspectorProps): ReactElement {
   const [view, setView] = useState<(typeof views)[number]>('context')
-  const title = row.title ?? row.id
+  const [resolved, setResolved] = useState<{ fromId: string; row: FleetFamilyRow } | null>(null)
+  const [remoteState, setRemoteState] = useState<'syncing' | 'offline' | 'metadata-only'>('syncing')
+  const [progress, setProgress] = useState<{ syncedBytes: number; totalBytes: number } | null>(null)
+  const [retryCount, setRetryCount] = useState(0)
+  const forceRef = useRef(false)
+  const active = resolved !== null && resolved.fromId === row.id ? resolved.row : row
+  const latestRef = useRef({ active, onOpenExternal })
+  latestRef.current = { active, onOpenExternal }
+  const needsPrepare = active.fidelity === 'metadata-only' && active.hostId !== undefined && view !== 'fleet'
+
+  useEffect(() => {
+    if (!needsPrepare) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let force = forceRef.current
+    forceRef.current = false
+    setRemoteState('syncing')
+    setProgress(null)
+    const poll = async (): Promise<void> => {
+      const result = await prepareExternalSession(active.id, { force, signal: controller.signal })
+      force = false
+      if (controller.signal.aborted) return
+      if (result?.status === 'ready' && result.sessionId !== undefined) {
+        const current = latestRef.current.active
+        const upgraded: FleetFamilyRow = {
+          ...current,
+          id: result.sessionId,
+          fidelity: result.fidelity ?? 'full',
+          ...(result.cotFidelity === undefined ? {} : { cotFidelity: result.cotFidelity }),
+        }
+        delete upgraded.source
+        setResolved({ fromId: row.id, row: upgraded })
+        latestRef.current.onOpenExternal(upgraded)
+        invalidate('overview')
+        return
+      }
+      if (result?.status === 'syncing') {
+        setRemoteState('syncing')
+        setProgress(result.totalBytes !== undefined && result.totalBytes > 0
+          ? { syncedBytes: result.syncedBytes ?? 0, totalBytes: result.totalBytes }
+          : null)
+        timer = setTimeout(() => { void poll() }, PREPARE_POLL_MS)
+        return
+      }
+      setProgress(null)
+      setRemoteState(result?.status === 'metadata-only' ? 'metadata-only' : 'offline')
+    }
+    void poll()
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+    }
+  }, [needsPrepare, active.id, row.id, retryCount])
+
+  const title = active.title ?? active.id
+  const hostName = active.hostLabel ?? active.hostId ?? ''
+  const pct = progress === null ? 0 : Math.min(100, Math.round((progress.syncedBytes / progress.totalBytes) * 100))
+  const syncLabel = progress === null
+    ? t('external.syncingSession', { host: hostName })
+    : `${t('external.syncingSession', { host: hostName })} (${fmtBytes(progress.syncedBytes)} / ${fmtBytes(progress.totalBytes)})`
   return (
     <section className="lc-ov-page lc-ext-inspector" aria-label={t('external.inspector')}>
       <header className="lc-ext-header" data-window-drag>
@@ -34,24 +97,45 @@ export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, Fl
           <button type="button" className="lc-ov-settings lc-ext-back" onClick={onBack}>
             <span aria-hidden="true">‹</span>{t('external.back')}
           </button>
-          <ExternalBadges row={row} t={t} />
+          <ExternalBadges row={active} t={t} />
           <div className="lc-gran lc-ext-tabs" role="group" aria-label={t('external.inspector')}>
             {views.map(id => <button key={id} type="button" className={'lc-gran-btn' + (view === id ? ' lc-gran-on' : '')}
               aria-pressed={view === id} onClick={() => { setView(id) }}>{t(`tab.${id}`)}</button>)}
           </div>
         </div>
         <h1>{title}</h1>
-        {row.cwd !== undefined && <p className="lc-ext-path">{row.cwd}</p>}
+        {active.cwd !== undefined && <p className="lc-ext-path">{active.cwd}</p>}
       </header>
       <div key={view} className="lc-ov-pagescroll lc-ext-scroll" data-conversation-scroll="">
-        {view === 'fleet' ? <FleetView sessionId={row.id} externalRow={row} onOpenExternal={onOpenExternal} />
-          : row.fidelity === 'metadata-only' ? (
-            <div className="lc-card lc-ext-metadata">
-              <p>{t('external.metadataNote')}</p>
-              <code>{row.id}</code>
+        {view === 'fleet' ? <FleetView sessionId={active.id} externalRow={active} onOpenExternal={onOpenExternal} />
+          : active.fidelity === 'metadata-only' ? (
+            <div className="lc-card lc-ext-metadata" role={needsPrepare && remoteState !== 'metadata-only' ? 'status' : undefined}>
+              {needsPrepare && remoteState === 'syncing' ? (
+                <div className="lc-ext-sync-row lc-ext-sync-row-syncing">
+                  <span className="lc-ext-host-dot lc-ext-host-dot-syncing" aria-hidden="true" />
+                  <span className="lc-ext-sync-text">{syncLabel}</span>
+                  <span className="lc-ext-sync-bar" aria-hidden="true">
+                    <span
+                      className={'lc-ext-sync-fill' + (progress === null ? ' lc-ext-sync-fill-indet' : '')}
+                      style={progress === null ? undefined : { width: `${pct}%` }}
+                    />
+                  </span>
+                </div>
+              ) : needsPrepare && remoteState === 'offline' ? (
+                <div className="lc-ext-sync-row lc-ext-sync-row-offline">
+                  <span className="lc-ext-host-dot lc-ext-host-dot-offline" aria-hidden="true" />
+                  <span className="lc-ext-sync-text">{t('external.sessionOffline', { host: hostName })}</span>
+                  <button type="button" className="lc-ext-sync-retry" onClick={() => { forceRef.current = true; setRetryCount(n => n + 1) }}>
+                    {t('error.retry')}
+                  </button>
+                </div>
+              ) : (
+                <p>{t('external.metadataNote')}</p>
+              )}
+              <code>{active.id}</code>
             </div>
-          ) : view === 'analysis' ? <AnalysisView sessionId={row.id} t={t} onJump={() => { setView('context') }} />
-            : <ContextView sessionId={row.id} onOpenFleet={() => { setView('fleet') }} />}
+          ) : view === 'analysis' ? <AnalysisView sessionId={active.id} t={t} onJump={() => { setView('context') }} />
+            : <ContextView sessionId={active.id} onOpenFleet={() => { setView('fleet') }} />}
       </div>
     </section>
   )

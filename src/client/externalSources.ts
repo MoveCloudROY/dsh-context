@@ -1,9 +1,10 @@
 import {
-  isSelectableRemoteHostId, type CotFidelity, type RemoteHostSummary, type RemoteSyncPhase, type SessionFidelity,
+  isExternalSessionId, isSelectableRemoteHostId,
+  type CotFidelity, type RemoteHostSummary, type RemotePrepareResult, type RemoteSyncPhase, type SessionFidelity,
 } from '../shared/external'
 import type { OverviewSourceFilter, OverviewSummary } from '../shared/types'
 import { asPlainObject, asRecord } from '../shared/decode'
-import { EXTERNAL_SOURCES_ROUTE } from './apiRoutes'
+import { EXTERNAL_PREPARE_ROUTE, EXTERNAL_SOURCES_ROUTE } from './apiRoutes'
 import { postRouteQuietly } from './route'
 
 export const FIDELITIES: readonly SessionFidelity[] = ['full', 'summary-only', 'metadata-only']
@@ -120,4 +121,31 @@ export async function readExternalCapabilities(
     })
     return { enabled, remotes: Array.isArray(data.remotes) ? data.remotes.flatMap(remoteHostOf) : [] }
   }, { label: 'external sources', ...(signal === undefined ? {} : { signal }) })
+}
+
+const PREPARE_STATUSES: readonly RemotePrepareResult['status'][] = ['ready', 'syncing', 'offline', 'metadata-only']
+
+export async function prepareExternalSession(
+  sessionId: string,
+  options?: { force?: boolean; signal?: AbortSignal },
+): Promise<RemotePrepareResult | null> {
+  const body = options?.force === true ? { sessionId, force: true } : { sessionId }
+  return await postRouteQuietly(EXTERNAL_PREPARE_ROUTE, body, (value) => {
+    const data = asRecord(value)
+    const status = oneOf(PREPARE_STATUSES, data?.status)
+    if (status === undefined) return null
+    const resolved = isExternalSessionId(data?.sessionId) ? data.sessionId : undefined
+    const fidelity = oneOf(FIDELITIES, data?.fidelity)
+    const cotFidelity = oneOf(COT_FIDELITIES, data?.cotFidelity)
+    const syncedBytes = countFieldOf(data?.syncedBytes)
+    const totalBytes = countFieldOf(data?.totalBytes)
+    return {
+      status,
+      ...(resolved === undefined ? {} : { sessionId: resolved }),
+      ...(fidelity === undefined ? {} : { fidelity }),
+      ...(cotFidelity === undefined ? {} : { cotFidelity }),
+      ...(syncedBytes === undefined ? {} : { syncedBytes }),
+      ...(totalBytes === undefined ? {} : { totalBytes }),
+    }
+  }, { label: 'external prepare', ...(options?.signal === undefined ? {} : { signal: options.signal }) })
 }

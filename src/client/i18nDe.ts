@@ -839,6 +839,8 @@ export const DICT_DE = {
   'external.fidelity.summaryCot': 'Denkzusammenfassung',
   'external.fidelity.summary': 'Nur Zusammenfassung',
   'external.metadataNote': 'Für diese Sitzung sind nur Metadaten im Lesemodus verfügbar. Der Gesprächsinhalt fehlt.',
+  'external.syncingSession': 'Gesprächsprotokoll wird von {host} synchronisiert…',
+  'external.sessionOffline': 'Gesprächsprotokoll konnte nicht geladen werden — {host} ist offline.',
   'external.truncated': 'Inhalt gekürzt',
   'settings.external.title': 'Externe Quellen',
   'settings.external.on': 'Aktiviert',

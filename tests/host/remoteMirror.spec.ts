@@ -137,7 +137,7 @@ describe('remote mirror scope and reuse', () => {
     expect(await manager.syncHost('missing')).toBe(false)
     expect(await manager.syncHost(hostId)).toBe(true)
     expect(fixture.readChunk.mock.calls.map(([entry, offset, bytes]) => [entry.relPath, offset, bytes])).toEqual(
-      [...paseo.map(file => file.entry.relPath), codex, antigravity, claude, child].map(path => [path, 0, 256 * 1024]),
+      [...paseo.map(file => file.entry.relPath), codex, claude, child, antigravity].map(path => [path, 0, 512 * 1024]),
     )
     expect(fixture.listFiles.mock.calls.map(([filter]) => filter)).toEqual([
       { prefixes: ['paseo'] },
@@ -267,6 +267,99 @@ describe('remote mirror scope and reuse', () => {
     smallB.entry.mtimeMs += 1
     expect(await manager.syncHost(hostId, { force: true })).toBe(true)
     await expect(readFile(outside, 'utf8')).resolves.toBe('outside')
+  })
+
+  it('preempts an active sync for urgent sessions, skips transcript_full during urgent drain, and resolves waiters cleanly on failure', async () => {
+    const agMain = 'antigravity/brain/gravity/.system_generated/logs/transcript.jsonl'
+    const agFull = 'antigravity/brain/gravity/.system_generated/logs/transcript_full.jsonl'
+    const smallA = metadata('antigravity', 'a', 'gravity')
+    const smallB = metadata('codex', 'b', 'thread')
+    const fixture = transportFixture([
+      smallA, smallB,
+      fixtureFile(agMain, 'main-log', { mtimeMs: 10 }),
+      fixtureFile(agFull, 'full-log', { mtimeMs: 20 }),
+      fixtureFile(codex, 'codex-log', { mtimeMs: 15 }, 'thread'),
+    ])
+    const gate = deferred<void>()
+    const batchStarted = deferred<void>()
+    const readBatch = vi.fn().mockImplementation(async (entries: readonly { relPath: string }[]) => {
+      batchStarted.release()
+      await gate.promise
+      return entries.slice(0, 1).map(entry => {
+        const stored = fixture.files.get(entry.relPath)!
+        return { relPath: entry.relPath, size: stored.data.length, data: stored.data }
+      })
+    })
+    const onChange = vi.fn()
+    const observedProgress: Array<ReturnType<RemoteMirrorManager['downloadProgress']>> = []
+    const origReadChunk = fixture.readChunk.getMockImplementation()!
+    fixture.readChunk.mockImplementation(async (entry, offset, maxBytes, signal) => {
+      const chunk = await origReadChunk(entry, offset, maxBytes, signal)
+      if (entry.relPath === agMain) {
+        observedProgress.push(manager.downloadProgress(hostId, 'gravity'))
+        observedProgress.push(manager.downloadProgress(hostId, 'other'))
+      }
+      return chunk
+    })
+    const manager = managerFor(fixture, {
+      transportFactory: spec => ({ ...fixture.factory(spec), readBatch }),
+      onChange,
+    })
+    expect(manager.downloadProgress('missing', 'gravity')).toBeUndefined()
+    expect(await manager.prioritizeSession('missing', 'gravity')).toBe(false)
+    const sync = manager.syncHost(hostId)
+    await batchStarted.promise
+    const urgent = manager.prioritizeSession(hostId, 'gravity')
+    const urgentDup = manager.prioritizeSession(hostId, 'gravity')
+    const urgentCodex = manager.prioritizeSession(hostId, 'thread')
+    gate.release()
+    expect(await Promise.all([urgent, urgentDup, urgentCodex])).toEqual([true, true, true])
+    expect(observedProgress).toEqual([{ syncedBytes: 0, totalBytes: 8 }, undefined])
+    expect(manager.downloadProgress(hostId, 'gravity')).toBeUndefined()
+    await expect(readFile(local(agMain), 'utf8')).resolves.toBe('main-log')
+    await expect(readFile(local(codex), 'utf8')).resolves.toBe('codex-log')
+    expect(onChange).toHaveBeenCalledWith(hostId)
+    expect(await sync).toBe(true)
+    await expect(readFile(local(agFull), 'utf8')).resolves.toBe('full-log')
+
+    fixture.files.delete(codex)
+    expect(await manager.prioritizeSession(hostId, 'not-present')).toBe(true)
+    expect(await manager.syncHost(hostId)).toBe(true)
+
+    let tailPromise: Promise<boolean> | undefined
+    fixture.dispose.mockImplementationOnce(() => { tailPromise = manager.prioritizeSession(hostId, 'gravity'); return Promise.resolve() })
+    expect(await manager.syncHost(hostId, { force: true })).toBe(true)
+    expect(await tailPromise).toBe(true)
+    expect(await manager.syncHost(hostId)).toBe(true)
+
+    let queuedUrgent: Promise<boolean> | undefined
+    fixture.dispose.mockImplementationOnce(() => { queuedUrgent = manager.prioritizeSession(hostId, 'gravity'); return Promise.resolve() })
+    const firstPass = manager.syncHost(hostId, { force: true })
+    const secondPass = manager.syncHost(hostId, { force: true, prioritySessionIds: ['queued-id'] })
+    expect(await Promise.all([firstPass, secondPass])).toEqual([true, true])
+    expect(await queuedUrgent).toBe(true)
+
+    let abortedQueuedUrgent: Promise<boolean> | undefined
+    const abortQueued = new AbortController()
+    fixture.dispose.mockImplementationOnce(() => {
+      abortQueued.abort()
+      abortedQueuedUrgent = manager.prioritizeSession(hostId, 'gravity')
+      return Promise.resolve()
+    })
+    const passA = manager.syncHost(hostId, { force: true })
+    const passB = manager.syncHost(hostId, { force: true, prioritySessionIds: ['q'], signal: abortQueued.signal })
+    expect(await Promise.all([passA, passB])).toEqual([true, false])
+    expect(await abortedQueuedUrgent).toBe(true)
+    expect(await manager.syncHost(hostId)).toBe(true)
+
+    fixture.probe.mockResolvedValueOnce(null)
+    expect(await manager.prioritizeSession(hostId, 'offline-id')).toBe(false)
+    const stalled = deferred<null>()
+    fixture.probe.mockReturnValueOnce(stalled.promise)
+    const pendingAbort = manager.prioritizeSession(hostId, 'removed-id')
+    manager.configure([])
+    stalled.release(null)
+    expect(await pendingAbort).toBe(false)
   })
 
   it('uses the existing DSH storage path by default', async () => {

@@ -839,6 +839,8 @@ export const DICT_JA = {
   'external.fidelity.summaryCot': '思考要約',
   'external.fidelity.summary': '要約のみ',
   'external.metadataNote': '閲覧できるのはメタデータのみです。会話内容は取得できません。',
+  'external.syncingSession': '{host} から会話記録を同期中…',
+  'external.sessionOffline': '会話記録を読み込めません。{host} はオフラインです。',
   'external.truncated': '内容は途中まで表示',
   'settings.external.title': '外部データソース',
   'settings.external.on': '有効',

@@ -167,7 +167,10 @@ test('uses host totals across the overview and refreshes the open inspector with
     },
   })))
   vi.stubGlobal('fetch', (route: RequestInfo, init: RequestInit) => String(route).endsWith('/external/sources')
-    ? capabilities() : baseFetch(route, init))
+    ? capabilities()
+    : String(route).endsWith('/external/prepare')
+      ? Promise.resolve(Response.json({ ok: true, value: { status: 'metadata-only' } }))
+      : baseFetch(route, init))
   const ctx = makeCtx()
   const { m } = await openPanel(ctx)
   const hosts = () => queryAll<HTMLButtonElement>(m.container, '.lc-ext-hosts button')
@@ -249,7 +252,7 @@ test('localizes every external UI label in all eight dictionaries and preserves 
   expect(Object.keys(DICTS).sort()).toEqual(['de', 'en', 'es', 'fr', 'ja', 'pt', 'ru', 'zh'])
   const keys = (Object.keys(DICTS.en) as (keyof typeof DICTS.en)[])
     .filter(key => key.startsWith('external.') || key.startsWith('settings.external.'))
-  expect(keys).toHaveLength(28)
+  expect(keys).toHaveLength(30)
   for (const key of keys) {
     const labels = Object.values(DICTS).map(dictionary => dictionary[key])
     expect(labels.every(label => label.trim().length > 0)).toBe(true)
@@ -636,4 +639,91 @@ test('synthesizes token usage from folded cost only for external sessions withou
   expect(observed).toBeNull()
   await native.unmount()
   resetTimelineDetailStores()
+})
+
+test('prepares remote metadata-only sessions on demand, retries offline hosts, and upgrades seamlessly', async () => {
+  const { prepareExternalSession } = await import('../../../src/client/externalSources')
+  const { subscribeInvalidations } = await import('../../../src/client/invalidation')
+  vi.useFakeTimers()
+  const responses: unknown[] = [
+    { status: 'syncing' },
+    { status: 'syncing', syncedBytes: 1024, totalBytes: 4096 },
+    { status: 'syncing', totalBytes: 4096 },
+    { status: 'offline' },
+    { status: 'ready', sessionId: 'ext:antigravity@citrus:conv-1', fidelity: 'full', cotFidelity: 'plaintext' },
+    { status: 'metadata-only' },
+    { status: 'bogus' },
+  ]
+  const fetch = vi.fn(() => Promise.resolve(Response.json({ ok: true, value: responses.shift() ?? null })))
+  vi.stubGlobal('fetch', fetch)
+  const onOpenExternal = vi.fn()
+  const invalidated = vi.fn()
+  const stop = subscribeInvalidations(event => { if (event.kind === 'overview') invalidated() })
+  const remoteStub: Parameters<typeof ExternalInspector>[0]['row'] = {
+    id: 'ext:paseo@citrus:agent-1',
+    updatedAt: 50,
+    title: 'Remote Antigravity',
+    source: 'paseo',
+    orchestrator: 'paseo',
+    fidelity: 'metadata-only',
+    cotFidelity: 'none',
+    hostId: 'citrus',
+    hostLabel: 'Citrus',
+  }
+  const ContextView = ({ sessionId }: { sessionId?: string }) => h('div', { className: 'ctx-ready' }, sessionId)
+  const FleetView = () => h('div', { className: 'fleet-ready' }, 'fleet')
+  const m = await mount(h(ExternalInspector, {
+    row: remoteStub, onBack: vi.fn(), onOpenExternal, ContextView, FleetView, t: makeKit().t,
+  }))
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Syncing conversation log from Citrus')
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('(1.0 kB / 4.1 kB)')
+  expect((query(m.container, '.lc-ext-sync-fill') as HTMLElement).style.width).toBe('25%')
+  const callsBeforeUpdate = fetch.mock.calls.length
+  await m.update(h(ExternalInspector, {
+    row: { ...remoteStub }, onBack: vi.fn(), onOpenExternal, ContextView, FleetView, t: makeKit().t,
+  }))
+  expect(fetch).toHaveBeenCalledTimes(callsBeforeUpdate)
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect((query(m.container, '.lc-ext-sync-fill') as HTMLElement).style.width).toBe('0%')
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Citrus is offline')
+  await click(query(m.container, '.lc-ext-sync-retry'))
+  expect(fetch).toHaveBeenLastCalledWith('api/dsh-context/external/prepare', expect.objectContaining({
+    body: JSON.stringify({ sessionId: remoteStub.id, force: true }),
+  }))
+  expect(text(query(m.container, '.ctx-ready'))).toBe('ext:antigravity@citrus:conv-1')
+  expect(queryAll(m.container, '.lc-ext-badge').map(text)).toContain('Antigravity')
+  expect(onOpenExternal).toHaveBeenCalledWith(expect.objectContaining({
+    id: 'ext:antigravity@citrus:conv-1', fidelity: 'full', cotFidelity: 'plaintext',
+  }))
+  expect(invalidated).toHaveBeenCalledTimes(1)
+  await m.unmount()
+
+  const metadataOnly = await mount(h(ExternalInspector, {
+    row: { ...remoteStub, hostLabel: undefined }, onBack: vi.fn(), onOpenExternal: vi.fn(), ContextView, FleetView, t: makeKit().t,
+  }))
+  expect(text(query(metadataOnly.container, '.lc-ext-metadata p'))).toContain('read-only metadata')
+  await metadataOnly.unmount()
+
+  expect(await prepareExternalSession(remoteStub.id)).toBeNull()
+
+  fetch.mockResolvedValueOnce(Response.json({
+    ok: true, value: { status: 'ready', sessionId: 'ext:codex@citrus:conv-2' },
+  }))
+  const defaults = await mount(h(ExternalInspector, {
+    row: remoteStub, onBack: vi.fn(), onOpenExternal: vi.fn(), ContextView, FleetView, t: makeKit().t,
+  }))
+  expect(text(query(defaults.container, '.ctx-ready'))).toBe('ext:codex@citrus:conv-2')
+  await defaults.unmount()
+
+  let finish!: (response: Response) => void
+  fetch.mockImplementationOnce(() => new Promise<Response>(done => { finish = done }))
+  const aborted = await mount(h(ExternalInspector, {
+    row: remoteStub, onBack: vi.fn(), onOpenExternal: vi.fn(), ContextView, FleetView, t: makeKit().t,
+  }))
+  await aborted.unmount()
+  finish(Response.json({ ok: true, value: { status: 'metadata-only' } }))
+  await flush()
+  stop()
 })

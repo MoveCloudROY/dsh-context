@@ -837,6 +837,8 @@ export const DICT_ZH = {
   'external.fidelity.summaryCot': '思考摘要',
   'external.fidelity.summary': '仅摘要',
   'external.metadataNote': '此会话仅提供只读元数据，无法查看对话内容。',
+  'external.syncingSession': '正在从 {host} 同步对话日志…',
+  'external.sessionOffline': '无法加载对话日志，{host} 当前离线。',
   'external.truncated': '内容已截断',
   'settings.external.title': '外部来源',
   'settings.external.on': '启用',

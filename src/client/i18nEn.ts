@@ -839,6 +839,8 @@ export const DICT_EN = {
   'external.fidelity.summaryCot': 'Summary CoT',
   'external.fidelity.summary': 'Summary only',
   'external.metadataNote': 'This session has read-only metadata. Conversation content is unavailable.',
+  'external.syncingSession': 'Syncing conversation log from {host}…',
+  'external.sessionOffline': 'Could not load conversation log — {host} is offline.',
   'external.truncated': 'Content truncated',
   'settings.external.title': 'External sources',
   'settings.external.on': 'Enabled',

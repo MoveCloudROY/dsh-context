@@ -9,6 +9,7 @@ import {
   type ExternalSourceKind,
   type ExternalSourceSummary,
   type RemoteHostSummary,
+  type RemotePrepareResult,
   parseExternalSessionId,
 } from '../../shared/external'
 import type { Config } from '../config'
@@ -38,6 +39,7 @@ const MAX_CONTENT_CHARS = 65_536
 const PRIORITY_SYNC_MS = 10_000
 const PRIORITY_RETRY_MS = 30_000
 const PRIORITY_LOOKUP_LIMIT = 64
+const PREPARE_WAIT_MS = 2_000
 
 const ROOT_FIELDS = {
   claude: 'externalClaudeDir',
@@ -418,48 +420,112 @@ export class ExternalRegistry {
     return await this.find(formatExternalSessionId(target.harness, target.nativeSessionId, hostId)) ?? entry
   }
 
+  private resolvePrepared(entry: IndexEntry | null): RemotePrepareResult | null {
+    if (entry !== null && entry.scope.source !== 'paseo') {
+      const { id, fidelity, cotFidelity } = entry.session.meta
+      return { status: 'ready', sessionId: id, fidelity, cotFidelity }
+    }
+    if (entry !== null && (entry.target === undefined || entry.target.harness === 'dsh')) {
+      return { status: 'metadata-only' }
+    }
+    return null
+  }
+
+  private acquireLookup(
+    hostId: string,
+    key: string,
+    sessionId: string,
+    run: () => Promise<boolean>,
+  ): Promise<void> | 'cooldown' | 'full' {
+    const previous = this.remoteLookups.get(key)
+    if (typeof previous === 'number') {
+      if (Date.now() < previous) return 'cooldown'
+      this.remoteLookups.delete(key)
+    } else if (previous !== undefined) {
+      return previous
+    }
+    if (this.remoteLookups.size >= PRIORITY_LOOKUP_LIMIT) {
+      const completed = [...this.remoteLookups].find(([, value]) => typeof value === 'number')
+      if (completed === undefined) return 'full'
+      this.remoteLookups.delete(completed[0])
+    }
+    const generation = this.generation
+    const sync = Promise.resolve().then(async () => {
+      try {
+        const synced = await run()
+        if (synced && this.generation === generation) this.noteRemoteChange(hostId)
+        const refreshed = await this.lookup(sessionId)
+        if (refreshed !== null && refreshed.scope.source !== 'paseo' && this.remoteLookups.get(key) === sync) {
+          this.remoteLookups.delete(key)
+        }
+      } finally {
+        if (!this.disposed && this.remoteLookups.get(key) === sync) this.remoteLookups.set(key, Date.now() + PRIORITY_RETRY_MS)
+      }
+    })
+    this.remoteLookups.set(key, sync)
+    return sync
+  }
+
   async prepareRemote(sessionId: string): Promise<void> {
     const parsed = parseExternalSessionId(sessionId)
     const mirrors = this.mirrors
-    if (parsed?.hostId === undefined || mirrors === undefined || !externalEnabled(this.config)) return
+    if (this.disposed || parsed?.hostId === undefined || mirrors === undefined || !externalEnabled(this.config)) return
     const { hostId } = parsed
     if (mirrors.mirrorRoots(hostId) === undefined) return
     try {
       const entry = await this.lookup(sessionId)
       if (entry !== null && (entry.scope.source !== 'paseo' || entry.target?.harness === 'dsh')) return
       const nativeId = entry?.target?.nativeSessionId ?? parsed.nativeId
-      const key = `${hostId}\0${nativeId}`
-      const previous = this.remoteLookups.get(key)
-      if (typeof previous === 'number') {
-        if (Date.now() < previous) return
-        this.remoteLookups.delete(key)
-      } else if (previous !== undefined) {
-        await previous
-        return
-      }
-      if (this.remoteLookups.size >= PRIORITY_LOOKUP_LIMIT) {
-        const completed = [...this.remoteLookups].find(([, value]) => typeof value === 'number')
-        if (completed === undefined) return
-        this.remoteLookups.delete(completed[0])
-      }
-      const generation = this.generation
-      const sync = Promise.resolve().then(async () => {
-        try {
-          const synced = await mirrors.ensureSessionSynced(hostId, nativeId, AbortSignal.timeout(PRIORITY_SYNC_MS))
-          if (synced && this.generation === generation) this.noteRemoteChange(hostId)
-          const refreshed = await this.lookup(sessionId)
-          if (refreshed !== null && refreshed.scope.source !== 'paseo' && this.remoteLookups.get(key) === sync) {
-            this.remoteLookups.delete(key)
-          }
-        } finally {
-          if (this.remoteLookups.get(key) === sync) this.remoteLookups.set(key, Date.now() + PRIORITY_RETRY_MS)
-        }
-      })
-      this.remoteLookups.set(key, sync)
-      await sync
+      const lookup = this.acquireLookup(
+        hostId,
+        `${hostId}\0${nativeId}`,
+        sessionId,
+        () => mirrors.ensureSessionSynced(hostId, nativeId, AbortSignal.timeout(PRIORITY_SYNC_MS)),
+      )
+      if (typeof lookup !== 'string') await lookup
     } catch {
       return
     }
+  }
+
+  async prepareRemoteStatus(
+    sessionId: ExternalSessionId,
+    options?: { force?: boolean; waitMs?: number },
+  ): Promise<RemotePrepareResult> {
+    const parsed = parseExternalSessionId(sessionId)
+    const mirrors = this.mirrors
+    if (this.disposed || parsed?.hostId === undefined || mirrors === undefined || !externalEnabled(this.config)) {
+      return { status: 'metadata-only' }
+    }
+    const { hostId } = parsed
+    if (mirrors.mirrorRoots(hostId) === undefined) return { status: 'metadata-only' }
+    const entry = await this.lookup(sessionId)
+    const immediate = this.resolvePrepared(entry)
+    if (immediate !== null) return immediate
+    const nativeId = entry?.target?.nativeSessionId ?? parsed.nativeId
+    const key = `${hostId}\0${nativeId}`
+    if (options?.force === true && typeof this.remoteLookups.get(key) === 'number') this.remoteLookups.delete(key)
+    const missing = (): RemotePrepareResult =>
+      mirrors.hosts().find(host => host.hostId === hostId)?.status === 'offline'
+        ? { status: 'offline' }
+        : { status: 'metadata-only' }
+    const syncing = (): RemotePrepareResult => {
+      const transfer = mirrors.downloadProgress(hostId, nativeId)
+      return transfer === undefined ? { status: 'syncing' } : { status: 'syncing', ...transfer }
+    }
+    const lookup = this.acquireLookup(hostId, key, sessionId, () => mirrors.prioritizeSession(hostId, nativeId))
+    if (lookup === 'cooldown') return missing()
+    if (lookup === 'full') return syncing()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const settled = await Promise.race([
+      lookup.then(() => true, () => true),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => { resolve(false) }, options?.waitMs ?? PREPARE_WAIT_MS)
+        timer.unref()
+      }),
+    ]).finally(() => { clearTimeout(timer) })
+    if (!settled) return syncing()
+    return this.resolvePrepared(await this.lookup(sessionId)) ?? missing()
   }
 
   private async touch({ session, scope: { remote } }: IndexEntry): Promise<void> {

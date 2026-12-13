@@ -839,6 +839,8 @@ export const DICT_ES = {
   'external.fidelity.summaryCot': 'Resumen del razonamiento',
   'external.fidelity.summary': 'Solo resumen',
   'external.metadataNote': 'Esta sesión ofrece metadatos de solo lectura. El contenido de la conversación no está disponible.',
+  'external.syncingSession': 'Sincronizando el registro de conversación desde {host}…',
+  'external.sessionOffline': 'No se pudo cargar el registro de conversación: {host} está sin conexión.',
   'external.truncated': 'Contenido truncado',
   'settings.external.title': 'Fuentes externas',
   'settings.external.on': 'Activadas',

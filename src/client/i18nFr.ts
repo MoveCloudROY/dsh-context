@@ -839,6 +839,8 @@ export const DICT_FR = {
   'external.fidelity.summaryCot': 'Résumé du raisonnement',
   'external.fidelity.summary': 'Résumé seul',
   'external.metadataNote': 'Cette session fournit des métadonnées en lecture seule. Le contenu de la conversation est indisponible.',
+  'external.syncingSession': 'Synchronisation du journal de conversation depuis {host}…',
+  'external.sessionOffline': 'Impossible de charger le journal de conversation : {host} est hors ligne.',
   'external.truncated': 'Contenu tronqué',
   'settings.external.title': 'Sources externes',
   'settings.external.on': 'Activées',

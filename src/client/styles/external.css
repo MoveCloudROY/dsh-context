@@ -31,7 +31,7 @@
 .lc-ext-tabs { flex-wrap: wrap; }
 .lc-ext-scroll > .lc-root { height: auto; min-height: 100%; overflow: clip; }
 .lc-ext-metadata { margin: 10px; overflow-wrap: anywhere; }
-.lc-ext-metadata p { margin: 0 0 6px; }
+.lc-ext-metadata p, .lc-ext-metadata .lc-ext-sync-row { margin: 0 0 8px; }
 @container lc-ov (max-width: 460px) {
   .lc-ext-controls { align-items: flex-start; }
   .lc-ext-tabs { margin-left: 0; }

@@ -92,6 +92,15 @@ export interface RemoteHostSummary {
   totalFiles?: number
 }
 
+export interface RemotePrepareResult {
+  status: 'ready' | 'syncing' | 'offline' | 'metadata-only'
+  sessionId?: ExternalSessionId
+  fidelity?: SessionFidelity
+  cotFidelity?: CotFidelity
+  syncedBytes?: number
+  totalBytes?: number
+}
+
 export interface ExternalContentRequest {
   sessionId: ExternalSessionId
   seq?: number

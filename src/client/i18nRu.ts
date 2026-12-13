@@ -839,6 +839,8 @@ export const DICT_RU = {
   'external.fidelity.summaryCot': 'Краткое рассуждение',
   'external.fidelity.summary': 'Только резюме',
   'external.metadataNote': 'Метаданные сеанса доступны только для чтения. Содержимое беседы недоступно.',
+  'external.syncingSession': 'Синхронизация журнала диалога с {host}…',
+  'external.sessionOffline': 'Не удалось загрузить журнал диалога — {host} не в сети.',
   'external.truncated': 'Содержимое обрезано',
   'settings.external.title': 'Внешние источники',
   'settings.external.on': 'Включены',

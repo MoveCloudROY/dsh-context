@@ -32,4 +32,6 @@ export const VERSION_ROUTE = 'api/dsh-context/version'
 
 export const EXTERNAL_SOURCES_ROUTE = 'api/dsh-context/external/sources'
 
+export const EXTERNAL_PREPARE_ROUTE = 'api/dsh-context/external/prepare'
+
 export const CONTENT_ROUTE = 'api/dsh-context/content'

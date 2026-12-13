@@ -75,6 +75,9 @@ interface HostState {
   backoff: number
   running: SyncPass | null
   queued: SyncPass | null
+  urgent: Set<string>
+  urgentWaiters: Map<string, Set<(ok: boolean) => void>>
+  activeDownload?: { ids: ReadonlySet<string>; syncedBytes: number; totalBytes: number }
 }
 
 interface SyncProgress {
@@ -180,6 +183,7 @@ async function writeAtomically(path: string, signal: AbortSignal, write: (file: 
 
 async function download(
   file: FileHandle, transport: RemoteTransport, entry: RemoteFileEntry, offset: number, chunkBytes: number, signal: AbortSignal,
+  onChunk?: (syncedBytes: number, totalBytes: number) => void,
 ): Promise<number> {
   let size = entry.size
   while (true) {
@@ -196,6 +200,7 @@ async function download(
     }
     await file.writeFile(chunk.data)
     offset = end
+    onChunk?.(offset, size)
     if (chunk.eof) return size
   }
 }
@@ -251,7 +256,9 @@ async function selectTranscripts(
     if (priority.size > 0) await addCodex(priority, true)
   }
   return [...selected.values()]
-    .sort((a, b) => Number(b.priority) - Number(a.priority) || b.entry.mtimeMs - a.entry.mtimeMs)
+    .sort((a, b) => Number(b.priority) - Number(a.priority)
+      || Number(a.entry.relPath.endsWith('/transcript_full.jsonl')) - Number(b.entry.relPath.endsWith('/transcript_full.jsonl'))
+      || b.entry.mtimeMs - a.entry.mtimeMs)
     .map(({ entry }) => entry)
 }
 
@@ -290,7 +297,7 @@ export class RemoteMirrorManager {
   constructor(options: MirrorOptions = {}) {
     this.#base = resolve(options.rootDir ?? storagePathOf('remote-paseo'))
     this.#maxBytes = options.maxBytesPerHost ?? 512 * 1024 * 1024
-    this.#chunkBytes = options.chunkBytes ?? 256 * 1024
+    this.#chunkBytes = options.chunkBytes ?? 512 * 1024
     this.#transportFactory = options.transportFactory ?? createRemoteTransport
     this.#now = options.now ?? Date.now
     this.#onChange = options.onChange
@@ -311,11 +318,13 @@ export class RemoteMirrorManager {
         continue
       }
       host?.controller.abort()
+      if (host !== undefined) this.#failAllUrgent(host)
       this.#hosts.set(spec.id, this.#createHost(spec, host !== undefined))
     }
     for (const [id, host] of this.#hosts) {
       if (configured.has(id)) continue
       host.controller.abort()
+      this.#failAllUrgent(host)
       this.#hosts.delete(id)
     }
   }
@@ -344,6 +353,8 @@ export class RemoteMirrorManager {
       backoff: 0,
       running: null,
       queued: null,
+      urgent: new Set(),
+      urgentWaiters: new Map(),
     }
     host.loaded = this.#load(host, invalidate, this.#pending.get(spec.id)).catch(() => {})
     return host
@@ -452,6 +463,40 @@ export class RemoteMirrorManager {
     return this.syncHost(hostId, { force: true, prioritySessionIds: [nativeSessionId], ...(signal === undefined ? {} : { signal }) })
   }
 
+  prioritizeSession(hostId: string, nativeSessionId: string): Promise<boolean> {
+    const host = this.#hosts.get(hostId)
+    if (host === undefined || host.signal.aborted) return Promise.resolve(false)
+    host.urgent.add(nativeSessionId)
+    const promise = new Promise<boolean>((resolve) => {
+      const waiters = host.urgentWaiters.get(nativeSessionId) ?? new Set()
+      waiters.add(resolve)
+      host.urgentWaiters.set(nativeSessionId, waiters)
+    })
+    if (host.running === null) void this.syncHost(hostId, { force: true, prioritySessionIds: [nativeSessionId] })
+    else host.running.unbounded = true
+    return promise
+  }
+
+  downloadProgress(hostId: string, nativeSessionId: string): { syncedBytes: number; totalBytes: number } | undefined {
+    const active = this.#hosts.get(hostId)?.activeDownload
+    if (active === undefined || !active.ids.has(nativeSessionId)) return undefined
+    return { syncedBytes: active.syncedBytes, totalBytes: active.totalBytes }
+  }
+
+  #resolveUrgent(host: HostState, ids: Iterable<string>, ok: boolean): void {
+    for (const id of ids) {
+      host.urgent.delete(id)
+      const waiters = host.urgentWaiters.get(id)
+      if (waiters === undefined) continue
+      host.urgentWaiters.delete(id)
+      for (const finish of waiters) finish(ok)
+    }
+  }
+
+  #failAllUrgent(host: HostState): void {
+    this.#resolveUrgent(host, [...host.urgentWaiters.keys(), ...host.urgent], false)
+  }
+
   touch(hostId: string, relPath: string): void {
     const host = this.#hosts.get(hostId)
     if (host === undefined) return
@@ -466,6 +511,7 @@ export class RemoteMirrorManager {
 
   async dispose(): Promise<void> {
     this.#lifetime.abort()
+    for (const host of this.#hosts.values()) this.#failAllUrgent(host)
     await Promise.all([...this.#pending.values(), ...[...this.#hosts.values()].map(host => host.loaded)])
     this.#hosts.clear()
   }
@@ -480,6 +526,7 @@ export class RemoteMirrorManager {
     host.status = 'syncing'
     this.#setProgress(host, 'connecting')
     const progress: SyncProgress = { touched: new Set(), changed: false, dirty: false }
+    let completed = false
     try {
       const transport = this.#transportFactory(host.spec)
       try {
@@ -502,6 +549,7 @@ export class RemoteMirrorManager {
       this.#setProgress(host)
       host.retryAt = 0
       host.backoff = 0
+      completed = true
       return true
     } catch {
       if (!host.signal.aborted) await this.#checkpoint(host, progress, host.signal).catch(() => null)
@@ -514,6 +562,13 @@ export class RemoteMirrorManager {
       }
       return false
     } finally {
+      const queued = host.queued !== null && !host.queued.controller.signal.aborted ? host.queued : null
+      if (!host.signal.aborted && host.urgent.size > 0 && (completed || queued !== null)) {
+        const next = queued ?? this.#schedule(host, new Set(host.urgent))
+        next.unbounded = true
+      } else {
+        this.#failAllUrgent(host)
+      }
       if (progress.changed && !host.signal.aborted) this.#notify(host.spec.id, this.#onChange)
     }
   }
@@ -527,27 +582,75 @@ export class RemoteMirrorManager {
     }
   }
 
+  async #drainUrgent(
+    host: HostState,
+    transport: RemoteTransport,
+    progress: SyncProgress,
+    signal: AbortSignal,
+    cache: { entries?: readonly RemoteFileEntry[] },
+  ): Promise<void> {
+    while (host.urgent.size > 0) {
+      const ids = new Set(host.urgent)
+      host.urgent.clear()
+      const entries = cache.entries ??= await listFiles(transport, signal, TRANSCRIPT_PREFIXES)
+      const selected = new Map<string, RemoteFileEntry>()
+      for (const entry of entries) {
+        const path = entry.relPath
+        if (path.endsWith('/transcript_full.jsonl')) continue
+        if ((path.startsWith('claude/') || path.startsWith('antigravity/')) && matchesTranscript(path, ids)) {
+          selected.set(path, entry)
+        }
+      }
+      if (entries.some(entry => entry.relPath.startsWith('codex/'))) {
+        for (const entry of await listFiles(transport, signal, CODEX_PREFIXES, ids)) {
+          if (entry.relPath.startsWith('codex/')) selected.set(entry.relPath, entry)
+        }
+      }
+      const list = [...selected.values()].sort((a, b) => b.mtimeMs - a.mtimeMs)
+      let synced = 0
+      try {
+        for (const entry of list) {
+          this.#setProgress(host, 'transcripts', synced, list.length)
+          host.activeDownload = { ids, syncedBytes: 0, totalBytes: entry.size }
+          await this.#syncFile(host, transport, entry, progress, signal, (syncedBytes, totalBytes) => {
+            host.activeDownload = { ids, syncedBytes, totalBytes }
+          })
+          synced++
+          this.#setProgress(host, 'transcripts', synced, list.length)
+        }
+      } finally {
+        delete host.activeDownload
+      }
+      await this.#checkpoint(host, progress, signal)
+      if (progress.changed) this.#notify(host.spec.id, this.#onChange)
+      this.#resolveUrgent(host, ids, true)
+    }
+  }
+
   async #transfer(
     host: HostState, transport: RemoteTransport, priority: ReadonlySet<string>, progress: SyncProgress, signal: AbortSignal,
   ): Promise<void> {
     if (!(await this.#hostDirectory(host, true))) throw new Error('Unsafe remote mirror directory')
+    const cache: { entries?: readonly RemoteFileEntry[] } = {}
+    await this.#drainUrgent(host, transport, progress, signal, cache)
     this.#setProgress(host, 'listing')
     const paseoEntries = (await listFiles(transport, signal, PASEO_PREFIXES))
       .filter(entry => entry.relPath.startsWith('paseo/'))
       .sort((a, b) => Number(b.relPath.startsWith('paseo/projects/')) - Number(a.relPath.startsWith('paseo/projects/'))
         || b.mtimeMs - a.mtimeMs)
     this.#setProgress(host, 'metadata', 0, paseoEntries.length)
-    await this.#syncMetadata(host, transport, paseoEntries, progress, signal)
+    await this.#syncMetadata(host, transport, paseoEntries, progress, signal, cache)
     await this.#checkpoint(host, progress, signal)
     if (progress.changed) this.#notify(host.spec.id, this.#onProgress)
     if (!(await this.#hostDirectory(host, false))) throw new Error('Unsafe remote mirror directory')
     this.#setProgress(host, 'listing')
-    const transcriptEntries = await listFiles(transport, signal, TRANSCRIPT_PREFIXES)
+    const transcriptEntries = cache.entries ?? await listFiles(transport, signal, TRANSCRIPT_PREFIXES)
     const transcripts = await selectTranscripts(host, transport, transcriptEntries, priority, signal)
     this.#setProgress(host, 'transcripts', 0, transcripts.length)
     let lastProgress = -Infinity
     let syncedTranscripts = 0
     for (const entry of transcripts) {
+      await this.#drainUrgent(host, transport, progress, signal, cache)
       const updated = await this.#syncFile(host, transport, entry, progress, signal)
       syncedTranscripts++
       this.#setProgress(host, 'transcripts', syncedTranscripts, transcripts.length)
@@ -560,6 +663,7 @@ export class RemoteMirrorManager {
         }
       }
     }
+    await this.#drainUrgent(host, transport, progress, signal, cache)
     await this.#evict(host, progress, signal)
   }
 
@@ -569,6 +673,7 @@ export class RemoteMirrorManager {
     entries: readonly RemoteFileEntry[],
     progress: SyncProgress,
     signal: AbortSignal,
+    cache: { entries?: readonly RemoteFileEntry[] },
   ): Promise<void> {
     const pending: RemoteFileEntry[] = []
     let completed = 0
@@ -636,12 +741,14 @@ export class RemoteMirrorManager {
         this.#setProgress(host, 'metadata', completed, entries.length)
         await this.#checkpoint(host, progress, signal)
         this.#notify(host.spec.id, this.#onProgress)
+        await this.#drainUrgent(host, transport, progress, signal, cache)
       }
     } else {
       for (const entry of pending) fallback.push(entry)
     }
     let lastProgress = -Infinity
     for (const entry of fallback) {
+      await this.#drainUrgent(host, transport, progress, signal, cache)
       const updated = await this.#syncFile(host, transport, entry, progress, signal)
       completed++
       this.#setProgress(host, 'metadata', completed, entries.length)
@@ -684,7 +791,12 @@ export class RemoteMirrorManager {
   }
 
   async #syncFile(
-    host: HostState, transport: RemoteTransport, entry: RemoteFileEntry, progress: SyncProgress, signal: AbortSignal,
+    host: HostState,
+    transport: RemoteTransport,
+    entry: RemoteFileEntry,
+    progress: SyncProgress,
+    signal: AbortSignal,
+    onChunk?: (syncedBytes: number, totalBytes: number) => void,
   ): Promise<boolean> {
     signal.throwIfAborted()
     const { relPath, size, ino, mtimeMs, absPath } = entry
@@ -701,7 +813,7 @@ export class RemoteMirrorManager {
     }
     let syncedBytes = size
     await writeAtomically(target.path, signal, async (file) => {
-      syncedBytes = await download(file, transport, entry, offset, this.#chunkBytes, signal)
+      syncedBytes = await download(file, transport, entry, offset, this.#chunkBytes, signal, onChunk)
     }, offset > 0)
     host.manifest.files[relPath] = { relPath, absPath, ino, mtimeMs, size: syncedBytes, syncedBytes, lastAccessedAt: this.#now() }
     progress.changed = progress.dirty = true

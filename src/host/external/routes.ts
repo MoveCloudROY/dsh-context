@@ -7,6 +7,7 @@ import { asRecord } from '../record'
 import type { ExternalRegistry } from './registry'
 
 export const EXTERNAL_SOURCES_ROUTE = '/api/dsh-context/external/sources'
+export const EXTERNAL_PREPARE_ROUTE = '/api/dsh-context/external/prepare'
 export const CONTENT_ROUTE = '/api/dsh-context/content'
 
 function contentRequestOf(body: unknown): ExternalContentRequest | null {
@@ -38,6 +39,21 @@ export function watchExternalRoutes(
       const syncHost = read.ok ? asRecord(read.body)?.syncHost : undefined
       refreshRemotes?.(isSelectableRemoteHostId(syncHost) ? syncHost : undefined)
       return reply({ ok: true, value: registry.sources(config) })
+    },
+  })
+  mountPostRoute({
+    ctx,
+    deps: ['connection'],
+    path: EXTERNAL_PREPARE_ROUTE,
+    label: 'dsh-context: external prepare route',
+    handler: () => async (request) => {
+      const read = await readBody(request)
+      if (!read.ok) return read.response
+      const record = asRecord(read.body)
+      if (!isExternalSessionId(record?.sessionId)) return failure('dsh-context/bad-request', 'invalid external prepare request')
+      refreshRemotes?.()
+      const value = await registry.prepareRemoteStatus(record.sessionId, { force: record.force === true })
+      return reply({ ok: true, value })
     },
   })
   mountPostRoute({

@@ -394,13 +394,20 @@ describe('Paseo relay transport', () => {
       .filter(line => line !== '' && line !== '.')
       .join('')
     expect(JSON.parse(gunzipSync(Buffer.from(requestPayload, 'base64')).toString())).toEqual([
-      'chunk', [deep.relPath, deep.absPath, 0, relayBytes], expect.stringMatching(/^[a-f0-9]{16}$/u),
+      'chunk', [deep.relPath, deep.absPath, 0, 512 * 1024, 56 * 1024], expect.stringMatching(/^[a-f0-9]{16}$/u),
     ])
     expect(await relay.readChunk(sample, 0, 16)).toBeNull()
     expect(await relay.listFiles()).toEqual([])
     expect(relayActions(runner).filter(action => action === 'terminal create')).toHaveLength(1)
     expect(relayActions(runner).filter(action => action === 'terminal kill')).toHaveLength(0)
     await relay.dispose?.()
+
+    const badChunk = relayRunner({
+      capture: nonce => result(shellFrame(nonce, chunk(10, empty))),
+    })
+    const relayBad = createPaseoRelayTransport(relayEndpoint, badChunk)
+    expect(await relayBad.readChunk(sample, 0, 10)).toBeNull()
+    await relayBad.dispose?.()
   })
 
   it('parses CLI JSON even when desktop launcher logs precede stdout', () => {
@@ -775,7 +782,8 @@ describe('remote transport routing and commands', () => {
 
       const moreNames = Array.from({ length: 200 }, (_, index) => 'other-' + 'a'.repeat(100) + String(index).padStart(3, '0') + '.json')
       await Promise.all(moreNames.map(name => writeFile(join(folder, '.paseo/agents/group', name), '')))
-      const binary = randomBytes(relayBytes + 1)
+      const wireLimit = 56 * 1024
+      const binary = randomBytes(wireLimit + 1)
       await writeFile(absolute, binary)
 
       let screen = ''
@@ -798,8 +806,8 @@ describe('remote transport routing and commands', () => {
           return Promise.resolve(result())
         }
         if (args[3] === 'capture') {
-          const lines = screen.split('\n').flatMap(line => line.match(/.{1,48}/gu) ?? [''])
-          return Promise.resolve(result(lines.slice(-1000).map(line => line.padEnd(48)).join('\r\n')))
+          const lines = screen.split('\n').flatMap(line => line.match(/.{1,80}/gu) ?? [''])
+          return Promise.resolve(result(lines.slice(-1024).map(line => line.padEnd(80)).join('\r\n')))
         }
         if (args[3] === 'kill') {
           child?.stdin?.end()
@@ -811,9 +819,19 @@ describe('remote transport routing and commands', () => {
       })
       const relay = createPaseoRelayTransport(relayEndpoint, terminal)
       try {
-        expect(await relay.readChunk({ relPath, absPath: absolute }, 0, relayBytes + 1)).toEqual({
-          data: binary.subarray(0, relayBytes), size: relayBytes + 1, eof: false,
-        })
+        const binaryChunk = await relay.readChunk({ relPath, absPath: absolute }, 0, wireLimit + 1)
+        expect(binaryChunk).not.toBeNull()
+        expect(binaryChunk?.size).toBe(wireLimit + 1)
+        expect(binaryChunk?.eof).toBe(false)
+        expect(binaryChunk!.data.length).toBeGreaterThan(0)
+        expect(binaryChunk!.data.length).toBeLessThanOrEqual(wireLimit)
+        expect(binaryChunk!.data.equals(binary.subarray(0, binaryChunk!.data.length))).toBe(true)
+
+        const repeated = Buffer.from('{"type":"event","text":"compressible-jsonl"}\n'.repeat(3000))
+        await writeFile(absolute, repeated)
+        const textChunk = await relay.readChunk({ relPath, absPath: absolute }, 0, repeated.length)
+        expect(textChunk).toEqual({ data: repeated, size: repeated.length, eof: true })
+
         expect(await relay.readChunk({ relPath: 'paseo/agents/group/missing.json', absPath: join(folder, '.paseo/agents/group/missing.json') }, 0, 8)).toBeNull()
         expect((await relay.listFiles())?.map(entry => entry.relPath)).toEqual([
           lateCodex, codexRel, relPath, ...moreNames.map(name => 'paseo/agents/group/' + name),

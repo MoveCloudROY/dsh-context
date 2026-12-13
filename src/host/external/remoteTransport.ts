@@ -22,7 +22,8 @@ import type {
 export const ALLOWED_MAX_FILE_BYTES = 64 * 1024 * 1024
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024
 const SSH_LIST_BYTES = 1024 * 1024
-const RELAY_BYTES = 32 * 1024
+const RELAY_BYTES = 512 * 1024
+const RELAY_WIRE_BYTES = 56 * 1024
 const RELAY_LIST_BYTES = 256 * 1024
 const RELAY_BATCH_BYTES = 96 * 1024
 const MAX_BATCH_FILES = 64
@@ -289,7 +290,7 @@ def listing(cursor, limit, identify, prefixes=None):
                 os.close(directory)
     return b'{"more":false,"files":[' + b",".join(rows) + b"]}"
 
-def chunk(rel, absolute, offset, count):
+def chunk(rel, absolute, offset, count, wire_limit=None):
     if not allowed(rel):
         raise ValueError("File is outside the allowed paths")
     for logical, physical, _ in roots:
@@ -305,7 +306,14 @@ def chunk(rel, absolute, offset, count):
         data = file.read(length)
         if len(data) != length:
             raise ValueError("File was truncated during the read")
-    return struct.pack(">Q", info.st_size) + gzip.compress(data, compresslevel=1)
+    level = 6 if wire_limit else 1
+    compressed = gzip.compress(data, compresslevel=level)
+    while wire_limit and len(compressed) > wire_limit and length > 1:
+        next_len = max(1, (length * wire_limit) // (len(compressed) + 1))
+        length = next_len if next_len < length else length // 2
+        data = data[:length]
+        compressed = gzip.compress(data, compresslevel=level)
+    return struct.pack(">Q", info.st_size) + compressed
 
 def probe():
     info = {"homeDir": home, "hostname": socket.gethostname()}
@@ -513,19 +521,24 @@ async function listFiles(
 
 async function readChunk(
   read: RemoteRead, limit: number, entry: Pick<RemoteFileEntry, 'relPath' | 'absPath'>,
-  offset: number, maxBytes: number, signal: AbortSignal | undefined,
+  offset: number, maxBytes: number, signal: AbortSignal | undefined, wireLimit?: number,
 ): Promise<RemoteChunkResult | null> {
   const { relPath, absPath } = entry
   if (!isAllowedRemoteRelPath(relPath) || !matchesAbsolutePath(relPath, absPath)) return null
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(maxBytes)) return null
   if (maxBytes < 1 || maxBytes > MAX_CHUNK_BYTES) return null
   const count = Math.min(maxBytes, limit)
-  const frame = await read('chunk', [relPath, absPath, offset, count], signal)
+  const args: RemoteArgs = wireLimit === undefined
+    ? [relPath, absPath, offset, count]
+    : [relPath, absPath, offset, count, wireLimit]
+  const frame = await read('chunk', args, signal)
   if (frame === null || frame.length < 8) return null
   const size = Number(frame.readBigUInt64BE())
   if (size > ALLOWED_MAX_FILE_BYTES) return null
   const data = inflate(frame.subarray(8), count)
-  if (data === null || data.length !== Math.min(count, Math.max(0, size - offset))) return null
+  const expected = Math.min(count, Math.max(0, size - offset))
+  if (data === null) return null
+  if (wireLimit === undefined ? data.length !== expected : data.length > expected || (expected > 0 && data.length === 0)) return null
   return { data, size, eof: offset + data.length >= size }
 }
 
@@ -729,7 +742,7 @@ export function createPaseoRelayTransport(
       return task
     },
     listFiles: (filter, signal) => listFiles(read, RELAY_LIST_BYTES, filter?.sessionIds, filter?.prefixes, signal),
-    readChunk: (entry, offset, maxBytes, signal) => readChunk(read, RELAY_BYTES, entry, offset, maxBytes, signal),
+    readChunk: (entry, offset, maxBytes, signal) => readChunk(read, RELAY_BYTES, entry, offset, maxBytes, signal, RELAY_WIRE_BYTES),
     readBatch: (entries, signal) => readBatch(read, RELAY_BATCH_BYTES, entries, signal),
     async dispose() {
       lifetime.abort()
