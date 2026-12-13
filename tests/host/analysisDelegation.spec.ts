@@ -717,4 +717,134 @@ describe('analyzeDelegation', () => {
     ])
     assertJson(result)
   })
+
+  it('tracks direct codex exec background tasks, codex exec resume review loops, claude -p, and command-substituted paseo runs', () => {
+    const codexA = '01a26bda-c3ae-7241-b550-98af7ca2b876'
+    const codexB = '01a26bda-b3ff-7793-b7fc-17f20924cccb'
+    const claudeA = '11111111-2222-3333-4444-555555555555'
+    const result = analyzeDelegation(trace(
+      call(10, 'bg-a', 'bash', {
+        command: 'codex exec -m gpt-6.2-sol -o /tmp/phase1_a.md "Implement phase 1A"',
+        description: 'Phase 1A Codex',
+      }),
+      call(10, 'bg-b', 'bash', {
+        command: 'codex exec -m gpt-6.2-sol "Implement phase 1B"',
+      }),
+      reply(11, 'bg-a', 'Tool is running as a background task with task id: conv/task-1\nstarted background job antigravity:1:0'),
+      reply(11, 'bg-b', 'Tool is running as a background task with task id: conv/task-2\nstarted background job antigravity:1:1'),
+      event('developer/message', 40, {
+        message: {
+          content: text(`<SYSTEM_MESSAGE>\nTask id "conv/task-1" finished with result:\nCommand exited with code 0.\nmodel: gpt-6.2-sol\nsession id: ${codexA}\nImplemented A.\ntokens used\n120,000\n</SYSTEM_MESSAGE>`),
+        },
+      }),
+      event('developer/message', 45, {
+        message: {
+          content: text(`<SYSTEM_MESSAGE>\nTask id "conv/task-2" finished with result:\nCommand exited with code 1.\nsession id: ${codexB}\nERROR: quota reached\n</SYSTEM_MESSAGE>`),
+        },
+      }),
+      event('assistant/message', 50, { message: { content: text('审查完成，发现 1 项问题需要修复') } }),
+      call(55, 'fix-a', 'bash', { command: `codex exec resume ${codexA} "请修复 1 项审查问题"` }),
+      reply(56, 'fix-a', 'Tool is running as a background task with task id: conv/task-3\nstarted background job antigravity:5:0'),
+      event('developer/message', 70, {
+        message: {
+          content: text(`<SYSTEM_MESSAGE>\nTask id "conv/task-3" finished with result:\nCommand exited with code 0.\nsession id: ${codexA}\nFixed.\ntokens used\n15,000\n</SYSTEM_MESSAGE>`),
+        },
+      }),
+      event('assistant/message', 75, { message: { content: text('复核通过') } }),
+      call(80, 'sync-claude', 'bash', { command: 'claude -p --output-format json "Check docs"' }),
+      reply(90, 'sync-claude', JSON.stringify({ session_id: claudeA, result: 'Docs verified' })),
+      event('assistant/message', 92, { message: { content: text('Review found typo') } }),
+      call(95, 'fix-claude', 'bash', { command: `claude -p --resume ${claudeA} "Fix typo"` }),
+      reply(105, 'fix-claude', 'Fixed typo.\n[exit code: 0]'),
+      call(106, 'fix-codex-sync', 'bash', { command: `codex exec resume ${codexA} "Fix remaining warning"` }),
+      reply(108, 'fix-codex-sync', 'Fixed.\ntokens used\n5,000\n[exit code: 0]'),
+      call(109, 'codex-no-id', 'bash', { command: 'codex exec "No session id output"' }),
+      reply(109, 'codex-no-id', 'plain output'),
+      call(110, 'sub-paseo', 'bash', { command: 'ID=$(paseo run --no-wait --json --title "Sub Worker" --prompt-file plan.md)' }),
+      reply(112, 'sub-paseo', '{"agentId":"sub-paseo-1","status":"running"}'),
+      call(113, 'paseo-bg-fix', 'bash', { command: 'paseo send sub-paseo-1 "Fix bg issue"' }),
+      reply(114, 'paseo-bg-fix', 'Tool is running as a background task with task id: conv/task-paseo\nstarted background job antigravity:9:0'),
+      event('developer/message', 115, { content: text('Unrelated developer note') }),
+      event('developer/message', 116, { message: { content: text('Task id "conv/task-missing" finished with result:\nOK') } }),
+      event('developer/message', 117, { message: { content: text('<SYSTEM_MESSAGE>\nTask id "conv/task-paseo" finished with result:\n{"agentId":"sub-paseo-1","status":"completed"}\n</SYSTEM_MESSAGE>') } }),
+      call(118, 'empty-bg-fix', 'bash', { command: `codex exec resume ${codexA} "Fix again"` }),
+      reply(119, 'empty-bg-fix', 'Tool is running as a background task with task id: conv/task-4\nstarted background job antigravity:10:0'),
+      event('developer/message', 120, { message: { content: text('Task id "conv/task-4" finished with result:\nCommand exited with code 0.\nDone') } }),
+    ), { hostId: 'citrus' })
+    expect(result.branchCount).toBe(5)
+    expect(result.peakConcurrency).toBe(2)
+    expect(result.branches).toMatchObject([
+      {
+        source: 'codex',
+        harness: 'codex',
+        childId: `ext:codex@citrus:${codexA}`,
+        label: 'Phase 1A Codex',
+        status: 'completed',
+        durationMs: 30,
+        childTokens: 120000,
+      },
+      {
+        source: 'codex',
+        harness: 'codex',
+        childId: `ext:codex@citrus:${codexB}`,
+        status: 'failed',
+        durationMs: 35,
+      },
+      {
+        source: 'claude',
+        harness: 'claude',
+        childId: `ext:claude@citrus:${claudeA}`,
+        status: 'completed',
+        durationMs: 10,
+      },
+      {
+        source: 'codex',
+        harness: 'codex',
+        status: 'completed',
+      },
+      {
+        source: 'paseo',
+        childId: 'ext:paseo@citrus:sub-paseo-1',
+        label: 'Sub Worker',
+        status: 'pending',
+      },
+    ])
+    expect(result.reviewLoops).toMatchObject([
+      { childId: `ext:codex@citrus:${codexA}`, fixMs: 15, recheckSeq: 10 },
+      { childId: `ext:codex@citrus:${codexA}`, fixMs: 2 },
+      { childId: `ext:claude@citrus:${claudeA}`, fixMs: 10 },
+    ])
+    assertJson(result)
+  })
+
+  it('classifies CLI catalogs accurately, avoids failed-launch double counting, guards sync fixes, and handles chained codex calls', () => {
+    const failedCodex = '01a26bda-c3ae-7241-b550-98af7ca2b876'
+    const chainA = '01a26bbb-065a-7231-a883-41d648fec76b'
+    const orphanCodex = '01a26ccc-065a-7231-a883-41d648fec76b'
+    const result = analyzeDelegation(trace(
+      call(10, 'fail-sync', 'bash', { command: 'codex exec "Failing run"' }),
+      reply(20, 'fail-sync', `session id: ${failedCodex}\nERROR: quota\n[exit code: 1]`, true),
+      event('subagent/catalog', 20, { childId: `ext:codex:${failedCodex}`, childCreatedAt: 10, dispatchedAt: 10, mode: 'external', origin: 'cli', label: 'Failing run' }),
+      event('subagent/catalog', 25, { childId: `ext:codex:${orphanCodex}`, childCreatedAt: 25, dispatchedAt: 25, mode: 'external', origin: 'cli', label: 'Orphan CLI' }),
+      call(30, 'chain-codex', 'bash', { command: 'codex exec "First" && codex exec "Second"' }),
+      reply(40, 'chain-codex', `session id: ${chainA}\nDone\n[exit code: 0]`),
+      event('assistant/message', 45, { message: { content: text('准备去验证这个问题') } }),
+      event('assistant/message', 46, { message: { content: text('已复核，发现 1 个问题') } }),
+      call(50, 'sync-fix-table', 'bash', { command: `codex exec resume ${chainA} "Fix issue"` }),
+      reply(60, 'sync-fix-table', 'tests  completed\nAll good\n[exit code: 0]'),
+      call(70, 'bg-chain', 'bash', { command: 'codex exec "BG 1" && codex exec "BG 2"' }),
+      reply(71, 'bg-chain', 'Tool is running as a background task with task id: conv/task-bg-chain\nstarted background job antigravity:7:0'),
+      event('developer/message', 80, { message: { content: text(`Task id "conv/task-bg-chain" finished with result:\nCommand exited with code 0.\nsession id: ${orphanCodex}\nDone`) } }),
+    ))
+    expect(result.branches.filter(branch => branch.childId === `ext:codex:${failedCodex}`)).toMatchObject([
+      { source: 'codex', harness: 'codex', status: 'failed', childId: `ext:codex:${failedCodex}` },
+    ])
+    expect(result.branches.find(branch => branch.childId === `ext:codex:${orphanCodex}`)).toMatchObject({
+      source: 'codex',
+      harness: 'codex',
+      status: 'completed',
+    })
+    expect(result.reviewLoops).toMatchObject([{ childId: `ext:codex:${chainA}`, reviewSeq: 7, fixMs: 10 }])
+    assertJson(result)
+  })
 })

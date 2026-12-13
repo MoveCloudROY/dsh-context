@@ -4,6 +4,13 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { asPlainObject, stringOf } from '../../shared/decode'
 import { type ExternalContentBlock, type ExternalContentResponse, type ExternalSessionId, isExternalSessionId } from '../../shared/external'
+import {
+  antigravityTaskFinishOf,
+  antigravityTaskStartOf,
+  cliSubagentCatalogsOf,
+  cliSubagentTasksOf,
+  type PendingCliSubagent,
+} from '../cliSubagents'
 import type { CanonicalEvent, DiscoveredExternalSession, ExternalContentQuery, HarnessAdapter } from './types'
 
 const SOURCE = 'antigravity'
@@ -34,6 +41,7 @@ interface Entry {
 interface PlannerStep {
   row: Row
   step: number
+  startedAt: number
   calls: readonly (Call | null)[]
   remaining: number
   end: number
@@ -160,11 +168,25 @@ function callsOf(data: RecordValue): readonly unknown[] {
   return Array.isArray(data.tool_calls) ? data.tool_calls : []
 }
 
+function unescapeTruncatedJsonString(value: string): string {
+  return value.replace(/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/gu, (_match, hex: string | undefined, code: string) => {
+    if (hex !== undefined) return String.fromCharCode(Number.parseInt(hex, 16))
+    switch (code) {
+      case 'n': return '\n'
+      case 'r': return '\r'
+      case 't': return '\t'
+      case 'b': return '\b'
+      case 'f': return '\f'
+      default: return code
+    }
+  })
+}
+
 function argumentOf(value: unknown): unknown {
   if (typeof value !== 'string') return value
   const parsed = parseJson(value)
   if (parsed !== undefined) return parsed
-  return value.startsWith('"') ? value.slice(1) : value
+  return value.startsWith('"') ? unescapeTruncatedJsonString(value.slice(1)) : value
 }
 
 function toolArgsOf(raw: RecordValue): RecordValue {
@@ -247,6 +269,8 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
   let lastTime: number | undefined
   let model: string | undefined
   let planner: PlannerStep | undefined
+  const bgTasks = new Map<string, PendingCliSubagent[]>()
+  const emittedCatalog = new Set<string>()
   function endStep(active: PlannerStep): Entry {
     return { row: active.row, event: { seq: seq++, timestamp: active.end, type: 'step/end', data: { turn, step: active.step } } }
   }
@@ -277,7 +301,7 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
         return raw === null ? null : toolOf(raw, line, index)
       })
       const validCalls = calls.filter(call => call !== null)
-      planner = { row, step, calls, remaining: validCalls.length, end: timestamp }
+      planner = { row, step, startedAt: timestamp, calls, remaining: validCalls.length, end: timestamp }
       const usage = usageOf(data)
       yield entry('assistant/message', {
         turn,
@@ -329,8 +353,23 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
             const childId = nativeId === undefined ? undefined : sessionIdOf(nativeId)
             if (childId === undefined || seen.has(childId)) continue
             seen.add(childId)
+            emittedCatalog.add(childId)
             const name = stringOf(record?.name) ?? label
             yield entry('subagent/catalog', { version: 3, childId, childCreatedAt: time, mode: 'external', label: name, name }, undefined, time)
+          }
+        } else {
+          const cliTasks = cliSubagentTasksOf(call.name, call.arguments, planner.startedAt)
+          if (cliTasks.length > 0) {
+            if (data.status === 'RUNNING') {
+              const taskId = antigravityTaskStartOf(text)
+              if (taskId !== undefined) bgTasks.set(taskId, cliTasks)
+            } else {
+              for (const catalog of cliSubagentCatalogsOf(cliTasks, text)) {
+                if (emittedCatalog.has(catalog.childId)) continue
+                emittedCatalog.add(catalog.childId)
+                yield entry('subagent/catalog', { ...catalog }, undefined, time)
+              }
+            }
           }
         }
         if (--planner.remaining === 0) {
@@ -350,6 +389,18 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
       yield entry('user/message', { id, role: 'user', source: { kind: 'user' }, content: textBlocksOf(data, false) }, { id })
     } else if (data.type === 'SYSTEM_MESSAGE' || data.type === 'GENERIC') {
       yield entry('developer/message', { turn, step, message: { id, role: 'developer', source: { kind: SOURCE }, content: textBlocksOf(data, false) } }, { id })
+      if (data.type === 'SYSTEM_MESSAGE' && bgTasks.size > 0 && typeof data.content === 'string') {
+        const finished = antigravityTaskFinishOf(data.content)
+        const tasks = finished === undefined ? undefined : bgTasks.get(finished.taskId)
+        if (finished !== undefined && tasks !== undefined) {
+          bgTasks.delete(finished.taskId)
+          for (const catalog of cliSubagentCatalogsOf(tasks, finished.body)) {
+            if (emittedCatalog.has(catalog.childId)) continue
+            emittedCatalog.add(catalog.childId)
+            yield entry('subagent/catalog', { ...catalog }, undefined, timestamp)
+          }
+        }
+      }
     }
   }
   if (planner !== undefined) yield endStep(planner)
@@ -415,7 +466,7 @@ async function contentOf(path: string, { row, event, content }: Entry, maxChars:
 export function createAntigravityAdapter(): HarnessAdapter {
   return {
     harness: SOURCE,
-    version: 2,
+    version: 3,
     async discover(config) {
       const sessions: DiscoveredExternalSession[] = []
       try {

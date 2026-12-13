@@ -113,7 +113,7 @@ describe('Claude Code adapter', () => {
     }
 
     const sessions = await adapter.discover({ root })
-    expect(adapter).toMatchObject({ harness: 'claude', version: 2 })
+    expect(adapter).toMatchObject({ harness: 'claude', version: 3 })
     expect(sessions).toHaveLength(2)
     expect(sessions).toEqual(expect.arrayContaining([
       {
@@ -610,5 +610,33 @@ describe('Claude Code adapter', () => {
     vi.mocked(fs.open).mockResolvedValueOnce(exchanged)
     expect(await adapter.readEvents(found)).toBeNull()
     expect(exchanged.fd).toBe(-1)
+  })
+
+  test('catalogs direct codex exec subagents invoked through Bash without duplicating resumes', async () => {
+    const childUuid = '01a26bda-c3ae-7241-b550-98af7ca2b876'
+    await transcript(parent, [
+      message('assistant', 1, 'a-1', [
+        { type: 'tool_use', id: 'c-1', name: 'Bash', input: { command: 'codex exec -m gpt-6.2-sol "Audit module"', description: 'Audit via Codex' } },
+      ], { id: 'msg-1', model: 'claude-sonnet-4-6' }),
+      message('user', 2, 'u-1', [
+        { type: 'tool_result', tool_use_id: 'c-1', content: `model: gpt-6.2-sol\nsession id: ${childUuid}\nDone` },
+      ]),
+      message('assistant', 3, 'a-2', [
+        { type: 'tool_use', id: 'c-2', name: 'Bash', input: { command: `codex exec resume ${childUuid} "Fix warning"` } },
+      ], { id: 'msg-2', model: 'claude-sonnet-4-6' }),
+      message('user', 4, 'u-2', [
+        { type: 'tool_result', tool_use_id: 'c-2', content: `session id: ${childUuid}\nFixed` },
+      ]),
+    ])
+    const log = await adapter.readEvents(await session())
+    expect(log?.events.filter(event => event.type === 'subagent/catalog')).toMatchObject([{
+      data: {
+        childId: `ext:codex:${childUuid}`,
+        mode: 'external',
+        label: 'Audit via Codex',
+        provider: 'codex',
+        model: 'gpt-6.2-sol',
+      },
+    }])
   })
 })

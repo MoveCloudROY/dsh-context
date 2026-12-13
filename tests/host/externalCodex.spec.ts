@@ -116,7 +116,7 @@ test('discovers only live and archived rollout files and selects the newest copy
   await write('archived_sessions/AUTH-backup.jsonl', meta({ id: 'auth-backup' }))
   await write('archived_sessions/archive.txt', meta({ id: 'wrong-extension' }))
   await write('auth.json', meta({ id: 'auth-root' }))
-  expect(adapter).toMatchObject({ harness: 'codex', version: 1 })
+  expect(adapter).toMatchObject({ harness: 'codex', version: 2 })
   expect(await adapter.discover({ root: ` ${root} ` })).toEqual(expect.arrayContaining([
     { ref: archive, meta: {
       id: `ext:codex:${NATIVE_ID}`, createdAt: START, updatedAt: START + 20,
@@ -515,4 +515,25 @@ test('handles malformed fields beside valid messages and tools', async () => {
   expect(image.data).toMatchObject({ content: [{ type: 'image' }] })
   expect(await adapter.readContent(session, { seq: image.seq, maxChars: 100 })).toBeNull()
   expect(eventOf(events, 'tool/result').data).toMatchObject({ message: { isError: true } })
+})
+
+test('catalogs direct codex exec and claude -p subagents invoked from Codex shell calls', async () => {
+  const codexChild = '01a26bbb-065a-7231-a883-41d648fec76b'
+  const claudeChild = '11111111-2222-3333-4444-555555555555'
+  await write(ROLLOUT,
+    meta({ id: NATIVE_ID }),
+    item('function_call', { call_id: 'c1', name: 'exec_command', arguments: JSON.stringify({ cmd: 'codex exec -o /tmp/worker.md "Run check"' }) }),
+    item('function_call_output', { call_id: 'c1', output: `session id: ${codexChild}\nDone` }),
+    item('message', { role: 'user', content: 'next' }),
+    item('function_call', { call_id: 'c2', name: 'exec_command', arguments: JSON.stringify({ cmd: 'claude -p --output-format json "Summarize"' }) }),
+    item('message', { role: 'user', content: 'flush assistant' }),
+    item('function_call_output', { call_id: 'c2', output: [{ type: 'input_image' }, { type: 'input_text', text: JSON.stringify({ session_id: claudeChild, result: 'ok' }) }] }),
+    item('function_call', { call_id: 'c3', name: 'exec_command', arguments: JSON.stringify({ cmd: `codex exec resume ${codexChild} "Follow up"` }) }),
+    item('function_call_output', { call_id: 'c3', output: `session id: ${codexChild}\nDone` }),
+  )
+  const events = await read(await discover())
+  expect(events.filter(entry => entry.type === 'subagent/catalog').map(entry => entry.data)).toMatchObject([
+    { childId: `ext:codex:${codexChild}`, mode: 'external', label: 'worker', provider: 'codex' },
+    { childId: `ext:claude:${claudeChild}`, mode: 'external', label: 'Summarize', provider: 'claude' },
+  ])
 })

@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { unrecordedOf } from '../../shared/categories'
+import { stringOf } from '../../shared/decode'
+import { isExternalSessionId } from '../../shared/external'
 import { applyActivity, type ActivityState } from '../activity'
 import type { ColdReadGate } from '../coldRead'
 import type { FoldBounds } from '../config'
@@ -22,12 +24,14 @@ import { NODE_FILE_IO, storagePathOf } from '../storage'
 import { nativeEventOf } from './events'
 import type { HarnessDiscovery } from './registry'
 import { adapterSession, hostFieldsOf, scopeCatalog } from './remoteScope'
+import type { DiscoveredCatalogEdge } from './topology'
 import type { DiscoveredExternalSession } from './types'
 
 const SHARDS = 64
 const YIELD_EVENTS = 2_000
 const SHARD_READERS = 8
-const FOLD_VERSION = 2
+const FOLD_VERSION = 3
+const CATALOG_EDGE_LIMIT = 256
 
 interface CacheRecord {
   key: string
@@ -81,6 +85,52 @@ function baseSession({ session, adapter }: Candidate, signature: string, saved?:
   }
 }
 
+interface StoredCatalogEdge {
+  childId: string
+  dispatchedAt?: number
+  label?: string
+  provider?: string
+  model?: string
+}
+
+function storedCatalogEdgeOf(value: unknown): StoredCatalogEdge | undefined {
+  const rec = asRecord(value)
+  const childId = stringOf(rec?.childId)
+  if (childId === undefined || !isExternalSessionId(childId)) return undefined
+  const rawDispatched = rec?.dispatchedAt ?? rec?.childCreatedAt
+  const dispatchedAt = typeof rawDispatched === 'number' && Number.isFinite(rawDispatched) ? rawDispatched : undefined
+  const label = stringOf(rec?.label) ?? stringOf(rec?.name)
+  const provider = stringOf(rec?.provider)
+  const model = stringOf(rec?.model)
+  return {
+    childId,
+    ...(dispatchedAt === undefined ? {} : { dispatchedAt }),
+    ...(label === undefined ? {} : { label }),
+    ...(provider === undefined ? {} : { provider }),
+    ...(model === undefined ? {} : { model }),
+  }
+}
+
+function storedCatalogOf(value: unknown): StoredCatalogEdge[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: StoredCatalogEdge[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    const edge = storedCatalogEdgeOf(item)
+    if (edge === undefined || seen.has(edge.childId)) continue
+    seen.add(edge.childId)
+    out.push(edge)
+    if (out.length >= CATALOG_EDGE_LIMIT) break
+  }
+  return out.length === 0 ? undefined : out
+}
+
+function catalogEdgesOf(parentId: string, materialization: SessionMaterialization | undefined): DiscoveredCatalogEdge[] {
+  const stored = storedCatalogOf(materialization?.values.subagentCatalog)
+  if (stored === undefined) return []
+  return stored.map(edge => ({ parentId, ...edge }))
+}
+
 function parseExternalMaterialization(value: unknown): SessionMaterialization | undefined {
   const row = asRecord(value)
   const values = asRecord(row?.values)
@@ -91,6 +141,10 @@ function parseExternalMaterialization(value: unknown): SessionMaterialization | 
   const categories = unrecordedOf(unrecorded)
   if (materialization !== undefined && categories !== undefined) {
     materialization.values.contextTimeline = { ...asRecord(materialization.values.contextTimeline), unrecorded: categories }
+  }
+  const catalog = storedCatalogOf(values?.subagentCatalog)
+  if (materialization !== undefined && catalog !== undefined) {
+    materialization.values.subagentCatalog = catalog
   }
   return materialization
 }
@@ -109,6 +163,8 @@ async function fold(
   let timeline = createTimelineState()
   let activity: ActivityState = { days: {} }
   let lastSeq = -1
+  const catalog: StoredCatalogEdge[] = []
+  const seenCatalog = new Set<string>()
   for (const [index, canonical] of log.events.entries()) {
     if (index > 0 && index % YIELD_EVENTS === 0) {
       await new Promise(resolve => setTimeout(resolve, 0))
@@ -117,6 +173,13 @@ async function fold(
     const event = nativeEventOf(scopeCatalog(canonical, session.meta.hostId))
     const { data, ...envelope } = event
     const value = asRecord(data)
+    if (event.type === 'subagent/catalog' && catalog.length < CATALOG_EDGE_LIMIT) {
+      const edge = storedCatalogEdgeOf(value)
+      if (edge !== undefined && !seenCatalog.has(edge.childId)) {
+        seenCatalog.add(edge.childId)
+        catalog.push(edge)
+      }
+    }
     timeline = applyTimeline(timeline, value === null ? envelope : { ...envelope, data: value }, bounds)
     activity = applyActivity(activity, event as SessionEvent)
     lastSeq = event.seq
@@ -127,7 +190,11 @@ async function fold(
     facts: { id: meta.id, createdAt: meta.createdAt },
     signature: key,
     asOfSeq: lastSeq,
-    values: { contextTimeline: buildTimelineHead(timeline, true), contextActivity: { days: activity.days } },
+    values: {
+      contextTimeline: buildTimelineHead(timeline, true),
+      contextActivity: { days: activity.days },
+      ...(catalog.length === 0 ? {} : { subagentCatalog: catalog }),
+    },
   })
   return materialization === undefined ? null : { key, materialization }
 }
@@ -142,7 +209,35 @@ interface ShardWork {
 interface CacheLoad {
   sessions: HostSession[]
   refs: DiscoveredExternalSession[]
-  foldPending(this: void, coldReads: ColdReadGate, bounds: FoldBounds, publish: (session: HostSession) => void): Promise<void>
+  catalogEdges: DiscoveredCatalogEdge[]
+  foldPending(
+    this: void,
+    coldReads: ColdReadGate,
+    bounds: FoldBounds,
+    publish: (session: HostSession, edges: readonly DiscoveredCatalogEdge[]) => void,
+  ): Promise<void>
+}
+
+export async function loadCachedCatalogEdges(): Promise<DiscoveredCatalogEdge[]> {
+  const directory = storagePathOf('external-cache')
+  const files = (await readdir(directory).catch(() => [])).filter(name => /^shard-\d{2}\.v1\.json$/u.test(name))
+  if (files.length === 0) return []
+  const edges: DiscoveredCatalogEdge[] = []
+  let cursor = 0
+  const readNext = async (): Promise<void> => {
+    while (cursor < files.length) {
+      const file = files[cursor++]
+      const shard = await readShard(join(directory, file))
+      for (const [id, raw] of shard) {
+        const materialization = asRecord(asRecord(raw)?.materialization)
+        if (asRecord(materialization?.facts)?.id !== id) continue
+        const stored = storedCatalogOf(asRecord(materialization?.values)?.subagentCatalog)
+        if (stored !== undefined) for (const edge of stored) edges.push({ parentId: id, ...edge })
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(files.length, SHARD_READERS) }, readNext))
+  return edges
 }
 
 export async function loadExternalSessions(
@@ -168,6 +263,7 @@ export async function loadExternalSessions(
   }
   const sessions: HostSession[] = []
   const refs: DiscoveredExternalSession[] = []
+  const catalogEdges: DiscoveredCatalogEdge[] = []
   let cursor = 0
   const nextShard = async (): Promise<void> => {
     while (cursor < work.length) {
@@ -195,6 +291,7 @@ export async function loadExternalSessions(
           signal.throwIfAborted()
         }
         if (saved === undefined) job.pending.push(candidate)
+        else for (const edge of catalogEdgesOf(id, saved)) catalogEdges.push(edge)
         refs.push(candidate.session)
         sessions.push(baseSession(candidate, signature, saved))
       }
@@ -206,6 +303,7 @@ export async function loadExternalSessions(
   return {
     sessions,
     refs,
+    catalogEdges,
     async foldPending(coldReads, bounds, publish) {
       for (const { file, pending, prune: removed } of work) {
         if (pending.length === 0 && removed.length === 0) continue
@@ -228,7 +326,7 @@ export async function loadExternalSessions(
           if (next == null) continue
           shard.set(candidate.session.meta.id, next)
           changed = true
-          publish(baseSession(candidate, next.key, next.materialization))
+          publish(baseSession(candidate, next.key, next.materialization), catalogEdgesOf(candidate.session.meta.id, next.materialization))
         }
         if (!changed) continue
         signal.throwIfAborted()

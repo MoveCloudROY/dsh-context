@@ -7,13 +7,13 @@ import type { SessionQueryFace } from '../faces'
 import { overviewFoldVersions } from '../overviewCache'
 import { headerFactsOf, hostSessionOf, type HeaderFacts, type HostSession } from '../overviewCorpus'
 import { asRecord } from '../record'
-import { loadExternalSessions } from './cache'
+import { loadCachedCatalogEdges, loadExternalSessions } from './cache'
 import { externalEnabled, remotePreferencesOf, type ExternalRegistry } from './registry'
 import { parseRemotePaseoConfig, resolveRemotePaseoSpecs } from './remoteConfig'
 import type { RemoteMirrorManager } from './remoteMirror'
 import { hostFieldsOf } from './remoteScope'
 import type { RemotePaseoSpec } from './remoteTypes'
-import { mergeTopology, overlaySession, type ExternalTopology } from './topology'
+import { mergeTopology, overlaySession, type DiscoveredCatalogEdge, type ExternalTopology } from './topology'
 import type { OrchestratorNode, OrchestratorSnapshot } from './types'
 
 const SCAN_TTL_MS = 20_000
@@ -47,6 +47,7 @@ interface Scope {
   controller: AbortController
   active: number
   paseo?: Promise<Discovery>
+  cachedEdges?: Promise<DiscoveredCatalogEdge[]>
   pointTopology?: Promise<ExternalTopology>
   overview?: Promise<OverviewState | undefined>
   state?: OverviewState
@@ -233,6 +234,10 @@ export class ExternalCorpus {
     })
   }
 
+  private cachedEdgesOf(scope: Scope): Promise<DiscoveredCatalogEdge[]> {
+    return scope.cachedEdges ??= this.run(scope, () => loadCachedCatalogEdges())
+  }
+
   private async nativeOf(topologies: readonly OrchestratorSnapshot[]): Promise<HeaderFacts[]> {
     const native: HeaderFacts[] = []
     if (topologies.some(({ nodes }) => nodes.some(node => node.session.hostId === undefined && node.targetRef?.harness === 'dsh'))) {
@@ -251,18 +256,27 @@ export class ExternalCorpus {
     return native
   }
 
-  private async mergePoint(topologies: readonly OrchestratorSnapshot[]): Promise<ExternalTopology> {
+  private async mergePoint(
+    topologies: readonly OrchestratorSnapshot[],
+    cachedEdges: readonly DiscoveredCatalogEdge[],
+  ): Promise<ExternalTopology> {
     const sources = new Set<ExternalSourceKind>()
     for (const { nodes } of topologies) {
       for (const { targetRef } of nodes) {
         if (targetRef !== undefined && targetRef.harness !== 'dsh') sources.add(targetRef.harness)
       }
     }
+    for (const { parentId, childId } of cachedEdges) {
+      for (const id of [parentId, childId]) {
+        const parsed = parseExternalSessionId(id)?.source
+        if (parsed !== undefined && parsed !== 'paseo') sources.add(parsed)
+      }
+    }
     const [{ harnesses }, native] = await Promise.all([
       this.registry.discoverAll(sources),
       this.nativeOf(topologies),
     ])
-    return mergeTopology(harnesses.flatMap(source => source.sessions), topologies, native)
+    return mergeTopology(harnesses.flatMap(source => source.sessions), topologies, native, cachedEdges)
   }
 
   async topology(ids?: readonly string[]): Promise<ExternalTopology | undefined> {
@@ -270,17 +284,21 @@ export class ExternalCorpus {
     if (scope === undefined) return
     if (scope.state !== undefined) return scope.state.topology
     try {
-      const { topologies } = await this.paseoOf(scope)
-      if (!this.current(scope) || !topologies.some(({ nodes }) => nodes.length > 0)) return
+      const [{ topologies }, cachedEdges] = await Promise.all([this.paseoOf(scope), this.cachedEdgesOf(scope)])
+      if (!this.current(scope)) return
       const requested = ids === undefined ? undefined : new Set(ids)
-      if (requested !== undefined && !topologies.some(({ nodes }) => nodes.some(node => matchesNode(node, requested)))) return
-      if (!topologies.some(({ edges }) => edges.length > 0)) {
+      const hasCachedEdge = cachedEdges.length > 0
+        && (requested === undefined || cachedEdges.some(edge => requested.has(edge.parentId) || requested.has(edge.childId)))
+      const hasPaseo = topologies.some(({ nodes }) => nodes.length > 0)
+        && (requested === undefined || topologies.some(({ nodes }) => nodes.some(node => matchesNode(node, requested))))
+      if (!hasPaseo && !hasCachedEdge) return
+      if (!hasCachedEdge && !topologies.some(({ edges }) => edges.length > 0)) {
         const snapshots = topologies.map(snapshot => ({
           ...snapshot, nodes: snapshot.nodes.filter(node => requested?.has(node.session.id) === true),
         }))
         return snapshots.some(({ nodes }) => nodes.length > 0) ? mergeTopology([], snapshots, []) : undefined
       }
-      const merged = await (scope.pointTopology ??= this.run(scope, () => this.mergePoint(topologies)))
+      const merged = await (scope.pointTopology ??= this.run(scope, () => this.mergePoint(topologies, cachedEdges)))
       if (this.current(scope)) return merged
     } catch {
       delete scope.pointTopology
@@ -323,9 +341,10 @@ export class ExternalCorpus {
     const signal = scope.controller.signal
     const { remotes } = this.registry.sources()
     const complete = harnesses.complete && paseo.complete && (this.remoteRefresh?.ready ?? true)
-    const { refs, sessions, foldPending } = await loadExternalSessions(harnesses.harnesses, complete, this.versions, signal)
+    const { refs, sessions, catalogEdges, foldPending } = await loadExternalSessions(harnesses.harnesses, complete, this.versions, signal)
     if (!this.current(scope)) return
-    const topology = mergeTopology(refs, paseo.topologies, native)
+    const edges = [...catalogEdges]
+    let topology = mergeTopology(refs, paseo.topologies, native, edges)
     const pending = sessions.reduce((count, session) => count + Number(session.activity === null), 0)
     for (const [id, { meta }] of topology.stubs) {
       const facts = headerFactsOf({ ...meta }) as HeaderFacts
@@ -337,6 +356,7 @@ export class ExternalCorpus {
       return overlay === undefined ? session : overlaySession(session, overlay)
     }
     sessions.sort((left, right) => left.id.localeCompare(right.id))
+    const baseRows = new Map(sessions.map(session => [session.id, session]))
     const state: OverviewState = {
       topology,
       rows: new Map(sessions.map(session => [session.id, decorated(session)])),
@@ -345,10 +365,20 @@ export class ExternalCorpus {
       ...(remotes === undefined ? {} : { hostLabels: Object.fromEntries(remotes.map(({ hostId, label }) => [hostId, label])) }),
     }
     scope.state = state
-    const run = this.writeTail.then(() => this.run(scope, () => foldPending(this.coldReads, this.bounds, (session) => {
+    const run = this.writeTail.then(() => this.run(scope, () => foldPending(this.coldReads, this.bounds, (session, discovered) => {
       if (!this.current(scope)) {
         scope.controller.abort()
         return
+      }
+      baseRows.set(session.id, session)
+      if (discovered.length > 0) {
+        for (const edge of discovered) edges.push(edge)
+        topology = mergeTopology(refs, paseo.topologies, native, edges)
+        state.topology = topology
+        for (const { childId } of discovered) {
+          const base = baseRows.get(childId)
+          if (base !== undefined) state.rows.set(childId, decorated(base))
+        }
       }
       state.rows.set(session.id, decorated(session))
       state.pending--

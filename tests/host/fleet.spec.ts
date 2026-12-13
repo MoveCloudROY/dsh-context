@@ -812,3 +812,69 @@ describe('fleet fold cache idle sweep', () => {
     untimed.dispose()
   })
 })
+
+describe('direct CLI subagents in Fleet', () => {
+  test('detects codex exec calls in FleetFold, scopes remote hostIds, and unions familySize', async () => {
+    const childUuid = '01a26bda-c3ae-7241-b550-98af7ca2b876'
+    const events: unknown[] = [
+      { type: 'tool/call', seq: 0, time: 1, data: { callId: 'inherited', name: 'bash', arguments: JSON.stringify({ command: 'codex exec "Old"' }) } },
+      { type: 'tool/call', seq: 1, time: 5, data: { callId: '', name: 'bash', arguments: '{}' } },
+      { type: 'tool/call', seq: 1, time: 5, data: { callId: 'no-name', name: '', arguments: '{}' } },
+      { type: 'tool/call', seq: 2, time: 6, data: { callId: 'non-cli', name: 'bash', arguments: JSON.stringify({ command: 'echo hi' }) } },
+      { type: 'tool/call', seq: 3, time: 10, data: { callId: 'c-codex', name: 'bash', arguments: JSON.stringify({ command: 'codex exec -m gpt-6.2-sol "Audit"', description: 'Codex Audit' }) } },
+      { type: 'tool/result', seq: 4, time: 20, data: { message: { toolCallId: 'c-codex', content: [{ type: 'text', text: `session id: ${childUuid}\nDone` }] } } },
+      { type: 'tool/call', seq: 5, time: 25, data: { callId: 'c-dup', name: 'bash', arguments: JSON.stringify({ command: `codex exec resume ${childUuid} "Again"` }) } },
+      { type: 'tool/result', seq: 6, time: 30, data: { message: { source: { callId: 'c-dup' }, content: [{ type: 'text', text: `session id: ${childUuid}\nDone` }] } } },
+      { type: 'tool/call', seq: 7, time: 35, data: { callId: 'c-miss', name: 'bash', arguments: JSON.stringify({ command: 'codex exec "No output"' }) } },
+      { type: 'tool/result', seq: 8, time: 40, data: { message: { toolCallId: 'c-miss', content: [{ type: 'text', text: 'failed without id' }] } } },
+      { type: 'tool/result', seq: 9, time: 41, data: { message: { content: [] } } },
+      { type: 'tool/result', seq: 10, time: 42, data: { message: { toolCallId: 'unknown', content: [] } } },
+    ]
+    const local = fleetDetailOfEvents(events, 'preview', 1)
+    assert.deepEqual(local.delegations, [{ seq: 4, time: 10, to: `ext:codex:${childUuid}`, mode: 'external', label: 'Codex Audit' }])
+    const inheritedResult = fleetDetailOfEvents([
+      { type: 'tool/result', seq: 0, time: 1, data: { message: { toolCallId: 'x', content: [] } } },
+    ], 'preview', 1)
+    assert.equal(inheritedResult.delegations, undefined)
+
+    const scoped = fleetDetailOfEvents(events, 'preview', 1, 'citrus')
+    assert.deepEqual(scoped.delegations, [{ seq: 4, time: 10, to: `ext:codex@citrus:${childUuid}`, mode: 'external', label: 'Codex Audit' }])
+
+    const overflow: unknown[] = []
+    for (let i = 0; i < 260; i++) {
+      overflow.push({ type: 'tool/call', seq: i + 1, time: i + 1, data: { callId: `c-${i}`, name: 'bash', arguments: JSON.stringify({ command: `codex exec -m gpt-6.2-sol "Task ${i}"` }) } })
+    }
+    const capped = fleetDetailOfEvents(overflow)
+    assert.equal(capped.delegations, undefined)
+    const pendingFold = armed({
+      sessionQuery: observingMap({
+        pending: [
+          { type: 'tool/call', seq: 1, time: 1, data: { callId: 'p1', name: 'bash', arguments: JSON.stringify({ command: `codex exec resume ${childUuid} -m gpt-6.2-sol "Fix"` }) } },
+          { type: 'tool/call', seq: 2, time: 2, data: { callId: 'p2', name: 'bash', arguments: JSON.stringify({ command: 'codex exec "Bare"' }) } },
+        ],
+      }, { source: 'stored', revision: 'r-p' }),
+    })
+    assert.equal((await call(pendingFold.captured, { sessionId: 'pending' })).ok, true)
+
+    const fake = fakeCtx({
+      connection: connectionOf(),
+      sessionQuery: observingMap({
+        'ext:antigravity@citrus:root': events,
+      }, { source: 'stored', revision: 'r1' }),
+    })
+    watchFleetChannel(fake.ctx, OPEN_GATE, {
+      familyOf: () => Promise.resolve([
+        { id: 'ext:antigravity@citrus:root', updatedAt: 1 },
+        { id: 'ext:codex@citrus:paseo-child', updatedAt: 2, parentId: 'ext:antigravity@citrus:root' },
+      ]),
+    })
+    const res = await call(fake.captured, { sessionId: 'ext:antigravity@citrus:root', summary: true }) as {
+      ok: true
+      value: { familySize: number; members: Array<{ id: string }> }
+    }
+    assert.equal(res.ok, true)
+    assert.equal(res.value.familySize, 3)
+    assert.deepEqual(res.value.members.map(member => member.id), [`ext:codex@citrus:${childUuid}`])
+    fake.dispose()
+  })
+})

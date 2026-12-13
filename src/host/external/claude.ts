@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { asPlainObject, stringOf } from '../../shared/decode'
 import type { ExternalContentBlock, ExternalContentResponse, ExternalSessionId } from '../../shared/external'
+import { cliSubagentCatalogsOf, cliSubagentTasksOf, type PendingCliSubagent } from '../cliSubagents'
 import type { CanonicalEvent, DiscoveredExternalSession, ExternalContentQuery, HarnessAdapter } from './types'
 
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu
@@ -335,6 +336,8 @@ async function eventsOf(rows: AsyncIterable<Row>, fallbackTime: number, query?: 
   const assistants = new Map<string, Assistant>()
   const surface: number[] = []
   const rowSeqs = new Map<string, number>()
+  const pendingCli = new Map<string, PendingCliSubagent[]>()
+  const emittedCatalog = new Set<string>()
   let compaction: { data: CompactionData; prefix: number } | undefined
   let lastSystemSeq: number | undefined
   let seq = 0
@@ -429,6 +432,8 @@ async function eventsOf(rows: AsyncIterable<Row>, fallbackTime: number, query?: 
         if (assistant.calls.has(tool.id)) continue
         assistant.calls.add(tool.id)
         const { id: callId, name, arguments: args } = tool
+        const cliTasks = cliSubagentTasksOf(name, args, timestamp)
+        if (cliTasks.length > 0) pendingCli.set(callId, cliTasks)
         emit('tool/call', { turn: assistant.turn, step: assistant.step, callId, name, arguments: args }, undefined, callId)
       }
       assistant.data?.message.content.push(content)
@@ -464,6 +469,7 @@ async function eventsOf(rows: AsyncIterable<Row>, fallbackTime: number, query?: 
         if (block?.type !== 'tool_result') continue
         const callId = stringOf(block.tool_use_id)
         if (callId === undefined) continue
+        const resultBlocks = textBlocksOf(block.content)
         emit('tool/result', {
           turn,
           step: Math.max(0, step - 1),
@@ -472,10 +478,19 @@ async function eventsOf(rows: AsyncIterable<Row>, fallbackTime: number, query?: 
             role: 'tool',
             source: { kind: 'tool', callId },
             toolCallId: callId,
-            content: textBlocksOf(block.content),
+            content: resultBlocks,
             ...(block.is_error === true ? { isError: true } : {}),
           },
         }, 'append', `${id}:${callId}`, uuid)
+        const cliTasks = pendingCli.get(callId)
+        if (cliTasks !== undefined) {
+          pendingCli.delete(callId)
+          for (const catalog of cliSubagentCatalogsOf(cliTasks, resultBlocks.map(item => item.text).join('\n'))) {
+            if (emittedCatalog.has(catalog.childId)) continue
+            emittedCatalog.add(catalog.childId)
+            emit('subagent/catalog', { ...catalog })
+          }
+        }
       }
     } else if (row.type === 'attachment') {
       const attachment = asPlainObject(row.attachment)
@@ -522,7 +537,7 @@ async function eventsOf(rows: AsyncIterable<Row>, fallbackTime: number, query?: 
 export function createClaudeAdapter(): HarnessAdapter {
   return {
     harness: 'claude',
-    version: 2,
+    version: 3,
     discover: config => discover(config.root),
     async stat(session) {
       const path = pathOf(session)

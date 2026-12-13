@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { asPlainObject, stringOf } from '../../shared/decode'
 import { isExternalSessionId, type ExternalContentBlock } from '../../shared/external'
 import { parseCallArgs } from '../../shared/fileOps'
+import { cliSubagentCatalogsOf, cliSubagentTasksOf, type PendingCliSubagent } from '../cliSubagents'
 import type { CanonicalEvent, DiscoveredExternalSession, ExternalContentQuery, HarnessAdapter } from './types'
 
 type Json = CanonicalEvent['data']
@@ -338,6 +339,8 @@ class RolloutFold {
   private afterResponse: EventData[] = []
   private hasResult = false
   private pending: EventData[] = []
+  private readonly pendingCli = new Map<string, PendingCliSubagent[]>()
+  private readonly emittedCatalog = new Set<string>()
 
   private emit(timestamp: number, type: string, data: Json, surfaceOp?: 'append'): void {
     this.pending.push({ timestamp, type, data, ...(surfaceOp === undefined ? {} : { surfaceOp }) })
@@ -433,6 +436,8 @@ class RolloutFold {
         const call = codexToolCall(item)
         if (call === null) return
         const { callId, name, rawArguments } = call
+        const cliTasks = cliSubagentTasksOf(name, call.arguments, timestamp)
+        if (cliTasks.length > 0) this.pendingCli.set(callId, cliTasks)
         this.addAssistant(timestamp, [{ type: 'tool-call', id: callId, name, arguments: rawArguments ?? call.arguments }])
         this.afterResponse.push({ timestamp, type: 'tool/call', data: { turn: this.turn, step: this.step, ...call } })
         return
@@ -442,10 +447,24 @@ class RolloutFold {
         const message = toolOutput(item)
         if (message === null) return
         const data = { message, turn: this.turn, step: Math.max(0, this.step - 1) }
-        if (this.assistant.length === 0) this.emit(timestamp, 'tool/result', data, 'append')
-        else {
+        const cliTasks = this.pendingCli.get(message.toolCallId)
+        const catalogs: EventData[] = []
+        if (cliTasks !== undefined) {
+          this.pendingCli.delete(message.toolCallId)
+          const text = message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+          for (const found of cliSubagentCatalogsOf(cliTasks, text)) {
+            if (this.emittedCatalog.has(found.childId)) continue
+            this.emittedCatalog.add(found.childId)
+            catalogs.push({ timestamp, type: 'subagent/catalog', data: { ...found } })
+          }
+        }
+        if (this.assistant.length === 0) {
+          this.emit(timestamp, 'tool/result', data, 'append')
+          for (const catalog of catalogs) this.pending.push(catalog)
+        } else {
           this.hasResult = true
           this.afterResponse.push({ timestamp, type: 'tool/result', data: { ...data, step: this.step }, surfaceOp: 'append' })
+          for (const catalog of catalogs) this.afterResponse.push(catalog)
         }
       }
     }
@@ -576,7 +595,7 @@ function contentResponse(event: CanonicalEvent, maxChars: number) {
 export function createCodexAdapter(): HarnessAdapter {
   return {
     harness: 'codex',
-    version: 1,
+    version: 2,
     async discover({ root }) {
       const sessions = new Map<string, DiscoveredExternalSession>()
       const path = await realpath(resolve(root.trim() || join(homedir(), '.codex'))).catch(() => null)

@@ -1,9 +1,12 @@
-import { posix } from 'node:path'
 import { commandArgsRecordOf, markersOfText } from '../../shared/commands'
 import { asPlainObject, stringOf } from '../../shared/decode'
 import { estimateTextTokens } from '../../shared/estimate'
 import { isExternalSessionId, parseExternalSessionId, scopeExternalSessionId, type HarnessKind } from '../../shared/external'
-import { kindOfCall, parseCallArgs, pathOfArgs } from '../../shared/fileOps'
+import { parseCallArgs } from '../../shared/fileOps'
+import {
+  antigravityTaskFinishOf, antigravityTaskStartOf, cliSubagentCallsOf, cliSubagentLabelOf, cliSubagentOutputOf,
+  codexSessionIdsOf, normalizeShellCommand, paseoResponsesOf, paseoResult, readPathsOf, SHELL_TOOLS, unquote, type CliSubagentCall,
+} from '../cliSubagents'
 
 type DelegationSource = HarnessKind | 'paseo'
 type DelegationStatus = 'pending' | 'completed' | 'failed'
@@ -82,8 +85,8 @@ type Interval = { start: number; end: number }
 type Dispatch = Point & { id?: string; label?: string; source: DelegationSource; brief?: number }
 type Outcome = Point & { failed: boolean; terminal: boolean; output?: number; tokens?: number }
 type Branch = Dispatch & { callId?: string; result?: Outcome; ackAt?: number; synchronous?: true; aliases: string[]; fixes: Fix[] }
-type Launch = Dispatch & { callId: string; async: boolean; requestedName?: string; result?: Reply }
-type Fix = Point & { target: string; synchronous: boolean; result?: Reply }
+type Launch = Dispatch & { callId: string; async: boolean; requestedName?: string; result?: Reply; completion?: Reply }
+type Fix = Point & { target: string; synchronous: boolean; result?: Reply; cliSource?: 'paseo' | 'codex' | 'claude' }
 type Reply = Point & { text: string; failed: boolean; unmatched?: true }
 type ChildRun = { lastTime?: number; result?: Outcome; brief?: number; tokens?: number; output?: number }
 
@@ -93,21 +96,16 @@ const FINDING_LIMIT = 64
 const LOOP_LIMIT = 128
 const PENDING_LIMIT = 512
 const CATALOG_MODES = new Set(['one-shot', 'continuable', 'external', 'unknown'])
-const FIX_TEXT = /\b(?:fix|address|resolve|correct|revise|patch|repair|rework|remediate)\b/iu
-const REVIEW_TEXT = /\b(?:reviewed|verified|rechecked|review\s+(?:found|passed|failed|complete)|tests?\s+(?:passed|failed))\b/iu
+const FIX_TEXT = /\b(?:fix|address|resolve|correct|revise|patch|repair|rework|remediate)\b|(?:修复|修正|整改|返工)/iu
+const REVIEW_TEXT = new RegExp(
+  '\\b(?:reviewed|verified|rechecked|review\\s+(?:found|passed|failed|complete)|tests?\\s+(?:passed|failed))\\b'
+  + '|已(?:审查|复核|验证|审阅)|(?:审查|复核|验证|审阅)(?:完成|通过|失败|发现)',
+  'iu',
+)
 const REVIEW_COMMANDS = [
   /^(?:git\s+(?:diff|show)|pytest|vitest|tsc|cargo\s+test|go\s+test)\b/u,
   /^(?:pnpm|npm|yarn|bun)\s+(?:(?:run|exec)\s+)?(?:test|vitest|lint|typecheck|check)\b/u,
 ]
-const SHELL_TOOLS = new Set(['bash', 'Bash', 'pwsh', 'exec_command'])
-const READ_SHELL = /^(cat|head|tail|sed)\s+(.+)$/su
-const SHELL_WORDS = /(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\|;&<>])+/gu
-const SHELL_CHAIN = new RegExp('#[^\\r\\n]*|' + SHELL_WORDS.source + '|[<>]&|&>|&&|[;&\\r\\n]', 'gu')
-const PASEO_VALUE_OPTIONS = new Set([
-  '--title', '--provider', '--model', '--thinking', '--mode', '--new-workspace', '--worktree-mode', '--worktree-slug',
-  '--new-branch', '--base', '--branch', '--pr-number', '--forge', '--workspace', '--image', '--cwd', '--env', '--label',
-  '--wait-timeout', '--output-schema', '--host', '--home', '--format', '-o', '--prompt', '--prompt-file', '--behavior',
-])
 const XML_ENTITIES = new Map([['amp', '&'], ['lt', '<'], ['gt', '>'], ['quot', '"'], ['apos', "'"]])
 const PASEO_TERMINAL = new Set(['completed', 'error', 'errored'])
 
@@ -150,86 +148,11 @@ function textTokens(text: string): number {
 function shellOf(name: string, args: Fields | null): string {
   if (!SHELL_TOOLS.has(name)) return ''
   const command = stringOf(args?.command) ?? stringOf(args?.cmd) ?? ''
-  return command.replace(/\\\r?\n/gu, ' ').trim().replace(/^cd\s+(?:'[^']*'|"[^"]*"|[^\s;&]+)\s*&&\s*/u, '')
-}
-
-function unquote(word: string): string {
-  return word.replace(/^(['"])([^]*)\1$/u, '$2').replace(/\\(["'\s\\])/gu, '$1')
-}
-
-type PaseoCall = { action: 'run' | 'send'; value: string; text: string; title?: string; async: boolean }
-
-function paseoOf(command: string): PaseoCall | undefined {
-  const head = /^(?:command\s+)?(?:[\w./-]+\/)?paseo\s+(run|send)(?:\s+|$)/u.exec(command)
-  if (head === null) return
-  const tail = command.slice(head[0].length)
-  const words = [...tail.matchAll(SHELL_WORDS)]
-  const positional: string[] = []
-  const options = new Map<string, string>()
-  let flags = true
-  let cursor = 0
-  for (let index = 0; index < words.length; index++) {
-    const match = words[index]
-    if (/[|;&<>#\r\n]/u.test(tail.slice(cursor, match.index)) || match[0].startsWith('#')) break
-    cursor = match.index + match[0].length
-    const word = unquote(match[0])
-    if (flags && word === '--') {
-      flags = false
-      continue
-    }
-    if (flags && match[0].startsWith('-')) {
-      const equals = word.indexOf('=')
-      const key = equals < 0 ? word : word.slice(0, equals)
-      options.set(key, equals < 0 ? '' : unquote(word.slice(equals + 1)))
-      const next = words.at(index + 1)
-      if (equals < 0 && next !== undefined && PASEO_VALUE_OPTIONS.has(key)
-        && /^\s+$/u.test(tail.slice(cursor, next.index))) {
-        options.set(key, unquote(next[0]))
-        cursor = next.index + next[0].length
-        index++
-      }
-      continue
-    }
-    positional.push(word)
-  }
-  const action = head[1] === 'run' ? 'run' : 'send'
-  const value = positional[0] ?? ''
-  if (value === '') return
-  const title = options.get('--title')
-  return {
-    action,
-    value,
-    text: action === 'run' ? value : options.get('--prompt') ?? positional.at(1) ?? '',
-    async: options.has('--no-wait'),
-    ...(title === undefined ? {} : { title: unquote(title) }),
-  }
-}
-
-function* paseoCallsOf(shell: string): Generator<PaseoCall> {
-  if (!shell.includes('paseo')) return
-  let start = 0
-  for (const { 0: token, index } of shell.matchAll(SHELL_CHAIN)) {
-    if (token !== '&&' && token !== ';' && token !== '&' && token !== '\n' && token !== '\r') continue
-    const call = paseoOf(shell.slice(start, index).trimStart())
-    if (call !== undefined) yield { ...call, async: call.async || token === '&' }
-    start = index + token.length
-  }
-  const call = paseoOf(shell.slice(start).trimStart())
-  if (call !== undefined) yield call
+  return normalizeShellCommand(command)
 }
 
 function readPaths(name: string, args: Fields | null, shell = shellOf(name, args)): string[] {
-  const path = name === 'view_file' ? stringOf(args?.AbsolutePath) ?? null
-    : kindOfCall(name, args) === 'read' ? pathOfArgs(name, args) : null
-  if (path !== null) return [posix.normalize(path.replaceAll('\\', '/'))]
-  const command = READ_SHELL.exec(shell)
-  if (command === null || /[|;&<>$*`?]/u.test(command[2])) return []
-  const words = [...command[2].matchAll(SHELL_WORDS)].map(match => unquote(match[0]))
-  if (command[1] === 'sed') {
-    if (words[0] !== '-n' || !/^\d+(?:,\d+)?p$/u.test(words[1] ?? '')) return []
-    words.splice(0, 2)
-  } else if (command[1] !== 'cat' && /^-[nc]$/u.test(words[0] ?? '')) words.splice(0, 2)
-  return words.filter(word => word !== '' && !word.startsWith('-')).map(word => posix.normalize(word))
+  return readPathsOf(name, args, shell)
 }
 
 function timeIndex(rows: readonly { time: number }[], time: number): number {
@@ -262,7 +185,9 @@ function catalogOf(event: Event): Catalog | undefined {
   if (mode === 'continuable' && label === undefined) return
   const dispatchedAt = integerOf(data.dispatchedAt)
   const name = stringOf(data.name) ?? label
-  const source = mode === 'external' && dispatchedAt !== undefined ? 'paseo' : parseExternalSessionId(id)?.source ?? 'dsh'
+  const source = mode === 'external' && dispatchedAt !== undefined && data.origin !== 'cli'
+    ? 'paseo'
+    : parseExternalSessionId(id)?.source ?? 'dsh'
   return {
     id: source === 'paseo' ? unquote(id) : id,
     seq,
@@ -272,16 +197,16 @@ function catalogOf(event: Event): Catalog | undefined {
   }
 }
 
-function launchOf(point: Point, callId: string, name: string, args: Fields | null, paseo: PaseoCall | undefined): Launch | undefined {
+function launchOf(point: Point, callId: string, name: string, args: Fields | null, cli: CliSubagentCall | undefined): Launch | undefined {
   let source: DelegationSource
   let prompt = ''
   let async = args?.run_in_background === true
   let label = stringOf(args?.description)
-  if (paseo?.action === 'run') {
-    source = 'paseo'
-    prompt = paseo.text
-    label = paseo.title
-    async = paseo.async
+  if (cli?.action === 'run') {
+    source = cli.source
+    prompt = cli.text
+    label = cli.source === 'paseo' ? cli.title : cliSubagentLabelOf(cli, label)
+    async = cli.async
   } else if (name === 'Agent' || (name === 'Task' && stringOf(args?.prompt) !== undefined)) {
     source = 'claude'
     prompt = stringOf(args?.prompt) ?? ''
@@ -306,13 +231,20 @@ function launchOf(point: Point, callId: string, name: string, args: Fields | nul
   }
 }
 
-function fixOf(point: Point, name: string, args: Fields | null, paseo: PaseoCall | undefined, hostId: string | undefined): Fix | undefined {
+function fixOf(
+  point: Point, name: string, args: Fields | null, cli: CliSubagentCall | undefined, hostId: string | undefined,
+): Fix | undefined {
   const native = name === 'send_message' || name === 'SendMessage'
-  const target = paseo?.action === 'send' ? knownId('paseo', paseo.value, hostId)
+  const target = cli?.action === 'send' ? knownId(cli.source, cli.value, hostId)
     : native ? stringOf(args?.agent) ?? stringOf(args?.agent_id) ?? stringOf(args?.recipient) : undefined
-  const text = paseo?.action === 'send' ? paseo.text : stringOf(args?.message) ?? stringOf(args?.content) ?? ''
+  const text = cli?.action === 'send' ? cli.text : stringOf(args?.message) ?? stringOf(args?.content) ?? ''
   if (target === undefined || !FIX_TEXT.test(text)) return
-  return { ...point, target, synchronous: paseo?.async === false }
+  return {
+    ...point,
+    target,
+    synchronous: cli?.action === 'send' && !cli.async,
+    ...(cli?.action === 'send' ? { cliSource: cli.source } : {}),
+  }
 }
 
 function isFailure(text: string, error: boolean): boolean {
@@ -376,6 +308,37 @@ function returnedOf(event: Event, hostId: string | undefined): { id: string; res
 
 type Tool = { point: Point; paths: string[]; wait: boolean; review: boolean; transport?: true }
 
+function splitCodexReplies(actions: readonly (Launch | Fix)[], reply: Reply): Reply[] | undefined {
+  if (actions.length <= 1 || !actions.every(action => ('source' in action ? action.source : action.cliSource) === 'codex')) return
+  const ids = codexSessionIdsOf(reply.text)
+  return actions.map((_action, index) => {
+    const id = ids.at(index)
+    return id === undefined ? { ...reply, text: '', unmatched: true } : { ...reply, text: `session id: ${id}` }
+  })
+}
+
+function finishBgTask(
+  actions: readonly (Launch | Fix)[], point: Point, body: string, addReturn: (id: string, result: Outcome) => void,
+): void {
+  const bgReply: Reply = { ...point, text: body, failed: isFailure(body, false) }
+  const split = splitCodexReplies(actions, bgReply)
+  for (const [index, action] of actions.entries()) {
+    const reply = split?.[index] ?? bgReply
+    if ('source' in action) {
+      action.completion = reply
+      continue
+    }
+    const cliOut = action.cliSource === 'codex' || action.cliSource === 'claude' ? cliSubagentOutputOf(action.cliSource, body) : undefined
+    addReturn(action.target, {
+      ...point,
+      failed: bgReply.failed || (cliOut?.exitCode !== undefined && cliOut.exitCode !== 0),
+      terminal: true,
+      output: textTokens(body),
+      ...(cliOut?.tokens === undefined ? {} : { tokens: cliOut.tokens }),
+    })
+  }
+}
+
 function remember<T>(pending: Map<string, T>, id: string, value: T): void {
   pending.set(id, value)
   if (pending.size > PENDING_LIMIT) pending.delete(pending.keys().next().value as string)
@@ -393,6 +356,7 @@ function collect(events: readonly unknown[], inherited: number, hostId: string |
   const work: Interval[] = []
   const reviews: Point[] = []
   const pending = new Map<string, Tool>()
+  const bgTasks = new Map<string, (Launch | Fix)[]>()
   const taskOwners = new Map<string, string>()
 
   function addReturn(id: string, result: Outcome): void {
@@ -405,10 +369,10 @@ function collect(events: readonly unknown[], inherited: number, hostId: string |
     const args = commandArgsRecordOf(data.arguments)
     const shell = shellOf(name, args)
     if (point.seq >= inherited && !dispatches.has(id)) {
-      const calls = [...paseoCallsOf(shell)]
+      const calls = cliSubagentCallsOf(shell)
       const actions: (Launch | Fix)[] = []
-      for (const paseo of calls.length === 0 ? [undefined] : calls) {
-        const action = launchOf(point, id, name, args, paseo) ?? fixOf(point, name, args, paseo, hostId)
+      for (const cli of calls.length === 0 ? [undefined] : calls) {
+        const action = launchOf(point, id, name, args, cli) ?? fixOf(point, name, args, cli, hostId)
         if (action === undefined) continue
         actions.push(action)
         if ('source' in action) launches.push(action)
@@ -456,7 +420,17 @@ function collect(events: readonly unknown[], inherited: number, hostId: string |
       pending.delete(id)
       if (!failed && call !== undefined) for (const path of call.paths) if (!reads.has(path)) reads.set(path, point)
       if (!own || started.seq < inherited) return
-      if (actions !== undefined) recordReplies(actions, { ...point, text, failed }, hostId)
+      if (actions !== undefined) {
+        const taskId = failed ? undefined : antigravityTaskStartOf(text)
+        if (taskId !== undefined) {
+          for (const action of actions) {
+            if ('source' in action) action.async = true
+            else action.synchronous = false
+          }
+          remember(bgTasks, taskId, actions)
+        }
+        recordReplies(actions, { ...point, text, failed }, hostId)
+      }
       if (call === undefined) return
       if (call.review) reviews.push(point)
       const window = { start: call.point.time, end: time }
@@ -505,6 +479,15 @@ function collect(events: readonly unknown[], inherited: number, hostId: string |
       if (target === data.teamId) addReturn(sender, { ...point, failed: false, terminal: false, output: textTokens(text) })
       if (sender === data.teamId && FIX_TEXT.test(text)) fixes.push({ ...point, target, synchronous: false })
     } else if (type === 'user/message' || type === 'developer/message') {
+      if (type === 'developer/message' && bgTasks.size > 0) {
+        const finished = antigravityTaskFinishOf(textOf(asPlainObject(data.message)?.content ?? data.content))
+        const actions = finished === undefined ? undefined : bgTasks.get(finished.taskId)
+        if (finished !== undefined && actions !== undefined) {
+          bgTasks.delete(finished.taskId)
+          finishBgTask(actions, point, finished.body, addReturn)
+          return
+        }
+      }
       const returned = returnedOf(event, hostId)
       if (returned !== undefined) addReturn(returned.id, returned.result)
     } else if (type === 'assistant/message' && REVIEW_TEXT.test(textOf(asPlainObject(data.message)?.content))) {
@@ -519,29 +502,17 @@ function collect(events: readonly unknown[], inherited: number, hostId: string |
 
 type Parent = ReturnType<typeof collect> & { intervals: Interval[] }
 
-function paseoText(raw: string): string {
-  return raw.trim().replace(/^Chunk ID:[^]*?\n(?:Final output|Output):\s*/u, '')
-    .replace(/^(?:(?:Created|Completed) At: [^\r\n]+\r?\n)+/u, '')
-    .replace(/^Command exited with code \d+\.\s+Command output:\s*/u, '')
-    .replace(/\[exit code: \d+\]\s*$/u, '').trim()
-}
-
-function paseoResult(raw: string): Fields | null {
-  const text = paseoText(raw)
-  const row = /^(\S+)[ \t]{2,}(created|running|completed|permission|timeout|error)(?=[ \t]|$)/mu.exec(text)
-  return parseCallArgs(text) ?? (row === null ? null : { agentId: row[1], status: row[2] })
-}
-
 function recordReplies(actions: readonly (Launch | Fix)[], reply: Reply, hostId: string | undefined): void {
   if (actions.length === 1) {
     actions[0].result = reply
     return
   }
-  const responses = [...paseoText(reply.text).matchAll(/^\{(?:[^\r\n]*\}|\r?\n[^]*?^\})[ \t]*\r?$/gmu)].flatMap(([text]) => {
-    const data = paseoResult(text)
-    const id = stringOf(data?.agentId)
-    return id === undefined ? [] : [{ text, id: knownId('paseo', unquote(id), hostId), title: unquote(stringOf(data?.title) ?? '') }]
-  })
+  const split = splitCodexReplies(actions, reply)
+  if (split !== undefined) {
+    for (const [index, action] of actions.entries()) action.result = split[index]
+    return
+  }
+  const responses = paseoResponsesOf(reply.text).map(item => ({ ...item, id: knownId('paseo', item.id, hostId) }))
   for (const action of actions) {
     const matches = responses.filter(({ id, title }) => 'source' in action ? title === action.label : id === action.target)
     action.result = matches.length === 1 ? { ...reply, text: matches[0].text, failed: false }
@@ -561,8 +532,13 @@ function identitiesOf(launch: Launch, text: string, hostId: string | undefined):
       return isExternalSessionId(id) ? [id] : []
     }))]
   }
+  if (launch.source === 'codex') {
+    const id = cliSubagentOutputOf('codex', text).sessionId
+    return id === undefined ? [] : [knownId('codex', id, hostId)]
+  }
   const paseo = launch.source === 'paseo' ? paseoResult(text) : null
-  const id = launch.source === 'claude' ? /^\s*agentId:\s*([\w.-]+)\b/mu.exec(text)?.[1]
+  const id = launch.source === 'claude'
+    ? /^\s*agentId:\s*([\w.-]+)\b/mu.exec(text)?.[1] ?? cliSubagentOutputOf('claude', text).sessionId
     : launch.source === 'paseo' ? stringOf(paseo?.agentId)
       ?? /^\s*(?:Agent ID:\s*|Created agent\s+)([\w.-]+)\b/mu.exec(text)?.[1]
       : /^started subagent\s+(\S+)\s*$/u.exec(text.trim())?.[1]
@@ -570,19 +546,23 @@ function identitiesOf(launch: Launch, text: string, hostId: string | undefined):
 }
 
 function launchOutcome(launch: Launch): Outcome | undefined {
-  const result = launch.result
+  const result = launch.completion ?? launch.result
   if (result === undefined || result.unmatched === true) return
   const text = result.text.trim()
-  if (result.failed) return { seq: result.seq, time: result.time, failed: true, terminal: true }
-  if (launch.async || /^started (?:background )?subagent\b/u.test(text) || /^Async agent launched\b/u.test(text)
-    || markersOfText(text).backgroundAck === true) return
+  const cliOut = launch.source === 'codex' || launch.source === 'claude'
+    ? cliSubagentOutputOf(launch.source, text)
+    : undefined
+  const exitFailed = cliOut?.exitCode !== undefined && cliOut.exitCode !== 0
+  if (result.failed || exitFailed) return { seq: result.seq, time: result.time, failed: true, terminal: true }
+  if (launch.completion === undefined && (launch.async || /^started (?:background )?subagent\b/u.test(text)
+    || /^Async agent launched\b/u.test(text) || markersOfText(text).backgroundAck === true)) return
   if (launch.source === 'paseo') {
     const payload = paseoResult(text)
     const status = stringOf(payload?.agentId) === undefined ? undefined : stringOf(payload?.status)
     if (status !== undefined && !PASEO_TERMINAL.has(status)) return
     if (status !== undefined) return { seq: result.seq, time: result.time, failed: status !== 'completed', terminal: true }
   }
-  const tokens = integerOf(Number(/<usage>[^]*?total_tokens:\s*(\d+)/iu.exec(text)?.[1]))
+  const tokens = cliOut?.tokens ?? integerOf(Number(/<usage>[^]*?total_tokens:\s*(\d+)/iu.exec(text)?.[1]))
   const output = textTokens(text.replace(/^\s*agentId:[^\n]*(?:\n|$)/gmu, '').replace(/<usage>[^]*?<\/usage>/giu, ''))
   return { seq: result.seq, time: result.time, failed: false, terminal: true, output, ...(tokens === undefined ? {} : { tokens }) }
 }
@@ -633,10 +613,12 @@ function branchesOf(parent: Parent, hostId: string | undefined): Branch[] {
   const groups = catalogGroups(catalogs.values())
   const nextLaunches = nextPaseoLaunches(launches)
   for (const launch of launches) {
-    const text = launch.result?.text ?? ''
-    const ids = launch.result?.failed === true ? [] : identitiesOf(launch, text, hostId)
+    const reply = launch.completion ?? launch.result
+    const text = reply?.text ?? ''
+    const ids = reply?.failed === true && launch.source !== 'codex' && launch.source !== 'claude' ? [] : identitiesOf(launch, text, hostId)
     const result = launchOutcome(launch)
-    const backgroundJob = /^started background subagent job (\S+)\s*$/u.exec(text)?.[1]
+    const ackText = launch.result?.text ?? ''
+    const backgroundJob = /^started background subagent job (\S+)\s*$/u.exec(ackText)?.[1]
     const job = parent.jobs.get(launch.callId) ?? (backgroundJob === undefined ? undefined : parent.jobs.get(backgroundJob))
     const outcome = result ?? job
     const end = launch.result?.time
@@ -816,10 +798,24 @@ function analyzeBranch(
     let delivery = index === 0 ? branch.result : undefined
     let end = index === 0 ? branch.ackAt : feedback?.time
     if (fix?.synchronous && feedback !== undefined && !markersOfText(feedback.text).backgroundAck) {
-      const status = stringOf(paseoResult(feedback.text)?.status)
-      if (status !== undefined && PASEO_TERMINAL.has(status)) {
-        delivery = { seq: feedback.seq, time: feedback.time, failed: status !== 'completed', terminal: true }
+      if (fix.cliSource === 'codex' || fix.cliSource === 'claude') {
+        const cliOut = cliSubagentOutputOf(fix.cliSource, feedback.text)
+        const failed = feedback.failed || (cliOut.exitCode !== undefined && cliOut.exitCode !== 0)
+        delivery = {
+          seq: feedback.seq,
+          time: feedback.time,
+          failed,
+          terminal: true,
+          output: textTokens(feedback.text),
+          ...(cliOut.tokens === undefined ? {} : { tokens: cliOut.tokens }),
+        }
         parent.waits.push({ start: start.time, end: feedback.time })
+      } else {
+        const status = stringOf(paseoResult(feedback.text)?.status)
+        if (status !== undefined && PASEO_TERMINAL.has(status)) {
+          delivery = { seq: feedback.seq, time: feedback.time, failed: status !== 'completed', terminal: true }
+          parent.waits.push({ start: start.time, end: feedback.time })
+        }
       }
     }
     for (; cursor < deliver.length; cursor++) {
@@ -957,7 +953,7 @@ export function analyzeDelegation(events: readonly unknown[], options: Delegatio
   }
 
   for (const fix of parent.fixes) {
-    const resolved = fix.synchronous ? stringOf(paseoResult(fix.result?.text ?? '')?.agentId) : undefined
+    const resolved = fix.synchronous && fix.cliSource === 'paseo' ? stringOf(paseoResult(fix.result?.text ?? '')?.agentId) : undefined
     const branch = aliases.get(resolved === undefined ? fix.target : knownId('paseo', unquote(resolved), hostId))
     if (branch == null || fix.time < branch.time || fix.result?.failed === true) continue
     branch.fixes.push(fix)

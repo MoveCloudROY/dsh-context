@@ -13,8 +13,9 @@ import type {
   FleetSummaryMember,
 } from '../shared/types'
 import { type ColdReadGate, makeColdReadGate } from './coldRead'
+import { cliSubagentCatalogsOf, cliSubagentTasksOf, type PendingCliSubagent } from './cliSubagents'
 import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBody, reply, revisionOf, type ObserveSession } from './postRoute'
-import { isExternalSessionId } from '../shared/external'
+import { isExternalSessionId, parseExternalSessionId, scopeExternalSessionId } from '../shared/external'
 import { makeFoldCache, type FoldCache } from './foldCache'
 import { asRecord } from './record'
 import { serviceIdentityOf } from './serviceIdentity'
@@ -261,9 +262,10 @@ class FleetFold {
   private readonly roster = new Map<string, FleetMemberInfo>()
   private readonly catalogFacts = new Map<string, MemberFact>()
   private readonly teamFacts = new Map<string, MemberFact>()
+  private readonly pendingCli = new Map<string, PendingCliSubagent[]>()
   private lastReply: { time: number; text: string } | null = null
 
-  constructor(private readonly caps: FleetCaps) {}
+  constructor(private readonly caps: FleetCaps, private readonly hostId?: string) {}
 
   private memberFactOf(id: string, name: string | undefined, createdAt: number): MemberFact {
     return { id, createdAt, ...(name === undefined ? {} : { name }) }
@@ -319,6 +321,9 @@ class FleetFold {
     for (const member of this.roster.values()) total += member.name.length + member.description.length
     for (const fact of this.catalogFacts.values()) total += (fact.label?.length ?? 0) + (fact.name?.length ?? 0)
     for (const fact of this.teamFacts.values()) total += (fact.description?.length ?? 0) + (fact.name?.length ?? 0)
+    for (const tasks of this.pendingCli.values()) {
+      for (const task of tasks) total += task.label.length + (task.resumeId?.length ?? 0) + (task.model?.length ?? 0)
+    }
     return total
   }
 
@@ -357,6 +362,35 @@ class FleetFold {
     }
     if (type === 'assistant/message') {
       this.replyOf(seq, time, data)
+      return
+    }
+    if (type === 'tool/call') {
+      if (seq < inheritedEventCount) return
+      const callId = typeof data.callId === 'string' && data.callId !== '' ? data.callId : undefined
+      const name = typeof data.name === 'string' && data.name !== '' ? data.name : undefined
+      if (callId === undefined || name === undefined) return
+      const tasks = cliSubagentTasksOf(name, data.arguments, time)
+      if (tasks.length === 0) return
+      this.pendingCli.set(callId, tasks)
+      if (this.pendingCli.size > 256) this.pendingCli.delete(this.pendingCli.keys().next().value as string)
+      return
+    }
+    if (type === 'tool/result') {
+      if (seq < inheritedEventCount || this.pendingCli.size === 0) return
+      const message = asRecord(data.message)
+      const callId = typeof message?.toolCallId === 'string' ? message.toolCallId
+        : typeof asRecord(message?.source)?.callId === 'string' ? asRecord(message?.source)?.callId as string : undefined
+      if (callId === undefined) return
+      const tasks = this.pendingCli.get(callId)
+      if (tasks === undefined) return
+      this.pendingCli.delete(callId)
+      for (const catalog of cliSubagentCatalogsOf(tasks, textOfContent(message?.content))) {
+        const childId = this.hostId === undefined ? catalog.childId : scopeExternalSessionId(catalog.childId, this.hostId)
+        if (this.catalogFacts.has(childId)) continue
+        const payload = { ...catalog, childId }
+        this.delegationAt.set(childId, { seq, time: catalog.childCreatedAt, to: childId, mode: 'external', label: catalog.label })
+        this.catalogMemberOf(seq, payload)
+      }
       return
     }
     if (type !== 'user/message') return
@@ -413,8 +447,13 @@ class FleetFold {
   }
 }
 
-export function fleetDetailOfEvents(events: readonly unknown[], mode: FleetDetailMode = 'preview', inheritedEventCount = 0): FleetDetail {
-  const fold = new FleetFold(capsOf(mode))
+export function fleetDetailOfEvents(
+  events: readonly unknown[],
+  mode: FleetDetailMode = 'preview',
+  inheritedEventCount = 0,
+  hostId?: string,
+): FleetDetail {
+  const fold = new FleetFold(capsOf(mode), hostId)
   fold.apply(events, inheritedEventCount)
   return fold.serve()
 }
@@ -484,7 +523,7 @@ function foldOf(
     entry.cursor = cursor
     return entry.fold
   }
-  const fold = new FleetFold(capsOf('preview'))
+  const fold = new FleetFold(capsOf('preview'), parseExternalSessionId(sessionId)?.hostId)
   fold.apply(events, inheritedEventCount)
   if (!live && revision === undefined) return fold
   cache.set(sessionId, {
@@ -617,12 +656,14 @@ export function watchFleetChannel(
             const rootCreatedAt = createdAtOf(observation)
             const bucket = bucketOf(counts, sessionId, rootCreatedAt)
             recordCount(bucket, sessionId, countsOf(detail, Date.now()))
+            const familyIds = new Set<string>([sessionId, ...members.map(member => member.id)])
+            for (const row of family ?? []) familyIds.add(row.id)
             const summary: FleetSummary = {
               rootId: sessionId,
               ...(rootCreatedAt === undefined ? {} : { rootCreatedAt }),
               detail,
               members,
-              familySize: family?.length ?? members.length + 1,
+              familySize: familyIds.size,
               ...(family === undefined ? {} : { family }),
               counts: knownCountsOf(bucket, [sessionId, ...members.map(member => member.id)]),
             }
@@ -653,7 +694,7 @@ export function watchFleetChannel(
               try {
                 const inheritedEventCount = inheritedOf(observation)
                 if (request.mode === 'history') {
-                  rows[id] = fleetDetailOfEvents(events, 'history', inheritedEventCount)
+                  rows[id] = fleetDetailOfEvents(events, 'history', inheritedEventCount, parseExternalSessionId(id)?.hostId)
                   continue
                 }
                 const isLive = observation?.source === 'live'
@@ -712,7 +753,7 @@ export function watchFleetChannel(
             const inheritedEventCount = inheritedOf(observation)
             const release = leaseOf(observation)
             try {
-              if (mode !== 'preview') return fleetDetailOfEvents(events, mode, inheritedEventCount)
+              if (mode !== 'preview') return fleetDetailOfEvents(events, mode, inheritedEventCount, parseExternalSessionId(sessionId)?.hostId)
               const isLive = observation?.source === 'live'
               return foldOf(
                 cache,

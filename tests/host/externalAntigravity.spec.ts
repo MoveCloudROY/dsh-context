@@ -85,7 +85,7 @@ describe('Antigravity transcripts', () => {
     await mkdir(join(root, 'empty-dir'))
     await writeFile(join(root, 'auth.json'), '{"token":"fixture"}')
     const [session] = await adapter.discover({ root: '' })
-    expect(adapter).toMatchObject({ harness: 'antigravity', version: 2 })
+    expect(adapter).toMatchObject({ harness: 'antigravity', version: 3 })
     expect(session).toMatchObject({ ref: transcript, meta: {
       id: 'ext:antigravity:conversation-1', createdAt: startMs, fidelity: 'full', cotFidelity: 'plaintext',
     } })
@@ -479,5 +479,164 @@ describe('Antigravity transcripts', () => {
     expect(await adapter.readEvents(session, { signal: control.signal })).toBeNull()
     expect(await adapter.readEvents(session, { signal: control.signal })).toBeNull()
     expect(await eventsOf(session)).toHaveLength(1)
+  })
+
+  it('catalogs direct codex exec subagents across sync, background SYSTEM_MESSAGE, resume, and truncated tool calls', async () => {
+    const syncId = '01a26bbb-065a-7231-a883-41d648fec76b'
+    const bgId = '01a26bda-c3ae-7241-b550-98af7ca2b876'
+    const resumeId = '01a2080a-1902-72f0-97ad-66e3d8b8c76d'
+    await writeSession([
+      row('PLANNER_RESPONSE', 0, {
+        created_at: '2026-04-01T00:00:01.000Z',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('codex exec -m gpt-6.2-sol "Audit phase 0"'),
+              toolSummary: JSON.stringify('Phase 0 Codex'),
+            },
+          },
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: '"codex exec \\\\\\n  -m gpt-6.2-sol \\\\\\n  -o /tmp/phase1_op.md \\\\\\n  \\"Run phase 1\\twith\\\\quote',
+              toolSummary: JSON.stringify('Phase 1A Codex'),
+            },
+          },
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify(`codex exec resume ${resumeId} "Fix the review finding"`),
+            },
+          },
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('codex --help && codex --version'),
+            },
+          },
+        ],
+      }),
+      row('GENERIC', 1, {
+        created_at: '2026-04-01T00:00:10.000Z',
+        content: `Created At: 2026-04-01T00:00:01Z\nCompleted At: 2026-04-01T00:00:10Z\nCommand exited with code 0.\n\nCommand output:\nOpenAI Codex v0.166.0\nmodel: gpt-6.2-sol\nsession id: ${syncId}\nDone\ntokens used\n12,345`,
+      }),
+      row('GENERIC', 2, {
+        status: 'RUNNING',
+        created_at: '2026-04-01T00:00:02.000Z',
+        content: 'Created At: 2026-04-01T00:00:02Z\nTool is running as a background task with task id: conversation-1/task-2',
+      }),
+      row('GENERIC', 3, {
+        created_at: '2026-04-01T00:00:12.000Z',
+        content: 'Created At: 2026-04-01T00:00:03Z\nCompleted At: 2026-04-01T00:00:12Z\nCommand exited with code 0.\n\nCommand output:\nFixed.',
+      }),
+      row('GENERIC', 4, {
+        created_at: '2026-04-01T00:00:04.000Z',
+        content: 'Command exited with code 0.\nusage: codex',
+      }),
+      row('SYSTEM_MESSAGE', 5, {
+        created_at: '2026-04-01T00:01:00.000Z',
+        content: `<SYSTEM_MESSAGE>\n[Message] content=Task id "conversation-1/task-2" finished with result:\nCommand exited with code 0.\n\nCommand output:\nmodel: gpt-6.2-sol\nsession id: ${bgId}\nAll passed\ntokens used\n201,028\n</SYSTEM_MESSAGE>`,
+      }),
+      row('PLANNER_RESPONSE', 6, {
+        created_at: '2026-04-01T00:01:05.000Z',
+        tool_calls: [{
+          name: 'run_command',
+          args: { CommandLine: JSON.stringify(`codex exec resume ${bgId} "Follow up"`) },
+        }],
+      }),
+      row('GENERIC', 7, {
+        created_at: '2026-04-01T00:01:15.000Z',
+        content: `Command exited with code 0.\nsession id: ${bgId}\nUpdated.`,
+      }),
+      row('PLANNER_RESPONSE', 8, {
+        created_at: '2026-04-01T00:01:20.000Z',
+        tool_calls: [{
+          name: 'run_command',
+          args: { CommandLine: '"codex exec \\"line\\r\\b\\f\\/\\u0026tail' },
+        }],
+      }),
+      row('GENERIC', 9, {
+        status: 'RUNNING',
+        created_at: '2026-04-01T00:01:21.000Z',
+        content: 'Tool is running as a background task with task id: conversation-1/task-9',
+      }),
+      row('SYSTEM_MESSAGE', 10, {
+        created_at: '2026-04-01T00:01:30.000Z',
+        content: '<SYSTEM_MESSAGE>\nTask id "conversation-1/task-9" finished with result:\nCommand exited with code 1.\nNo session id emitted\n</SYSTEM_MESSAGE>',
+      }),
+      row('SYSTEM_MESSAGE', 11, {
+        created_at: '2026-04-01T00:01:31.000Z',
+        content: 'Unrelated notice',
+      }),
+      row('PLANNER_RESPONSE', 12, {
+        created_at: '2026-04-01T00:01:40.000Z',
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: JSON.stringify('codex exec "No task id"') } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('codex exec "Pending bg"') } },
+        ],
+      }),
+      row('GENERIC', 13, {
+        status: 'RUNNING',
+        created_at: '2026-04-01T00:01:41.000Z',
+        content: 'Still starting without task id line',
+      }),
+      row('GENERIC', 14, {
+        status: 'RUNNING',
+        created_at: '2026-04-01T00:01:42.000Z',
+        content: 'Tool is running as a background task with task id: conversation-1/task-14',
+      }),
+      row('SYSTEM_MESSAGE', 15, {
+        created_at: '2026-04-01T00:01:45.000Z',
+        content: 'Task id "conversation-1/task-unknown" finished with result:\nOK',
+      }),
+      row('SYSTEM_MESSAGE', 16, {
+        created_at: '2026-04-01T00:01:46.000Z',
+        content: 'Plain system message while bg pending',
+      }),
+      row('SYSTEM_MESSAGE', 17, {
+        created_at: '2026-04-01T00:01:47.000Z',
+        content: `Task id "conversation-1/task-14" finished with result:\nCommand exited with code 0.\nsession id: ${bgId}\nDuplicate bg`,
+      }),
+    ])
+    const events = await eventsOf(await discovered())
+    const catalogs = events.filter(event => event.type === 'subagent/catalog').map(event => event.data)
+    expect(catalogs).toEqual([
+      {
+        version: 3,
+        childId: `ext:codex:${syncId}`,
+        childCreatedAt: Date.parse('2026-04-01T00:00:01.000Z'),
+        dispatchedAt: Date.parse('2026-04-01T00:00:01.000Z'),
+        mode: 'external',
+        origin: 'cli',
+        name: 'Phase 0 Codex',
+        label: 'Phase 0 Codex',
+        provider: 'codex',
+        model: 'gpt-6.2-sol',
+      },
+      {
+        version: 3,
+        childId: `ext:codex:${resumeId}`,
+        childCreatedAt: Date.parse('2026-04-01T00:00:01.000Z'),
+        dispatchedAt: Date.parse('2026-04-01T00:00:01.000Z'),
+        mode: 'external',
+        origin: 'cli',
+        name: 'Fix the review finding',
+        label: 'Fix the review finding',
+        provider: 'codex',
+      },
+      {
+        version: 3,
+        childId: `ext:codex:${bgId}`,
+        childCreatedAt: Date.parse('2026-04-01T00:00:01.000Z'),
+        dispatchedAt: Date.parse('2026-04-01T00:00:01.000Z'),
+        mode: 'external',
+        origin: 'cli',
+        name: 'Phase 1A Codex',
+        label: 'Phase 1A Codex',
+        provider: 'codex',
+        model: 'gpt-6.2-sol',
+      },
+    ])
   })
 })

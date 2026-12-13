@@ -7,9 +7,19 @@ import { hostFieldsOf } from './remoteScope'
 import type { DiscoveredExternalSession, OrchestratorSnapshot } from './types'
 
 export interface PaseoOverlay extends Pick<ExternalSessionMeta, 'hostId' | 'hostLabel'> {
+  orchestrator?: 'paseo'
   title?: string
   projectRoot?: string
   parentSession?: string
+}
+
+export interface DiscoveredCatalogEdge {
+  parentId: string
+  childId: string
+  dispatchedAt?: number
+  label?: string
+  provider?: string
+  model?: string
 }
 
 interface Delegation {
@@ -18,6 +28,7 @@ interface Delegation {
   childCreatedAt: number
   dispatchedAt: number
   mode: 'external'
+  origin?: 'cli'
   name: string
   label: string
   provider?: string
@@ -35,30 +46,49 @@ function nativeKey(harness: HarnessKind, id: string, hostId = ''): string {
   return `${hostId}\0${harness}:${id}`
 }
 
+function hasCycle(parents: ReadonlyMap<string, string>, parentId: string, childId: string): boolean {
+  let ancestor: string | undefined = parentId
+  const visited = new Set([childId])
+  while (ancestor !== undefined && !visited.has(ancestor)) {
+    visited.add(ancestor)
+    ancestor = parents.get(ancestor)
+  }
+  return ancestor !== undefined
+}
+
 export function mergeTopology(
   external: readonly DiscoveredExternalSession[],
   snapshot: OrchestratorSnapshot | readonly OrchestratorSnapshot[] | undefined,
   native: readonly HeaderFacts[],
+  discoveredEdges: readonly DiscoveredCatalogEdge[] = [],
 ): ExternalTopology {
   const overlays = new Map<string, PaseoOverlay>()
   const stubs = new Map<string, DiscoveredExternalSession>()
   const delegations = new Map<string, Delegation[]>()
   const aliases = new Map<string, string>()
   const snapshots = snapshot === undefined ? [] : 'nodes' in snapshot ? [snapshot] : snapshot
-  if (snapshots.length > 0) {
-    const targets = new Map<string, Pick<ExternalSessionMeta, 'createdAt' | 'parentSession'> & { id: string }>()
-    const parents = new Map<string, string>()
-    for (const { meta } of external) {
-      const parsed = parseExternalSessionId(meta.id)
-      if (parsed === null || parsed.source === 'paseo') continue
+  const parents = new Map<string, string>()
+  const linked = new Set<string>()
+  const known = new Map<string, { createdAt: number; hostId?: string; hostLabel?: string; title?: string }>()
+  const targets = new Map<string, Pick<ExternalSessionMeta, 'createdAt' | 'parentSession'> & { id: string }>()
+  for (const { meta } of external) {
+    known.set(meta.id, {
+      createdAt: meta.createdAt,
+      ...hostFieldsOf(meta),
+      ...(meta.title === undefined ? {} : { title: meta.title }),
+    })
+    const parsed = parseExternalSessionId(meta.id)
+    if (parsed !== null && parsed.source !== 'paseo') {
       targets.set(nativeKey(parsed.source, parsed.nativeId, parsed.hostId), meta)
-      if (meta.parentSession !== undefined && meta.origin === 'subagent') parents.set(meta.id, meta.parentSession)
     }
-    for (const meta of native) {
-      targets.set(nativeKey('dsh', meta.id), meta)
-      if (meta.parentSession !== undefined && meta.origin === 'subagent') parents.set(meta.id, meta.parentSession)
-    }
-    const linked = new Set<string>()
+    if (meta.parentSession !== undefined && meta.origin === 'subagent') parents.set(meta.id, meta.parentSession)
+  }
+  for (const meta of native) {
+    known.set(meta.id, { createdAt: meta.createdAt })
+    targets.set(nativeKey('dsh', meta.id), meta)
+    if (meta.parentSession !== undefined && meta.origin === 'subagent') parents.set(meta.id, meta.parentSession)
+  }
+  if (snapshots.length > 0) {
     for (const { projects, workspaces, nodes, edges } of snapshots) {
       const projectRoots = new Map(projects.map(project => [project.id, project.root]))
       const workspaceRoots = new Map(workspaces.map(workspace => [
@@ -74,12 +104,15 @@ export function mergeTopology(
         const id = target?.id ?? session.id
         const createdAt = target?.createdAt ?? session.createdAt
         const overlay: PaseoOverlay = overlays.get(id) ?? hostFieldsOf(session)
+        overlay.orchestrator = 'paseo'
         const projectRoot = workspaceRoots.get(node.workspaceId ?? '')
         if (session.title !== undefined) overlay.title ??= session.title
         if (projectRoot !== undefined) overlay.projectRoot ??= projectRoot
         overlays.set(id, overlay)
-        if (target === undefined) stubs.set(id, { ref: node.id, meta: { ...session, fidelity: 'metadata-only', cotFidelity: 'none' } })
-        else if (session.hostId !== undefined) aliases.set(session.id, id)
+        if (target === undefined) {
+          stubs.set(id, { ref: node.id, meta: { ...session, fidelity: 'metadata-only', cotFidelity: 'none' } })
+          known.set(id, { createdAt, ...hostFieldsOf(session), ...(session.title === undefined ? {} : { title: session.title }) })
+        } else if (session.hostId !== undefined) aliases.set(session.id, id)
         const hostId = session.hostId ?? ''
         const hostNodes = byHost.get(hostId) ?? new Map<string, LinkedNode>()
         hostNodes.set(node.id, { node, id, createdAt })
@@ -90,15 +123,9 @@ export function mergeTopology(
           const parent = hostNodes.get(edge.parentId)
           const child = hostNodes.get(edge.childId)
           if (parent === undefined || child === undefined || linked.has(child.id)) continue
-          const known = parents.get(child.id)
-          if (known !== undefined && known !== parent.id) continue
-          let ancestor: string | undefined = parent.id
-          const visited = new Set([child.id])
-          while (ancestor !== undefined && !visited.has(ancestor)) {
-            visited.add(ancestor)
-            ancestor = parents.get(ancestor)
-          }
-          if (ancestor !== undefined) continue
+          const knownParent = parents.get(child.id)
+          if (knownParent !== undefined && knownParent !== parent.id) continue
+          if (hasCycle(parents, parent.id, child.id)) continue
           const list = delegations.get(parent.id) ?? []
           linked.add(child.id)
           parents.set(child.id, parent.id)
@@ -122,12 +149,43 @@ export function mergeTopology(
       }
     }
   }
+  for (const edge of discoveredEdges) {
+    const parentId = aliases.get(edge.parentId) ?? edge.parentId
+    const childId = aliases.get(edge.childId) ?? edge.childId
+    const parent = known.get(parentId)
+    const child = known.get(childId)
+    if (parent === undefined || child === undefined || parent.hostId !== child.hostId || linked.has(childId)) continue
+    const knownParent = parents.get(childId)
+    if (knownParent !== undefined && knownParent !== parentId) continue
+    if (hasCycle(parents, parentId, childId)) continue
+    linked.add(childId)
+    parents.set(childId, parentId)
+    const overlay: PaseoOverlay = overlays.get(childId) ?? hostFieldsOf(child)
+    overlay.parentSession = parentId
+    if (edge.label !== undefined) overlay.title ??= edge.label
+    overlays.set(childId, overlay)
+    const list = delegations.get(parentId) ?? []
+    const name = edge.label ?? child.title ?? childId
+    list.push({
+      version: 3,
+      childId,
+      childCreatedAt: child.createdAt,
+      dispatchedAt: edge.dispatchedAt ?? child.createdAt,
+      mode: 'external',
+      origin: 'cli',
+      name,
+      label: name,
+      ...(edge.provider === undefined ? {} : { provider: edge.provider }),
+      ...(edge.model === undefined ? {} : { model: edge.model }),
+    })
+    delegations.set(parentId, list)
+  }
   const rows = new Map<string, FleetFamilyRow>()
   const children = new Map<string, FleetFamilyRow[]>()
   const addRow = (row: FleetFamilyRow): void => {
     const overlay = overlays.get(row.id)
     if (overlay !== undefined) {
-      row.orchestrator = 'paseo'
+      if (overlay.orchestrator === 'paseo') row.orchestrator = 'paseo'
       if (row.title === undefined && overlay.title !== undefined) row.title = overlay.title
       if (overlay.parentSession !== undefined) row.parentId = overlay.parentSession
     }
@@ -191,7 +249,7 @@ export function overlaySession(session: HostSession, overlay: PaseoOverlay): Hos
   return {
     ...session,
     title: session.explicitTitle ?? overlay.title ?? session.title,
-    orchestrator: 'paseo',
+    ...(overlay.orchestrator === 'paseo' ? { orchestrator: 'paseo' as const } : {}),
     ...hostFieldsOf(overlay),
     ...(overlay.projectRoot === undefined ? {} : { projectRoot: overlay.projectRoot }),
     ...(overlay.parentSession === undefined ? {} : { parentSession: overlay.parentSession, origin: 'subagent' }),
