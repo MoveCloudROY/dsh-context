@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { asPlainObject, stringOf } from '../../shared/decode'
+import { createPaseoSocketSession, type PaseoSocketFactory, type PaseoSocketSession } from './paseoRelaySocket'
 import type {
   CommandResult,
   CommandRunner,
@@ -22,6 +23,10 @@ import type {
 export const ALLOWED_MAX_FILE_BYTES = 64 * 1024 * 1024
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024
 const SSH_LIST_BYTES = 1024 * 1024
+const SOCKET_CHUNK_BYTES = 1024 * 1024
+const SOCKET_LIST_BYTES = 1024 * 1024
+const SOCKET_BATCH_BYTES = 1024 * 1024
+const SOCKET_EXCHANGE_TIMEOUT = 45_000
 const RELAY_BYTES = 512 * 1024
 const RELAY_WIRE_BYTES = 56 * 1024
 const RELAY_LIST_BYTES = 256 * 1024
@@ -290,7 +295,7 @@ def listing(cursor, limit, identify, prefixes=None):
                 os.close(directory)
     return b'{"more":false,"files":[' + b",".join(rows) + b"]}"
 
-def chunk(rel, absolute, offset, count, wire_limit=None):
+def chunk(rel, absolute, offset, count, wire_limit=None, level=None):
     if not allowed(rel):
         raise ValueError("File is outside the allowed paths")
     for logical, physical, _ in roots:
@@ -306,13 +311,13 @@ def chunk(rel, absolute, offset, count, wire_limit=None):
         data = file.read(length)
         if len(data) != length:
             raise ValueError("File was truncated during the read")
-    level = 6 if wire_limit else 1
-    compressed = gzip.compress(data, compresslevel=level)
+    compress_level = level if level else (6 if wire_limit else 1)
+    compressed = gzip.compress(data, compresslevel=compress_level)
     while wire_limit and len(compressed) > wire_limit and length > 1:
         next_len = max(1, (length * wire_limit) // (len(compressed) + 1))
         length = next_len if next_len < length else length // 2
         data = data[:length]
-        compressed = gzip.compress(data, compresslevel=level)
+        compressed = gzip.compress(data, compresslevel=compress_level)
     return struct.pack(">Q", info.st_size) + compressed
 
 def probe():
@@ -327,7 +332,7 @@ def probe():
         pass
     return json.dumps(info).encode()
 
-def read_batch(items, limit):
+def read_batch(items, limit, level=1):
     out = []
     total = 0
     for rel, absolute in items:
@@ -353,11 +358,11 @@ def read_batch(items, limit):
         total += len(data)
         if total >= limit:
             break
-    return gzip.compress(json.dumps(out, separators=(",", ":")).encode(), compresslevel=1)
+    return gzip.compress(json.dumps(out, separators=(",", ":")).encode(), compresslevel=level)
 
 def dispatch(mode, args, nonce):
     action = {
-        "list": lambda: gzip.compress(listing(*args), compresslevel=1),
+        "list": lambda: gzip.compress(listing(*args), compresslevel=6),
         "chunk": lambda: chunk(*args),
         "batch": lambda: read_batch(*args),
         "probe": probe,
@@ -376,6 +381,13 @@ try:
     if len(sys.argv) > 1:
         dispatch(*json.loads(sys.argv[1]))
     else:
+        try:
+            import termios
+            attrs = termios.tcgetattr(0)
+            attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(0, termios.TCSANOW, attrs)
+        except Exception:
+            pass
         print("DSHCTX_" + "READY:" + base64.b64encode(probe()).decode() + ":END", flush=True)
         parts = []
         for line in sys.stdin:
@@ -521,16 +533,18 @@ async function listFiles(
 
 async function readChunk(
   read: RemoteRead, limit: number, entry: Pick<RemoteFileEntry, 'relPath' | 'absPath'>,
-  offset: number, maxBytes: number, signal: AbortSignal | undefined, wireLimit?: number,
+  offset: number, maxBytes: number, signal: AbortSignal | undefined, wireLimit?: number, compressLevel?: number,
 ): Promise<RemoteChunkResult | null> {
   const { relPath, absPath } = entry
   if (!isAllowedRemoteRelPath(relPath) || !matchesAbsolutePath(relPath, absPath)) return null
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(maxBytes)) return null
   if (maxBytes < 1 || maxBytes > MAX_CHUNK_BYTES) return null
   const count = Math.min(maxBytes, limit)
-  const args: RemoteArgs = wireLimit === undefined
-    ? [relPath, absPath, offset, count]
-    : [relPath, absPath, offset, count, wireLimit]
+  const args: RemoteArgs = wireLimit !== undefined
+    ? [relPath, absPath, offset, count, wireLimit]
+    : compressLevel !== undefined
+      ? [relPath, absPath, offset, count, 0, compressLevel]
+      : [relPath, absPath, offset, count]
   const frame = await read('chunk', args, signal)
   if (frame === null || frame.length < 8) return null
   const size = Number(frame.readBigUInt64BE())
@@ -547,6 +561,7 @@ async function readBatch(
   limit: number,
   entries: readonly Pick<RemoteFileEntry, 'relPath' | 'absPath'>[],
   signal: AbortSignal | undefined,
+  compressLevel?: number,
 ): Promise<RemoteBatchItem[] | null> {
   const valid = entries
     .slice(0, MAX_BATCH_FILES)
@@ -554,7 +569,8 @@ async function readBatch(
   if (valid.length === 0) return []
   const allowed = new Set(valid.map(entry => entry.relPath))
   const pairs: ReadonlyArray<readonly [string, string]> = valid.map(({ relPath, absPath }) => [relPath, absPath])
-  const frame = await read('batch', [pairs, limit], signal)
+  const args: RemoteArgs = compressLevel === undefined ? [pairs, limit] : [pairs, limit, compressLevel]
+  const frame = await read('batch', args, signal)
   if (frame === null) return null
   const rows = parseCliJson(inflate(frame, limit * 2 + 65_536))
   if (!Array.isArray(rows) || rows.length > valid.length) return null
@@ -621,21 +637,147 @@ function relayReadyInfo(data: Buffer): RemoteDaemonInfo | null {
   return daemonInfo(Buffer.from(text.slice(start, end), 'base64')) ?? {}
 }
 
+function isAborted(signal: AbortSignal): boolean {
+  return signal.aborted
+}
+
 export function createPaseoRelayTransport(
   endpoint: string,
-  runner: CommandRunner = runCommand,
+  runner?: CommandRunner,
   fallbackTerminal = true,
+  socketFactory?: PaseoSocketFactory,
 ): RemoteTransport {
+  const exec = runner ?? runCommand
+  const hasSocket = socketFactory !== undefined || runner === undefined
+  const createSocket: PaseoSocketFactory = socketFactory ?? createPaseoSocketSession
   const lifetime = new AbortController()
   let pending = Promise.resolve<unknown>(null)
   let terminal:
     | { name: string; id?: string; ready: false }
     | { name: string; id: string; ready: true; info: RemoteDaemonInfo }
     | null = null
+  let socket: { session: PaseoSocketSession; info: RemoteDaemonInfo; worker: boolean } | null = null
+  let socketDisabled = !hasSocket
   const call = (args: readonly string[], signal?: AbortSignal, timeoutMs = TERMINAL_TIMEOUT) => isRemoteEndpointArgument(endpoint)
-    ? invoke(runner, 'paseo', ['--host', endpoint, ...args], timeoutMs, signal)
+    ? invoke(exec, 'paseo', ['--host', endpoint, ...args], timeoutMs, signal)
     : Promise.resolve(null)
   const cli = async (args: readonly string[], signal?: AbortSignal, timeoutMs?: number) => stdoutOf(await call(args, signal, timeoutMs))
+
+  async function closeSocket(): Promise<void> {
+    if (socket === null) return
+    const current = socket.session
+    socket = null
+    await current.close()
+  }
+
+  async function connectSocket(signal: AbortSignal): Promise<RemoteDaemonInfo | 'fallback' | null> {
+    if (socket !== null) return socket.info
+    const session = createSocket(endpoint)
+    if (session === null) {
+      socketDisabled = true
+      return 'fallback'
+    }
+    const outcome = await session.connect(signal)
+    if (outcome.status === 'connected') {
+      socket = { session, info: outcome.info, worker: false }
+      return outcome.info
+    }
+    if (outcome.status === 'legacy' || outcome.status === 'fallback') {
+      socketDisabled = true
+      return 'fallback'
+    }
+    return null
+  }
+
+  async function ensureSocketWorker(signal: AbortSignal): Promise<PaseoSocketSession | 'fallback' | null> {
+    const info = await connectSocket(signal)
+    if (info === 'fallback' || info === null || socket === null) return info === 'fallback' ? 'fallback' : null
+    if (socket.worker) return socket.session
+    const { session } = socket
+    const name = `dsh-ctx-sync-${randomBytes(8).toString('hex')}`
+    const direct = await session.openTerminal({ cwd: '/', name, command: 'python3', args: ['-u', '-c', remoteProgram] }, signal)
+    if (direct !== null) {
+      socket.worker = true
+      return session
+    }
+    if (isAborted(signal)) {
+      await closeSocket()
+      return null
+    }
+    const shell = await session.openTerminal({ cwd: '/', name: `dsh-ctx-sync-${randomBytes(8).toString('hex')}` }, signal)
+    if (shell === null) {
+      await closeSocket()
+      if (isAborted(signal)) return null
+      socketDisabled = true
+      return 'fallback'
+    }
+    const boot = randomBytes(8).toString('hex')
+    const bootToken = `DSHCTX_BOOT:${boot}`
+    let tail = ''
+    const booted = await session.sendTerminalAndWait(
+      [relayLauncher(boot)],
+      (latest) => {
+        const window = tail + relayText(Buffer.from(latest))
+        tail = window.slice(-96)
+        return window.includes(bootToken) ? true : null
+      },
+      CAPTURE_TIMEOUT,
+      signal,
+    )
+    if (booted !== true) {
+      await closeSocket()
+      if (isAborted(signal)) return null
+      socketDisabled = true
+      return 'fallback'
+    }
+    tail = ''
+    const ready = await session.sendTerminalAndWait(
+      relayBatches(relayLines(encodedScript, 'END')),
+      (latest, all) => {
+        const window = tail + relayText(Buffer.from(latest))
+        tail = window.slice(-96)
+        return window.includes(':END') ? relayReadyInfo(Buffer.from(all())) : null
+      },
+      CAPTURE_TIMEOUT,
+      signal,
+    )
+    if (ready === null) {
+      await closeSocket()
+      if (isAborted(signal)) return null
+      socketDisabled = true
+      return 'fallback'
+    }
+    socket.worker = true
+    return session
+  }
+
+  async function exchangeSocket(
+    session: PaseoSocketSession,
+    mode: RemoteMode,
+    args: RemoteArgs,
+    signal: AbortSignal,
+  ): Promise<Buffer | 'error' | null> {
+    for (let attempt = 0; attempt < FRAME_ATTEMPTS; attempt++) {
+      const nonce = randomBytes(8).toString('hex')
+      const input = gzipSync(JSON.stringify([mode, args, nonce])).toString('base64')
+      const endMarker = `DSHCTX_END:${nonce}`
+      const errMarker = `DSHCTX_ERR:${nonce}`
+      let tail = ''
+      const frame = await session.sendTerminalAndWait(
+        relayBatches(relayLines(input, '.')),
+        (latest, all) => {
+          const window = tail + relayText(Buffer.from(latest))
+          tail = window.slice(-96)
+          if (!window.includes(endMarker) && !window.includes(errMarker)) return null
+          return relayFrame(Buffer.from(all()), nonce)
+        },
+        SOCKET_EXCHANGE_TIMEOUT,
+        signal,
+      )
+      if (frame !== 'mismatch') return frame
+    }
+    return null
+  }
 
   async function pollCapture<T>(
     id: string, signal: AbortSignal, parse: (output: Buffer) => T | null,
@@ -706,7 +848,7 @@ export function createPaseoRelayTransport(
     if (result.code === 0 || error?.code === 'TERMINAL_NOT_FOUND') terminal = null
   }
 
-  const read: RemoteRead = (mode, args, signal) => {
+  const readCli: RemoteRead = (mode, args, signal) => {
     const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
     const task = pending.then(async () => {
       if (combined.aborted) return null
@@ -718,10 +860,45 @@ export function createPaseoRelayTransport(
     return task
   }
 
+  const readSocket: RemoteRead = (mode, args, signal) => {
+    const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+    const task = pending.then(async () => {
+      if (combined.aborted) return null
+      const session = await ensureSocketWorker(combined).catch(() => null)
+      if (session === null || session === 'fallback') return null
+      const data = await exchangeSocket(session, mode, args, combined).catch(() => null)
+      if (data === null) await closeSocket()
+      return data === 'error' ? null : data
+    })
+    pending = task.then(() => null)
+    return task
+  }
+
+  const ensureSocketReady = (signal?: AbortSignal): Promise<boolean> => {
+    if (socket !== null && socket.worker) return Promise.resolve(true)
+    const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+    const task = pending.then(async () => {
+      if (combined.aborted) return false
+      const session = await ensureSocketWorker(combined).catch(() => null)
+      return session !== null && session !== 'fallback'
+    })
+    pending = task.then(() => null)
+    return task
+  }
+
   return {
     kind: 'relay',
     async probe(signal) {
       const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+      if (!socketDisabled) {
+        const socketTask = pending.then(async () => {
+          if (combined.aborted) return null
+          return connectSocket(combined).catch(() => 'fallback' as const)
+        })
+        pending = socketTask.then(() => null)
+        const outcome = await socketTask
+        if (outcome !== 'fallback') return outcome
+      }
       const status = await call(['status', '--json'], combined)
       const parsed = asPlainObject(parseCliJson(status === null ? null : status.stdout))
       if (parsed !== null && parsed.error === undefined && parsed.connectedDaemon !== undefined && parsed.connectedDaemon !== 'reachable') {
@@ -741,19 +918,43 @@ export function createPaseoRelayTransport(
       pending = task.then(() => null)
       return task
     },
-    listFiles: (filter, signal) => listFiles(read, RELAY_LIST_BYTES, filter?.sessionIds, filter?.prefixes, signal),
-    readChunk: (entry, offset, maxBytes, signal) => readChunk(read, RELAY_BYTES, entry, offset, maxBytes, signal, RELAY_WIRE_BYTES),
-    readBatch: (entries, signal) => readBatch(read, RELAY_BATCH_BYTES, entries, signal),
+    listFiles(filter, signal) {
+      if (socketDisabled) return listFiles(readCli, RELAY_LIST_BYTES, filter?.sessionIds, filter?.prefixes, signal)
+      return ensureSocketReady(signal).then(ready => ready
+        ? listFiles(readSocket, SOCKET_LIST_BYTES, filter?.sessionIds, filter?.prefixes, signal)
+        : socketDisabled
+          ? listFiles(readCli, RELAY_LIST_BYTES, filter?.sessionIds, filter?.prefixes, signal)
+          : null)
+    },
+    readChunk(entry, offset, maxBytes, signal) {
+      if (socketDisabled) return readChunk(readCli, RELAY_BYTES, entry, offset, maxBytes, signal, RELAY_WIRE_BYTES)
+      return ensureSocketReady(signal).then(ready => ready
+        ? readChunk(readSocket, SOCKET_CHUNK_BYTES, entry, offset, maxBytes, signal, undefined, 6)
+        : socketDisabled
+          ? readChunk(readCli, RELAY_BYTES, entry, offset, maxBytes, signal, RELAY_WIRE_BYTES)
+          : null)
+    },
+    readBatch(entries, signal) {
+      if (socketDisabled) return readBatch(readCli, RELAY_BATCH_BYTES, entries, signal)
+      return ensureSocketReady(signal).then(ready => ready
+        ? readBatch(readSocket, SOCKET_BATCH_BYTES, entries, signal, 6)
+        : socketDisabled
+          ? readBatch(readCli, RELAY_BATCH_BYTES, entries, signal)
+          : null)
+    },
     async dispose() {
       lifetime.abort()
-      const cleanup = pending.then(killTerminal)
+      const cleanup = pending.then(async () => {
+        await closeSocket()
+        await killTerminal()
+      })
       pending = cleanup
       await cleanup
     },
   }
 }
 
-export function createRemoteTransport(spec: RemotePaseoSpec, runner: CommandRunner = runCommand): RemoteTransport {
+export function createRemoteTransport(spec: RemotePaseoSpec, runner?: CommandRunner): RemoteTransport {
   if (spec.transport === 'ssh') return createSshTransport(spec.endpoint, runner)
   const relay = createPaseoRelayTransport(spec.endpoint, runner, spec.sshTarget === undefined)
   if (spec.sshTarget === undefined) return relay

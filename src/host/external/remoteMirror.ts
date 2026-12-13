@@ -297,7 +297,7 @@ export class RemoteMirrorManager {
   constructor(options: MirrorOptions = {}) {
     this.#base = resolve(options.rootDir ?? storagePathOf('remote-paseo'))
     this.#maxBytes = options.maxBytesPerHost ?? 512 * 1024 * 1024
-    this.#chunkBytes = options.chunkBytes ?? 512 * 1024
+    this.#chunkBytes = options.chunkBytes ?? 1024 * 1024
     this.#transportFactory = options.transportFactory ?? createRemoteTransport
     this.#now = options.now ?? Date.now
     this.#onChange = options.onChange
@@ -700,7 +700,7 @@ export class RemoteMirrorManager {
       let cursor = 0
       while (cursor < small.length) {
         signal.throwIfAborted()
-        const slice = small.slice(cursor, cursor + 32)
+        const slice = small.slice(cursor, cursor + 64)
         const batch = await transport.readBatch(slice, signal)
         if (batch === null || batch.length === 0) {
           for (let index = cursor; index < small.length; index++) fallback.push(small[index])

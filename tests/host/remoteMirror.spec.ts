@@ -137,7 +137,7 @@ describe('remote mirror scope and reuse', () => {
     expect(await manager.syncHost('missing')).toBe(false)
     expect(await manager.syncHost(hostId)).toBe(true)
     expect(fixture.readChunk.mock.calls.map(([entry, offset, bytes]) => [entry.relPath, offset, bytes])).toEqual(
-      [...paseo.map(file => file.entry.relPath), codex, claude, child, antigravity].map(path => [path, 0, 512 * 1024]),
+      [...paseo.map(file => file.entry.relPath), codex, claude, child, antigravity].map(path => [path, 0, 1024 * 1024]),
     )
     expect(fixture.listFiles.mock.calls.map(([filter]) => filter)).toEqual([
       { prefixes: ['paseo'] },
