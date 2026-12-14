@@ -9,6 +9,8 @@ import {
   lowerModelId,
   normalizeModelId,
   orgOf,
+  stripEffortSuffixes,
+  stripShortDate,
   suffixKeys,
 } from './priceIdentity'
 
@@ -210,24 +212,65 @@ function hasSuffixKey(mid: string, key: string): boolean {
   return suffixKeys(mid).includes(key)
 }
 
+function canonicalStemOf(branch: Branch, mid: string): string | undefined {
+  const canonical = canonicalOf(branch, mid)
+  if (canonical === undefined || labOf(canonical) !== branch.pid.toLowerCase()) return undefined
+  return normalizeModelId(bareModelOf(canonical))
+}
+
+function lookupBranchKey(branch: Branch, key: string): BranchLookup {
+  for (const match of [
+    (mid: string) => normalizeModelId(mid) === key,
+    (mid: string) => hasSuffixKey(normalizeModelId(mid), key),
+  ]) {
+    const picked = pickCandidates(collectBranch(branch, match))
+    if (picked.kind === 'miss') continue
+    if (picked.kind === 'ambiguous') return picked
+    return { kind: 'hit', face: faceOf(picked.candidate, 'branch-normalized', 'medium') }
+  }
+  return { kind: 'miss' }
+}
+
+function lookupBranchCanonical(branch: Branch, key: string): BranchLookup {
+  if (branch.canonical === undefined) return { kind: 'miss' }
+  for (const match of [
+    (mid: string) => canonicalStemOf(branch, mid) === key,
+    (mid: string) => {
+      const stem = canonicalStemOf(branch, mid)
+      return stem !== undefined && stripShortDate(stem) === key
+    },
+  ]) {
+    const picked = pickCandidates(collectBranch(branch, match))
+    if (picked.kind === 'miss') continue
+    if (picked.kind === 'ambiguous') return picked
+    return { kind: 'hit', face: faceOf(picked.candidate, 'branch-normalized', 'medium') }
+  }
+  return { kind: 'miss' }
+}
+
 function lookupBranch(branch: Branch, model: string): BranchLookup {
   const lower = lowerModelId(model)
-  const normalized = normalizeModelId(model)
-  const stages: ReadonlyArray<{
+  const exactStages: ReadonlyArray<{
     match: (mid: string) => boolean
     via: PriceVia
-    confidence: PriceConfidence
   }> = [
-    { match: mid => lowerModelId(mid) === lower, via: 'direct', confidence: 'high' },
-    { match: mid => hasSuffixKey(lowerModelId(mid), lower), via: 'branch-suffix', confidence: 'high' },
-    { match: mid => normalizeModelId(mid) === normalized, via: 'branch-normalized', confidence: 'medium' },
-    { match: mid => hasSuffixKey(normalizeModelId(mid), normalized), via: 'branch-normalized', confidence: 'medium' },
+    { match: mid => lowerModelId(mid) === lower, via: 'direct' },
+    { match: mid => hasSuffixKey(lowerModelId(mid), lower), via: 'branch-suffix' },
   ]
-  for (const stage of stages) {
+  for (const stage of exactStages) {
     const picked = pickCandidates(collectBranch(branch, stage.match))
     if (picked.kind === 'miss') continue
     if (picked.kind === 'ambiguous') return picked
-    return { kind: 'hit', face: faceOf(picked.candidate, stage.via, stage.confidence) }
+    return { kind: 'hit', face: faceOf(picked.candidate, stage.via, 'high') }
+  }
+  const normalized = normalizeModelId(model)
+  const stripped = stripEffortSuffixes(normalized)
+  const keys = stripped === normalized ? [normalized] : [normalized, stripped]
+  for (const key of keys) {
+    const match = lookupBranchKey(branch, key)
+    if (match.kind !== 'miss') return match
+    const canonical = lookupBranchCanonical(branch, key)
+    if (canonical.kind !== 'miss') return canonical
   }
   return { kind: 'miss' }
 }
@@ -259,9 +302,16 @@ function catalogCandidates(book: ModelBook, model: string): PriceCandidate[] {
     if (bareExact.length > 0) return bareExact
   }
   const normalized = normalizeModelId(model)
-  const normalizedExact = collectCatalog(book, mid => normalizeModelId(mid) === normalized)
-  if (normalizedExact.length > 0) return normalizedExact
-  return bare === lower ? [] : collectCatalog(book, mid => normalizeModelId(mid) === normalizeModelId(bare))
+  const bareNorm = bare === lower ? normalized : normalizeModelId(bare)
+  const targets = [normalized]
+  for (const target of [bareNorm, stripEffortSuffixes(normalized), stripEffortSuffixes(bareNorm)]) {
+    if (!targets.includes(target)) targets.push(target)
+  }
+  for (const target of targets) {
+    const found = collectCatalog(book, mid => normalizeModelId(mid) === target)
+    if (found.length > 0) return found
+  }
+  return []
 }
 
 function labsOf(candidates: readonly PriceCandidate[]): Set<string> {

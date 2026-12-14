@@ -8,7 +8,7 @@ import { type ContextTimeline, type RequestRecord, type ContextBreakdown, type S
 import { anchoredParts, billedParts, officialParts, partsOf, type PartsPart } from '../../src/client/categories'
 import { createContextSettings } from '../../src/client/settings'
 import { watchPlacement } from '../../src/client/placement'
-import { bareModelOf, familyVendorOf, isSubscriptionPlanProvider, labOf, lowerModelId, normalizeModelId, orgOf, suffixKeys } from '../../src/shared/priceIdentity'
+import { bareModelOf, familyVendorOf, isSubscriptionPlanProvider, labOf, lowerModelId, normalizeModelId, orgOf, stripEffortSuffixes, stripShortDate, suffixKeys } from '../../src/shared/priceIdentity'
 import { canOpenPathsOf, openChildAsideVia, openPathVia, openPluginSettings, openResourceVia, openSessionVia, subagentChatAddressOf, type ClientCtx } from '../../src/client/services'
 import { COMMANDS_ROUTE } from '../../src/client/apiRoutes'
 import { commandPageOf, makeCommandPager } from '../../src/client/commandPages'
@@ -549,6 +549,29 @@ describe('normalizeModelId', () => {
     assert.equal(normalizeModelId('claude-sonnet-4.5-latest'), 'claude-sonnet-4-5')
     assert.equal(normalizeModelId('deepseek-v4p1-flash'), 'deepseek-v4-1-flash')
     assert.equal(normalizeModelId('__weird__--model__'), 'weird-model')
+  })
+
+  test('stripEffortSuffixes drops trailing effort and tier qualifiers while preserving model names and billing variants', () => {
+    assert.equal(stripEffortSuffixes('gemini-4-neon-xhigh'), 'gemini-4-neon')
+    assert.equal(stripEffortSuffixes('gemini-4-neon-high'), 'gemini-4-neon')
+    assert.equal(stripEffortSuffixes('gemini-4-argon-medium'), 'gemini-4-argon')
+    assert.equal(stripEffortSuffixes('gemini-4-carbon-low'), 'gemini-4-carbon')
+    assert.equal(stripEffortSuffixes('gemini-4-neon-minimal'), 'gemini-4-neon')
+    assert.equal(stripEffortSuffixes('gemini-4-hydrogen-tiered-high'), 'gemini-4-hydrogen')
+    assert.equal(stripEffortSuffixes('gemini-4-neon-20260709-xhigh'), 'gemini-4-neon')
+    assert.equal(stripEffortSuffixes('gemini-4-neon'), 'gemini-4-neon')
+    assert.equal(stripEffortSuffixes('high'), 'high')
+    assert.equal(stripEffortSuffixes('qwen3-8-max'), 'qwen3-8-max')
+    assert.equal(stripEffortSuffixes('claude-sonnet-4-5:free'), 'claude-sonnet-4-5:free')
+  })
+
+  test('stripShortDate drops MMDD and YYMM release tags without touching years or sizes', () => {
+    assert.equal(stripShortDate('deepseek-v4-1-flash-1017'), 'deepseek-v4-1-flash')
+    assert.equal(stripShortDate('deepseek-v4-pro-0813'), 'deepseek-v4-pro')
+    assert.equal(stripShortDate('mistral-large-2512'), 'mistral-large')
+    assert.equal(stripShortDate('deep-research-preview-04-2026'), 'deep-research-preview-04-2026')
+    assert.equal(stripShortDate('acme-private-model-2099'), 'acme-private-model-2099')
+    assert.equal(stripShortDate('model-4096'), 'model-4096')
   })
 })
 

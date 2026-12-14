@@ -537,3 +537,22 @@ test('catalogs direct codex exec and claude -p subagents invoked from Codex shel
     { childId: `ext:claude:${claudeChild}`, mode: 'external', label: 'Summarize', provider: 'claude' },
   ])
 })
+
+test('infers provider from model family when session_meta omits model_provider while keeping explicit providers', async () => {
+  await write(ROLLOUT,
+    meta({ id: NATIVE_ID }),
+    row('turn_context', { turn_id: 't1', model: 'gemini-4-neon-high' }),
+    row('turn_context', { turn_id: 't2', model: 'custom-local' }),
+    row('turn_context', { turn_id: 't3', model: 'claude-opus-5-5', model_provider: 'custom-gw' }),
+    row('turn_context', { turn_id: 't4', model: 'gemini-4-argon' }),
+  )
+  const events = await read(await discover())
+  const configs = events.filter(entry => entry.type === 'request/header').map(entry => (entry.data as { header: { config: unknown } }).header.config)
+  expect(configs).toEqual([
+    { provider: 'openai' },
+    { provider: 'google', model: 'gemini-4-neon-high' },
+    { provider: 'openai', model: 'custom-local' },
+    { provider: 'custom-gw', model: 'claude-opus-5-5' },
+    { provider: 'custom-gw', model: 'gemini-4-argon' },
+  ])
+})

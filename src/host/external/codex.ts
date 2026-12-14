@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { asPlainObject, stringOf } from '../../shared/decode'
 import { isExternalSessionId, type ExternalContentBlock } from '../../shared/external'
 import { parseCallArgs } from '../../shared/fileOps'
+import { familyVendorOf } from '../../shared/priceIdentity'
 import { cliSubagentCatalogsOf, cliSubagentTasksOf, type PendingCliSubagent } from '../cliSubagents'
 import type { CanonicalEvent, DiscoveredExternalSession, ExternalContentQuery, HarnessAdapter } from './types'
 
@@ -330,6 +331,7 @@ class RolloutFold {
   private task: 'untracked' | 'open' | 'closed' = 'untracked'
   private contextWindow: number | undefined
   private config: Record<string, string> = {}
+  private explicitProvider = false
   private readonly tools = new Map<string, Json>()
   private hasHeader = false
   private readonly ledger = new UsageLedger()
@@ -487,7 +489,9 @@ class RolloutFold {
 
   accept(timestamp: number, type: string, payload: RecordValue): EventData[] {
     if (type === 'session_meta') {
-      this.config = { provider: stringOf(payload.model_provider) ?? 'openai' }
+      const provider = stringOf(payload.model_provider)
+      this.explicitProvider = provider !== undefined
+      this.config = { provider: provider ?? 'openai' }
       const instructions = stringOf(asPlainObject(payload.base_instructions)?.text) ?? stringOf(payload.base_instructions)
       if (instructions !== undefined) {
         this.emit(timestamp, 'system/message', { message: { role: 'system', content: contentOf(instructions) } }, 'append')
@@ -500,12 +504,14 @@ class RolloutFold {
       if (turnId !== undefined && turnId !== this.turnId) this.turnOf(turnId)
       const model = stringOf(payload.model)
       const provider = stringOf(payload.model_provider)
+      if (provider !== undefined) this.explicitProvider = true
+      const nextProvider = provider ?? (this.explicitProvider || model === undefined ? undefined : (familyVendorOf(model) ?? 'openai'))
       const reasoningEffort = stringOf(payload.effort)
       const { reasoningEffort: _priorEffort, ...config } = this.config
       this.config = {
         ...config,
         ...(model === undefined ? {} : { model }),
-        ...(provider === undefined ? {} : { provider }),
+        ...(nextProvider === undefined ? {} : { provider: nextProvider }),
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       }
       this.header(timestamp)

@@ -639,4 +639,17 @@ describe('Antigravity transcripts', () => {
       },
     ])
   })
+
+  it('attributes non-Gemini models to their family vendor while keeping google as fallback', async () => {
+    await writeSession([
+      row('PLANNER_RESPONSE', 1, { model: 'claude-opus-5-5', content: 'Hi' }),
+      row('PLANNER_RESPONSE', 2, { model: 'custom-internal', content: 'Bye' }),
+    ])
+    const events = await eventsOf(await discovered())
+    const headers = events.filter(entry => entry.type === 'request/header').map(entry => (entry.data as { header: { config: unknown } }).header.config)
+    expect(headers).toEqual([
+      { model: 'claude-opus-5-5', provider: 'anthropic' },
+      { model: 'custom-internal', provider: 'google' },
+    ])
+  })
 })

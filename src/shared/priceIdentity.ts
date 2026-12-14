@@ -17,6 +17,10 @@ const RESOURCE_SUFFIXES = [
   /-\d{6}$/,
 ] as const
 
+const EFFORT_SUFFIX = /-(?:xhigh|high|medium|low|minimal|tiered)$/i
+
+const SHORT_DATE_SUFFIX = /-(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|2[4-9](?:0[1-9]|1[0-2]))$/
+
 const FAMILY_VENDORS: ReadonlyArray<readonly [prefix: string, vendor: string]> = [
   ['codestral-', 'mistral'],
   ['pixtral-', 'mistral'],
@@ -95,6 +99,16 @@ export function normalizeModelId(id: string): string {
   out = out.replace(/[._]/g, '-')
   out = out.replace(/-+/g, '-').replace(/^-|-$/g, '')
   return out
+}
+
+export function stripEffortSuffixes(id: string): string {
+  let out = id
+  while (EFFORT_SUFFIX.test(out)) out = out.replace(EFFORT_SUFFIX, '')
+  return out === id ? out : normalizeModelId(out)
+}
+
+export function stripShortDate(id: string): string {
+  return id.replace(SHORT_DATE_SUFFIX, '')
 }
 
 export function suffixKeys(key: string): string[] {

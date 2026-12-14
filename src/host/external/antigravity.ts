@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { asPlainObject, stringOf } from '../../shared/decode'
 import { type ExternalContentBlock, type ExternalContentResponse, type ExternalSessionId, isExternalSessionId } from '../../shared/external'
+import { familyVendorOf } from '../../shared/priceIdentity'
 import {
   antigravityTaskFinishOf,
   antigravityTaskStartOf,
@@ -293,7 +294,7 @@ async function* entriesOf(rows: AsyncIterable<Row>, fallbackTime: number): Async
       yield entry('step/start', { turn, step }, undefined, Math.min(previousTime ?? timestamp, timestamp))
       const nextModel = stringOf(data.model)
       if (nextModel !== undefined && nextModel !== model) {
-        yield entry('request/header', { header: { config: { model: nextModel, provider: 'google' } }, reason: model === undefined ? 'initial' : 'change' })
+        yield entry('request/header', { header: { config: { model: nextModel, provider: familyVendorOf(nextModel) ?? 'google' } }, reason: model === undefined ? 'initial' : 'change' })
         model = nextModel
       }
       const calls = callsOf(data).map((value, index) => {

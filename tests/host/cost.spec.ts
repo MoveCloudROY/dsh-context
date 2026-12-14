@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { type CatalogService } from '../../src/host/catalog'
 import { createCostSource, withCost, withDetailCost } from '../../src/host/cost'
-import { pricesBookOf, type ModelBook } from '../../src/shared/pricing'
+import { priceFaceOf, priceResolutionOf, pricesBookOf, type ModelBook } from '../../src/shared/pricing'
 import { type SessionCostUsage } from '../../src/shared/types'
 
 describe('cost', () => {
@@ -169,6 +169,123 @@ describe('host cost source plumbing', () => {
     assert.equal(ensures, 2)
     version = 7
     assert.equal(cost.version?.(), 7)
+  })
+})
+
+describe('effort suffix, canonical stem, and provider alias fallbacks', () => {
+  const FALLBACK_BOOK = pricesBookOf({
+    google: {
+      models: {
+        'gemini-4-neon': { cost: { input: 3, output: 15, cache_read: 0.15 }, canonical_model_id: 'google/gemini-4-neon' },
+        'gemini-4-hydrogen': { cost: { input: 1.5, output: 7.5, cache_read: 0.075 }, canonical_model_id: 'google/gemini-4-hydrogen' },
+      },
+    },
+    'nano-gpt': {
+      models: {
+        'google/gemini-3.1-pro-preview-high': { cost: { input: 2.5, output: 14 }, canonical_model_id: 'google/gemini-3.1-pro-preview' },
+        'google/gemini-3.1-pro-preview': { cost: { input: 2, output: 12 }, canonical_model_id: 'google/gemini-3.1-pro-preview' },
+      },
+    },
+    deepseek: {
+      models: {
+        'deepseek-v4-flash': { cost: { input: 0.15, output: 0.6, cache_read: 0.003 }, canonical_model_id: 'deepseek/deepseek-v4.1-flash-1017' },
+        'deepseek-flash': { cost: { input: 0.15, output: 0.6, cache_read: 0.003 }, canonical_model_id: 'deepseek/deepseek-v4.1-flash-1017' },
+        'deepseek-v4-pro': { cost: { input: 0.66, output: 1.98 }, canonical_model_id: 'deepseek/deepseek-v4-pro-0813' },
+      },
+    },
+    vercel: {
+      models: {
+        'deepseek/deepseek-v4.1-flash-1017': { cost: { input: 0.3, output: 1.2 }, canonical_model_id: 'deepseek/deepseek-v4.1-flash-1017' },
+        'deepseek/deepseek-v4.1-flash-1017-fast': { cost: { input: 0.6, output: 2.4 }, canonical_model_id: 'deepseek/deepseek-v4.1-flash-1017' },
+        'google/gemini-4-neon': { cost: { input: 3, output: 15 }, canonical_model_id: 'google/gemini-4-neon' },
+      },
+    },
+    opencode: {
+      models: {
+        'mimo-v2.5-free': { cost: { input: 0, output: 0 }, canonical_model_id: 'xiaomi/mimo-v2.5' },
+        'google/gemini-4-neon': { cost: { input: 3, output: 15 }, canonical_model_id: 'google/gemini-4-neon' },
+      },
+    },
+    openrouter: {
+      models: {
+        'meta/muse-ember-1.1:free': { cost: { input: 0, output: 0 }, canonical_model_id: 'meta/muse-ember-1.1' },
+        'google/gemini-4-neon': { cost: { input: 3, output: 15 }, canonical_model_id: 'google/gemini-4-neon' },
+      },
+    },
+    inco: {
+      models: {
+        'deepseek-v4.1-flash:fast': { cost: { input: 0.6, output: 2.4 }, canonical_model_id: 'deepseek/deepseek-v4.1-flash-1017' },
+        'google/gemini-4-neon': { cost: { input: 3, output: 15 }, canonical_model_id: 'google/gemini-4-neon' },
+      },
+    },
+    xiaomi: { models: { 'mimo-v2.5': { cost: { input: 0.14, output: 0.28 }, canonical_model_id: 'xiaomi/mimo-v2.5' } } },
+    meta: { models: { 'muse-ember-1.1': { cost: { input: 1.25, output: 4.25 }, canonical_model_id: 'meta/muse-ember-1.1' } } },
+    openai: {
+      models: {
+        'gpt-6.2-sol': { cost: { input: 2, output: 10, cache_read: 0.1 }, canonical_model_id: 'openai/gpt-6.2-sol' },
+        'gpt-daybreak-red-latest': { cost: { input: 12.5, output: 75 }, canonical_model_id: 'openai/gpt-5.6-cyber' },
+      },
+    },
+    acme: {
+      models: {
+        'foo': { cost: { input: 1, output: 2 }, canonical_model_id: 'acme/foo' },
+        'foo-special': { cost: { input: 5, output: 10 }, canonical_model_id: 'acme/foo-medium' },
+        'bar-a': { cost: { input: 1, output: 2 }, canonical_model_id: 'acme/bar-0813' },
+        'bar-b': { cost: { input: 3, output: 6 }, canonical_model_id: 'acme/bar-0813' },
+        'dup-1.0': { cost: { input: 1, output: 2 } },
+        'dup-1-0': { cost: { input: 3, output: 6 } },
+      },
+    },
+    zai: { models: { 'glm-5.3': { cost: { input: 1.4, output: 4.4 }, canonical_model_id: 'zhipuai/glm-5.3' } } },
+    xai: { models: { 'grok-4.6': { cost: { input: 2, output: 6 }, canonical_model_id: 'xai/grok-4.6' } } },
+    alibaba: { models: { qwen3: { cost: { input: 0.5, output: 1.5 }, canonical_model_id: 'alibaba/qwen3' } } },
+    solo: { models: { 'only-high': { cost: { input: 1, output: 2 } } } },
+  })
+
+  test('strips effort and tier suffixes as a fallback while letting exact listings win and blocking reverse or -max matches', () => {
+    assert.deepEqual(priceFaceOf(FALLBACK_BOOK, 'google', 'gemini-4-neon-xhigh'), {
+      pid: 'google',
+      mid: 'gemini-4-neon',
+      rate: { hit: 0.15, miss: 3, write: 3, out: 15 },
+      via: 'branch-normalized',
+      confidence: 'medium',
+      canonical: 'google/gemini-4-neon',
+    })
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'google', 'gemini-4-hydrogen-tiered-high')?.mid, 'gemini-4-hydrogen')
+    assert.equal(priceFaceOf(FALLBACK_BOOK, '', 'gemini-4-neon-xhigh')?.pid, 'google')
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'proxy', 'unknown-org/gemini-4-hydrogen-tiered-high')?.pid, 'google')
+    assert.deepEqual(priceFaceOf(FALLBACK_BOOK, 'nano-gpt', 'google/gemini-3.1-pro-preview-high'), {
+      pid: 'nano-gpt',
+      mid: 'google/gemini-3.1-pro-preview-high',
+      rate: { hit: 2.5, miss: 2.5, write: 2.5, out: 14 },
+      via: 'direct',
+      confidence: 'high',
+      canonical: 'google/gemini-3.1-pro-preview',
+    })
+    assert.deepEqual(priceResolutionOf(FALLBACK_BOOK, 'solo', 'only'), { kind: 'unpriced', miss: { reason: 'model-unknown' } })
+    assert.deepEqual(priceResolutionOf(FALLBACK_BOOK, 'alibaba', 'qwen3-max'), { kind: 'unpriced', miss: { reason: 'model-unknown' } })
+  })
+
+  test('resolves maker-owned canonical stems without letting reseller variants hijack paid queries or losing to effort stripping', () => {
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'deepseek', 'deepseek-v4.1-flash-1017')?.rate.miss, 0.15)
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'deepseek-official', 'deepseek-v4.1-flash')?.rate.miss, 0.15)
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'deepseek', 'deepseek-v4.1-flash-xhigh')?.rate.miss, 0.15)
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'custom', 'deepseek-v4.1-flash')?.pid, 'deepseek')
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'vercel', 'deepseek-v4.1-flash')?.pid, 'deepseek')
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'opencode', 'mimo-v2.5')?.pid, 'xiaomi')
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'openrouter', 'meta/muse-ember-1.1')?.pid, 'meta')
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'inco', 'deepseek-v4.1-flash')?.pid, 'deepseek')
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'acme', 'foo-medium')?.mid, 'foo-special')
+    assert.deepEqual(priceResolutionOf(FALLBACK_BOOK, 'acme', 'bar'), { kind: 'unpriced', miss: { reason: 'ambiguous', candidates: 2 } })
+    assert.deepEqual(priceResolutionOf(FALLBACK_BOOK, 'acme', 'dup_1_0'), { kind: 'unpriced', miss: { reason: 'ambiguous', candidates: 2 } })
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'openai', 'gpt-5.6-cyber')?.mid, 'gpt-daybreak-red-latest')
+    assert.deepEqual(priceResolutionOf(FALLBACK_BOOK, 'deepseek', 'deepseek-v4.1-flash-0731'), { kind: 'unpriced', miss: { reason: 'model-unknown' } })
+  })
+
+  test('maps openai-codex, z-ai, and x-ai provider aliases to their models.dev branches', () => {
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'openai-codex', 'gpt-6.2-sol')?.pid, 'openai')
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'z-ai', 'glm-5.3')?.pid, 'zai')
+    assert.equal(priceFaceOf(FALLBACK_BOOK, 'x-ai', 'grok-4.6')?.pid, 'xai')
   })
 })
 })

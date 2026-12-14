@@ -38,6 +38,8 @@ The right side is the exact registry face shown in the tooltip.
 | `opencode` / `claude-sonnet-5` | `opencode` / `claude-sonnet-5` | direct (Zen listing) |
 | `opencode-go` / `glm-5.3` | `opencode-go` / `glm-5.3` | direct (Zen Go listing) |
 | `anthropic` / `claude-sonnet-4.5` | `anthropic` / `claude-sonnet-4-5-20250929` | normalized spelling |
+| `google` / `gemini-4-neon-xhigh` | `google` / `gemini-4-neon` | normalized effort/tier suffix fallback |
+| `deepseek` / `deepseek-v4.1-flash` | `deepseek` / `deepseek-v4-flash` | canonical ID fallback |
 | `openrouter` / `anthropic/claude-sonnet-4.5` | `openrouter` / `anthropic/claude-sonnet-4.5` | direct (model keeps its slash) |
 | `unknown` / `acme-private-model-2099` | — | not in the book |
 
