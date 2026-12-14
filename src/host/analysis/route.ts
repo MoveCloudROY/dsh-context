@@ -9,12 +9,15 @@ import { asRecord } from '../record'
 import { serviceIdentityOf } from '../serviceIdentity'
 import { analyzeCot } from './cot'
 import { analyzeDelegation } from './delegation'
+import { analyzeSemantics } from './semantics'
+import { watchSemanticAiChannel } from './semanticAi'
 import { analyzeSkills } from './skills'
 import { analyzeTaskFlow } from './taskFlow'
 
 export const ANALYSIS_ROUTE = '/api/dsh-context/analysis'
 
-const MAX_CHILDREN = 16
+const MAX_CHILDREN = 64
+const CHILD_READ_CONCURRENCY = 8
 const MAX_CACHE_BYTES = 32 * 1024 * 1024
 const LARGE_LOG_EVENTS = 2000
 const READ_OPTIONS = { projectionMode: 'none' } as const
@@ -61,7 +64,8 @@ function analysisObservationOf(value: unknown): AnalysisObservation | null {
   return { events, inheritedEventCount }
 }
 
-function childIdsOf(parent: AnalysisObservation, sessionId: string): Set<string> {
+function childIdsOf(parent: AnalysisObservation, sessionId: string): { ids: Set<string>; total: number } {
+  const all = new Set<string>()
   const ids = new Set<string>()
   const { events, inheritedEventCount } = parent
   for (let i = inheritedEventCount; i < events.length; i++) {
@@ -69,10 +73,10 @@ function childIdsOf(parent: AnalysisObservation, sessionId: string): Set<string>
     if (event?.type !== 'subagent/catalog') continue
     const id = asRecord(event.data)?.childId
     if (!isRequestSessionId(id) || id === sessionId) continue
-    ids.add(id)
-    if (ids.size === MAX_CHILDREN) break
+    all.add(id)
+    if (ids.size < MAX_CHILDREN) ids.add(id)
   }
-  return ids
+  return { ids, total: all.size }
 }
 
 async function withChildren(
@@ -83,18 +87,26 @@ async function withChildren(
   const children = new Map<string, AnalysisObservation>()
   const revisions: [string, string][] = []
   const releases: (() => void)[] = []
+  const ordered = [...ids]
   try {
-    for (const id of ids) {
-      try {
-        const observed = await observe(id, READ_OPTIONS)
-        releases.push(leaseOf(observed))
-        const child = analysisObservationOf(observed)
-        if (child === null) continue
-        children.set(id, child)
-        const revision = revisionOf(observed)
-        if (revision !== undefined) revisions.push([id, revision])
-      } catch {
-        continue
+    for (let i = 0; i < ordered.length; i += CHILD_READ_CONCURRENCY) {
+      const batch = ordered.slice(i, i + CHILD_READ_CONCURRENCY)
+      const results = await Promise.all(batch.map(async (id) => {
+        try {
+          const observed = await observe(id, READ_OPTIONS)
+          const release = leaseOf(observed)
+          const child = analysisObservationOf(observed)
+          return { id, release, child, revision: child === null ? undefined : revisionOf(observed) }
+        } catch {
+          return null
+        }
+      }))
+      for (const item of results) {
+        if (item === null) continue
+        releases.push(item.release)
+        if (item.child === null) continue
+        children.set(item.id, item.child)
+        if (item.revision !== undefined) revisions.push([item.id, item.revision])
       }
     }
     await run(children, revisions.length === ids.size ? JSON.stringify(revisions) : undefined)
@@ -158,15 +170,25 @@ async function analyzeSession(
     for (const part of requested) {
       switch (part) {
         case 'cot': await serve(part, revision, () => analyzeCot(events, cotOptionsOf(source))); break
+        case 'semantics': await serve(part, revision, () => analyzeSemantics(events)); break
         case 'skills': await serve(part, revision, () => analyzeSkills(events as Parameters<typeof analyzeSkills>[0])); break
         case 'taskFlow': await serve(part, revision, () => analyzeTaskFlow(events)); break
-        case 'delegation':
-          await withChildren(observe, childIdsOf(parent, sessionId), (children, key) => serve(
-            part, revision === undefined ? undefined : key, () => analyzeDelegation(events, {
-              children, inheritedEventCount, ...(hostId === undefined ? {} : { hostId }),
-            }),
+        case 'delegation': {
+          const discovered = childIdsOf(parent, sessionId)
+          await withChildren(observe, discovered.ids, (children, key) => serve(
+            part, revision === undefined ? undefined : key, () => {
+              const res = analyzeDelegation(events, {
+                children, inheritedEventCount, ...(hostId === undefined ? {} : { hostId }),
+              })
+              if (discovered.total > 0) {
+                res.analyzedChildCount = children.size
+                res.totalChildCount = discovered.total
+              }
+              return res
+            },
           ))
           break
+        }
       }
     }
     if (revision !== undefined && Object.keys(additions).length !== 0) {
@@ -218,4 +240,5 @@ export function watchAnalysisChannel(ctx: Context, options: AnalysisRouteOptions
       }
     },
   })
+  watchSemanticAiChannel(ctx, options)
 }

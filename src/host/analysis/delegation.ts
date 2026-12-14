@@ -68,6 +68,8 @@ export interface DelegationAnalysis {
   completedReviewLoopCount: number
   findings: DelegationFinding[]
   findingCount: number
+  analyzedChildCount?: number
+  totalChildCount?: number
 }
 
 type ChildObservation = { events: readonly unknown[]; inheritedEventCount?: number }

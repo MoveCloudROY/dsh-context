@@ -102,13 +102,105 @@ export function useFleetMemberFocus(sessionId: string | undefined): string | nul
   return id
 }
 
+export type AnalysisSubView = 'overview' | 'semantics' | 'loops' | 'fleet' | 'drift' | 'skills'
+
+export interface AnalysisReturnItem {
+  readonly seq: number
+  readonly step?: number
+  readonly title: string
+  readonly tag?: string
+  readonly findingKey: string
+}
+
+export interface AnalysisReturnState {
+  readonly sessionId: string
+  readonly subView: AnalysisSubView
+  readonly severity: string
+  readonly interactionIndex: number | null
+  readonly selectedFindingKey: string | null
+  readonly scrollTop: number
+  readonly items: readonly AnalysisReturnItem[]
+  readonly index: number
+}
+
+const analysisReturnMap = new Map<string, AnalysisReturnState>()
+const analysisRestoreMap = new Map<string, AnalysisReturnState>()
+const analysisReturnListeners = new Set<() => void>()
+
+function emitAnalysisReturn(): void {
+  for (const listener of analysisReturnListeners) listener()
+}
+
+export function setAnalysisReturn(state: AnalysisReturnState): void {
+  analysisReturnMap.set(state.sessionId, state)
+  trimRetentionMap(analysisReturnMap, 'analysisReturn')
+  emitAnalysisReturn()
+}
+
+export function currentAnalysisReturn(sessionId: string): AnalysisReturnState | null {
+  return analysisReturnMap.get(sessionId) ?? null
+}
+
+export function clearAnalysisReturn(sessionId: string): void {
+  if (!analysisReturnMap.delete(sessionId)) return
+  emitAnalysisReturn()
+}
+
+export function stepAnalysisReturn(sessionId: string, delta: -1 | 1): AnalysisReturnItem | null {
+  const current = analysisReturnMap.get(sessionId)
+  if (current === undefined || current.items.length === 0) return null
+  const nextIndex = Math.max(0, Math.min(current.items.length - 1, current.index + delta))
+  if (nextIndex === current.index) return null
+  const item = current.items[nextIndex]
+  analysisReturnMap.set(sessionId, { ...current, index: nextIndex, selectedFindingKey: item.findingKey })
+  emitAnalysisReturn()
+  requestContextFocus(sessionId, item.seq, 'step', { overview: false })
+  return item
+}
+
+export function useAnalysisReturn(sessionId: string | undefined): AnalysisReturnState | null {
+  const [state, setState] = useState<AnalysisReturnState | null>(null)
+  useEffect(() => {
+    if (sessionId === undefined || sessionId === '') {
+      setState(null)
+      return undefined
+    }
+    const sync = (): void => { setState(currentAnalysisReturn(sessionId)) }
+    sync()
+    analysisReturnListeners.add(sync)
+    return () => { analysisReturnListeners.delete(sync) }
+  }, [sessionId])
+  return state
+}
+
+export function takeAnalysisRestore(sessionId: string): AnalysisReturnState | null {
+  const state = analysisRestoreMap.get(sessionId)
+  if (state === undefined) return null
+  analysisRestoreMap.delete(sessionId)
+  return state
+}
+
+export function returnToAnalysis(sessionId: string, onReturn: () => void): void {
+  const current = analysisReturnMap.get(sessionId)
+  if (current !== undefined) {
+    analysisRestoreMap.set(sessionId, current)
+    trimRetentionMap(analysisRestoreMap, 'analysisRestore')
+    analysisReturnMap.delete(sessionId)
+    emitAnalysisReturn()
+  }
+  onReturn()
+}
+
 registerRetentionCleanup(() => {
   pendingFocus.clear()
   pendingView.clear()
   memberFocus.clear()
+  analysisReturnMap.clear()
+  analysisRestoreMap.clear()
   focusListeners.clear()
   viewListeners.clear()
   memberListeners.clear()
+  analysisReturnListeners.clear()
 })
 
 export function openContextSidebar(ctx: ClientCtx): boolean {

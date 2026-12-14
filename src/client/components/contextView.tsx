@@ -61,6 +61,7 @@ import { dnaDeltaMaximaOf, timelineBandsOf } from '../dna'
 import type { TimelineBand } from '../dna'
 
 import { openFleetView, subscribeContextFocus, takeContextFocusRequest, useFleetMemberFocus, type ContextFocusRequest } from '../viewFocus'
+import { AnalysisReturnBar } from './analysisReturnBar'
 import { revealInScrollParent } from '../revealScroll'
 import { makeErrorBoundary } from './errorBoundary'
 import { trimRetentionMap } from '../retention'
@@ -863,6 +864,13 @@ export function makeContextView(
 
     return (
       <div className="lc-root" ref={rootRef}>
+        {inSidebar ? null : (
+          <AnalysisReturnBar
+            sessionId={typeof sessionId === 'string' ? sessionId : undefined}
+            t={t}
+            onReturn={props.onReturnAnalysis}
+          />
+        )}
 
         {inSidebar ? null : (
           <div className="lc-cols lc-head">

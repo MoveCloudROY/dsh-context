@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react'
+import { parseExternalSessionId } from '../../shared/external'
 import type { FleetFamilyRow } from '../../shared/types'
 import { prepareExternalSession } from '../externalSources'
 import { fmtBytes } from '../format'
@@ -135,8 +136,35 @@ export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, Fl
               )}
               <code>{active.id}</code>
             </div>
-          ) : view === 'analysis' ? <AnalysisView sessionId={active.id} t={t} onJump={() => { setView('context') }} />
-            : <ContextView sessionId={active.id} onOpenFleet={() => { setView('fleet') }} />}
+          ) : view === 'analysis' ? (
+            <AnalysisView
+              sessionId={active.id}
+              t={t}
+              onJump={() => { setView('context') }}
+              onOpenSession={(id, title) => {
+                const parsed = parseExternalSessionId(id)
+                const source = parsed?.source ?? active.source
+                const hostId = parsed?.hostId ?? active.hostId
+                const hostLabel = hostId === active.hostId ? active.hostLabel : hostId
+                onOpenExternal({
+                  id,
+                  source,
+                  title,
+                  ...(hostId === undefined ? {} : { hostId }),
+                  ...(hostLabel === undefined ? {} : { hostLabel }),
+                  fidelity: source === 'paseo' ? 'metadata-only' : 'full',
+                  cotFidelity: source === 'codex' ? 'summary' : source === 'paseo' ? 'none' : 'plaintext',
+                  updatedAt: Date.now(),
+                })
+              }}
+            />
+          ) : (
+            <ContextView
+              sessionId={active.id}
+              onOpenFleet={() => { setView('fleet') }}
+              onReturnAnalysis={() => { setView('analysis') }}
+            />
+          )}
       </div>
     </section>
   )

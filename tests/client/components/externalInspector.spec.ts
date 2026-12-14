@@ -27,7 +27,10 @@ test('renders metadata, switches views locally, and handles back without opening
   const onBack = vi.fn()
   const onOpenExternal = vi.fn()
   const props = {
-    ContextView: (p: ContextViewProps) => h('button', { onClick: p.onOpenFleet }, 'Context ' + p.sessionId),
+    ContextView: (p: ContextViewProps) => h('div', null,
+      h('button', { onClick: p.onOpenFleet }, 'Context ' + p.sessionId),
+      h('button', { 'data-return': '1', onClick: p.onReturnAnalysis }, 'Back to analysis'),
+    ),
     FleetView: ({ onOpenExternal: onOpen }: FleetViewProps) =>
       h('button', { onClick: () => { onOpen?.(stub) } }, 'Fleet body'),
     t: makeKit().t,
@@ -43,11 +46,25 @@ test('renders metadata, switches views locally, and handles back without opening
   await click(query(view.container, '.lc-ext-scroll button'))
   expect(onOpenExternal).toHaveBeenCalledWith(stub)
   await click(query(view.container, '.lc-ext-tabs button'))
-  expect(text(query(view.container, '.lc-ext-scroll'))).toBe('Context ' + full.id)
+  expect(text(query(view.container, '.lc-ext-scroll'))).toContain('Context ' + full.id)
   const fetch = vi.fn((_route: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as { sessionId: string; parts: string[] }
-    const value = body.parts[0] === 'cot' ? { version: 1, sessionId: body.sessionId,
-      parts: { cot: { cotFidelity: 'summary', findings: [{ seq: 17, kind: 'plan-drift' }] } } } : null
+    const out: Record<string, unknown> = {}
+    if (body.parts.includes('cot')) out.cot = { cotFidelity: 'summary', findings: [{ seq: 17, kind: 'plan-drift' }] }
+    if (body.parts.includes('delegation')) {
+      out.delegation = {
+        branchCount: 1, peakConcurrency: 1, serialWaitMs: 0, overlapRate: 0,
+        reviewLoopCount: 0, completedReviewLoopCount: 0, findingCount: 0,
+        concurrency: [], reviewLoops: [], findings: [],
+        branches: [
+          { source: 'codex', dispatchSeq: 2, dispatchedAt: 1, status: 'completed', childId: 'ext:codex:sub-1', label: 'Sub worker' },
+          { source: 'paseo', dispatchSeq: 3, dispatchedAt: 2, status: 'failed', childId: 'ext:paseo@citrus:sub-2' },
+          { source: 'claude', dispatchSeq: 4, dispatchedAt: 3, status: 'completed', childId: 'ext:claude:sub-3', label: 'Claude child' },
+          { source: 'claude', dispatchSeq: 5, dispatchedAt: 4, status: 'completed', childId: 'plain-child', label: 'Plain' },
+        ],
+      }
+    }
+    const value = Object.keys(out).length === 0 ? null : { version: 1, sessionId: body.sessionId, parts: out }
     return Promise.resolve(Response.json({ ok: true, value }))
   })
   vi.stubGlobal('fetch', fetch)
@@ -58,6 +75,14 @@ test('renders metadata, switches views locally, and handles back without opening
   await click(query(view.container, '.lc-analysis-action'))
   expect(text(query(view.container, '.lc-ext-tabs [aria-pressed=true]'))).toBe('Context')
   expect(takeContextFocusRequest(full.id)).toEqual({ mode: 'step', seq: 17, overview: false })
+  await click(query(view.container, '[data-return="1"]'))
+  expect(text(query(view.container, '.lc-ext-tabs [aria-pressed=true]'))).toBe('Analysis')
+  await click(query(view.container, '.lc-an-preview-card .lc-an-link-btn'))
+  const openBtns = queryAll(view.container, '.lc-an-fleet-actions button:last-child')
+  for (const btn of openBtns) await click(btn)
+  expect(onOpenExternal).toHaveBeenCalledWith(expect.objectContaining({ id: 'ext:codex:sub-1', source: 'codex', title: 'Sub worker' }))
+  expect(onOpenExternal).toHaveBeenCalledWith(expect.objectContaining({ id: 'ext:paseo@citrus:sub-2', source: 'paseo', hostId: 'citrus', fidelity: 'metadata-only', cotFidelity: 'none' }))
+  expect(onOpenExternal).toHaveBeenCalledWith(expect.objectContaining({ id: 'plain-child', source: 'codex', title: 'Plain' }))
   await click(query(view.container, '.lc-ext-back'))
   expect(onBack).toHaveBeenCalledTimes(1)
   await view.unmount()

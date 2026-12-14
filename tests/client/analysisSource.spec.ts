@@ -1,6 +1,6 @@
 import { act, createElement as h } from 'react'
 import { afterEach, expect, test, vi } from 'vitest'
-import { useAnalysisPart } from '../../src/client/analysisSource'
+import { useAnalysisBundle, useAnalysisPart, useSemanticAi } from '../../src/client/analysisSource'
 import { disposeRetention, RETENTION } from '../../src/client/retention'
 import type { AnalysisPart } from '../../src/shared/analysis'
 import { click, flush, mount, query } from './helpers/kit'
@@ -172,4 +172,155 @@ test('expires individual parts and evicts the least recently used session past e
   await flush()
   await open('1')
   expect(fetch).toHaveBeenCalledTimes(14)
+})
+
+test('useAnalysisBundle fetches all parts in one call, caches durable bundles, retries, and handles errors', async () => {
+  vi.useFakeTimers()
+  const fullParts = {
+    cot: { cotFidelity: 'plaintext', findings: [] },
+    semantics: { interactions: [], steps: [] },
+    skills: { rows: [], findings: [] },
+    taskFlow: { tasks: [], phases: [], transitions: [], findings: [] },
+    delegation: { branches: [], reviewLoops: [], findings: [] },
+  }
+  const fetch = vi.fn((_route: string, init: RequestInit) => {
+    const { sessionId } = requestOf(init)
+    return Promise.resolve(Response.json({ ok: true, value: { version: 1, sessionId, revision: 'rev1', parts: fullParts } }))
+  })
+  vi.stubGlobal('fetch', fetch)
+
+  function BundleProbe({ id, enabled = true }: { id: string; enabled?: boolean }) {
+    const { parts, loading, error, retry } = useAnalysisBundle(id, enabled)
+    return h('button', { onClick: retry }, loading ? 'loading' : error ? 'error' : parts === null ? 'null' : 'ready')
+  }
+
+  const m = await mount(h(BundleProbe, { id: 'b1', enabled: false }))
+  expect(m.container.textContent).toBe('null')
+  expect(fetch).not.toHaveBeenCalled()
+  await m.update(h(BundleProbe, { id: 'b1', enabled: true }))
+  expect(m.container.textContent).toBe('ready')
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(requestOf(fetch.mock.calls[0][1]).parts).toEqual(['cot', 'semantics', 'skills', 'taskFlow', 'delegation'])
+
+  await m.unmount()
+  const m2 = await mount(h(BundleProbe, { id: 'b1', enabled: true }))
+  expect(m2.container.textContent).toBe('ready')
+  expect(fetch).toHaveBeenCalledTimes(1)
+
+  fetch.mockResolvedValueOnce(Response.json({ ok: true, value: { version: 1, sessionId: 'b2', parts: {} } }))
+  await m2.update(h(BundleProbe, { id: 'b2', enabled: true }))
+  expect(m2.container.textContent).toBe('error')
+  await click(query(m2.container, 'button'))
+  expect(m2.container.textContent).toBe('ready')
+
+  fetch.mockResolvedValueOnce(Response.json({ ok: true, value: { version: 1, sessionId: 'b3b', revision: 'rev-partial', parts: { cot: fullParts.cot } } }))
+  await m2.update(h(BundleProbe, { id: 'b3b', enabled: true }))
+  expect(m2.container.textContent).toBe('ready')
+
+  fetch.mockResolvedValueOnce(Response.json({ ok: true, value: null }))
+  await m2.update(h(BundleProbe, { id: 'b3', enabled: true }))
+  expect(m2.container.textContent).toBe('null')
+
+  for (const invalid of [
+    { version: 2, sessionId: 'b4', parts: fullParts },
+    { version: 1, sessionId: 'b4', parts: null },
+    { version: 1, sessionId: 'b4', parts: { cot: { cotFidelity: 'bad', findings: [] } } },
+  ]) {
+    fetch.mockResolvedValueOnce(Response.json({ ok: true, value: invalid }))
+    await m2.update(h(BundleProbe, { id: 'b4', enabled: true }))
+    expect(m2.container.textContent).toBe('error')
+    await m2.update(h(BundleProbe, { id: 'b4', enabled: false }))
+  }
+
+  fetch.mockResolvedValueOnce(Response.json({
+    ok: true,
+    value: { version: 1, sessionId: 'b4-partial', parts: { cot: { cotFidelity: 'bad', findings: [] }, skills: fullParts.skills } },
+  }))
+  await m2.update(h(BundleProbe, { id: 'b4-partial', enabled: true }))
+  expect(m2.container.textContent).toBe('ready')
+
+  let resPending!: (r: Response) => void
+  let rejPending!: (e: Error) => void
+  fetch.mockImplementationOnce(() => new Promise<Response>((r) => { resPending = r }))
+  await m2.update(h(BundleProbe, { id: 'b5', enabled: true }))
+  await m2.update(h(BundleProbe, { id: 'b5', enabled: false }))
+  await act(async () => { resPending(Response.json({ ok: true, value: { version: 1, sessionId: 'b5', parts: fullParts } })) })
+
+  fetch.mockImplementationOnce(() => new Promise<Response>((_r, rej) => { rejPending = rej }))
+  await m2.update(h(BundleProbe, { id: 'b6', enabled: true }))
+  await m2.update(h(BundleProbe, { id: 'b6', enabled: false }))
+  await act(async () => { rejPending(new Error('aborted')) })
+  await m2.unmount()
+})
+
+test('useSemanticAi never auto-fetches, submits on demand, handles errors, and resets on session change', async () => {
+  const fetch = vi.fn()
+  vi.stubGlobal('fetch', fetch)
+
+  function AiProbe({ id }: { id: string }) {
+    const ai = useSemanticAi(id)
+    return h('div', null,
+      h('button', { 'data-run': '1', onClick: () => { ai.run('split') } }, 'run'),
+      h('button', { 'data-force': '1', onClick: () => { ai.run('split', true) } }, 'force'),
+      h('button', { 'data-empty': '1', onClick: () => { ai.run('   ') } }, 'empty'),
+      h('button', { 'data-clear': '1', onClick: ai.clear }, 'clear'),
+      h('span', null, ai.loading ? 'loading' : ai.error ? 'error' : ai.data?.status ?? 'idle'),
+    )
+  }
+
+  const m = await mount(h(AiProbe, { id: 's1' }))
+  expect(fetch).not.toHaveBeenCalled()
+  expect(query(m.container, 'span').textContent).toBe('idle')
+  await click(query(m.container, '[data-empty]'))
+  expect(fetch).not.toHaveBeenCalled()
+
+  fetch.mockResolvedValueOnce(Response.json({
+    ok: true,
+    value: { status: 'ok', sessionId: 's1', prompt: 'split', cached: false, digestBytes: 100, categories: [], interactions: [], steps: [] },
+  }))
+  await click(query(m.container, '[data-run]'))
+  expect(query(m.container, 'span').textContent).toBe('ok')
+  expect(fetch.mock.calls[0][0]).toBe('api/dsh-context/analysis/semantic')
+
+  fetch.mockRejectedValueOnce(new Error('net'))
+  await click(query(m.container, '[data-force]'))
+  expect(query(m.container, 'span').textContent).toBe('error')
+
+  await click(query(m.container, '[data-clear]'))
+  expect(query(m.container, 'span').textContent).toBe('idle')
+
+  fetch.mockResolvedValueOnce(Response.json({ ok: true, value: { status: 'bad-status', sessionId: 's2' } }))
+  await m.update(h(AiProbe, { id: 's2' }))
+  await click(query(m.container, '[data-run]'))
+  expect(query(m.container, 'span').textContent).toBe('error')
+
+  fetch.mockResolvedValueOnce(Response.json({ ok: true, value: null }))
+  await click(query(m.container, '[data-run]'))
+  expect(query(m.container, 'span').textContent).toBe('error')
+
+  for (const invalid of [
+    { status: 'ok', sessionId: 'wrong', categories: [], interactions: [], steps: [] },
+    { status: 'ok', sessionId: 's2', categories: 'bad', interactions: [], steps: [] },
+  ]) {
+    fetch.mockResolvedValueOnce(Response.json({ ok: true, value: invalid }))
+    await click(query(m.container, '[data-run]'))
+    expect(query(m.container, 'span').textContent).toBe('error')
+  }
+
+  let resAi!: (r: Response) => void
+  let rejAi!: (e: Error) => void
+  fetch.mockImplementationOnce(() => new Promise<Response>((r) => { resAi = r }))
+  await click(query(m.container, '[data-run]'))
+  await click(query(m.container, '[data-clear]'))
+  await act(async () => {
+    resAi(Response.json({
+      ok: true,
+      value: { status: 'ok', sessionId: 's2', prompt: 'split', cached: false, digestBytes: 1, categories: [], interactions: [], steps: [] },
+    }))
+  })
+
+  fetch.mockImplementationOnce(() => new Promise<Response>((_r, rej) => { rejAi = rej }))
+  await click(query(m.container, '[data-run]'))
+  await m.unmount()
+  await act(async () => { rejAi(new Error('aborted')) })
 })

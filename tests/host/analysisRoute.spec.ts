@@ -191,19 +191,22 @@ test('yields to timers between computed parts on long logs and still reads the t
   expect(order).toHaveLength(3)
 })
 
-test('observes at most sixteen distinct direct children and skips inherited, invalid, and self references', async () => {
-  const ids = Array.from({ length: 17 }, (_, i) => `child-${i}`)
+test('observes at most sixty-four distinct direct children and reports coverage while skipping inherited, invalid, and self references', async () => {
+  const ids = Array.from({ length: 65 }, (_, i) => `child-${i}`)
   const events = ['inherited', 'root', '', 4, 'ext:codex:..', ids[0], ...ids].map((id, seq) => catalog(seq, id))
   const releases = vi.fn()
   const observe = vi.fn(async (id: string, _options: unknown) => id === 'root'
     ? { events, inheritedEventCount: 1, revision: 'parent' }
     : { events: [assistant(0, 100)], revision: 'child', [Symbol.dispose]: () => { releases(id) } })
   const fake = mount(observe)
-  const result = await analysis(fake, { sessionId: 'root', parts: ['delegation'] })
-  expect(observe.mock.calls).toEqual(['root', ...ids.slice(0, 16)].map(id => [id, { projectionMode: 'none' }]))
-  expect(releases.mock.calls.flat()).toEqual(ids.slice(0, 16))
+  const result = await analysis(fake, { sessionId: 'root', parts: ['delegation', 'semantics'] })
+  expect(observe.mock.calls).toEqual(['root', ...ids.slice(0, 64)].map(id => [id, { projectionMode: 'none' }]))
+  expect(releases.mock.calls.flat()).toEqual(ids.slice(0, 64))
+  expect(result.parts.delegation?.analyzedChildCount).toBe(64)
+  expect(result.parts.delegation?.totalChildCount).toBe(65)
   expect(result.parts.delegation?.branches.find(branch => branch.childId === ids[0])).toMatchObject({ childTokens: 20 })
-  expect(result.parts.delegation?.branches.find(branch => branch.childId === ids[16])).not.toHaveProperty('childTokens')
+  expect(result.parts.delegation?.branches.find(branch => branch.childId === ids[64])).not.toHaveProperty('childTokens')
+  expect(result.parts.semantics).toMatchObject({ stepCount: 0 })
 })
 
 test('revalidates child revisions independently and retries unavailable children without caching their partial analysis', async () => {

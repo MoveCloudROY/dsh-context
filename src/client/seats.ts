@@ -54,6 +54,7 @@ export interface SessionStandardProps {
 export interface ContextViewProps extends SessionStandardProps {
   host?: 'sidebar'
   onOpenFleet?: () => void
+  onReturnAnalysis?: () => void
 }
 
 const NO_PROJECTION = ((): null => null) as (key: string) => unknown

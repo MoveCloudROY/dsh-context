@@ -18,6 +18,8 @@ export const FLEET_ROUTE = 'api/dsh-context/fleet'
 
 export const ANALYSIS_ROUTE = 'api/dsh-context/analysis'
 
+export const ANALYSIS_SEMANTIC_ROUTE = 'api/dsh-context/analysis/semantic'
+
 export const SKILLS_ROUTE = 'api/dsh-context/skills'
 
 export const BACKFILL_ROUTE = 'api/dsh-context/backfill'
