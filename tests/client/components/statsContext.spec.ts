@@ -840,6 +840,33 @@ describe('StatsContext — the real subagent-cost seat (makeSubagentCost)', () =
     await m.unmount()
   })
 
+  test('a missing or zero-token child settles without dashing siblings, survives pricing invalidation, and recovers on heads invalidation', async () => {
+    let ready = false, fetches = 0
+    const subUsage = { openai: { 'gpt-6.2-sol': { peak: { uncached: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0 } } } }
+    vi.stubGlobal('fetch', async (_url: unknown, init: { body: string }) => {
+      fetches++
+      const priced = head(subUsage, { usd: 2, ready: true })
+      const value = (JSON.parse(String(init.body)) as { ids?: string[] }).ids !== undefined
+        ? { priced: { head: priced }, zero: { head: head() }, ...(ready ? { orphan: { head: priced } } : {}) }
+        : (ready ? { rev: 1, head: priced } : null)
+      return { ok: true, status: 200, json: async () => ({ ok: true, value }) }
+    })
+    const { seat } = makeSeat({ root: { running: false, updatedAt: 1 }, priced: { parentId: 'root', origin: 'subagent', updatedAt: 2 }, zero: { parentId: 'root', origin: 'subagent', updatedAt: 2 }, orphan: { parentId: 'root', origin: 'subagent', updatedAt: 3 } })
+    const m = await mount(h(makeStatsContext(kit, seat), { counts: NO_COUNTS, files: NO_FILES, tools: [], locale: 'en', sessionId: 'root' }))
+    await flush(); await flush()
+    assert.deepEqual(costCellsOf(m.container), ['Fleet?1.0M/$2.00', 'Current Agent?0/—', 'Subagents × 3?1.0M/$2.00'])
+    const beforePricing = fetches
+    await act(async () => { invalidate('pricing') }); await flush()
+    assert.equal(fetches, beforePricing, 'zero-token and null children do not re-fetch on pricing invalidation')
+    ready = true
+    await act(async () => { invalidate('heads') }); await flush(); await flush()
+    assert.deepEqual(costCellsOf(m.container), ['Fleet?2.0M/$4.00', 'Current Agent?0/—', 'Subagents × 3?2.0M/$4.00'])
+    ready = false
+    await act(async () => { invalidate('overview'); invalidate('heads', { sessionId: 'orphan' }) }); await flush(); await flush()
+    assert.deepEqual(costCellsOf(m.container), ['Fleet?1.0M/$2.00', 'Current Agent?0/—', 'Subagents × 3?1.0M/$2.00'])
+    await m.unmount(); resetInvalidations()
+  })
+
   test('the Subagents row counts the DESCENDANT subtree only', async () => {
     const { seat } = makeSeat({
       root: { running: false, updatedAt: 1, projectionValues: { contextTimeline: head() } },

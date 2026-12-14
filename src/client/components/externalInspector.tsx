@@ -64,6 +64,7 @@ export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, Fl
         setResolved({ fromId: row.id, row: upgraded })
         latestRef.current.onOpenExternal(upgraded)
         invalidate('overview')
+        for (const id of new Set([active.id, result.sessionId])) invalidate('heads', { sessionId: id })
         return
       }
       if (result?.status === 'syncing') {

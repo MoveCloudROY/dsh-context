@@ -64,7 +64,9 @@ export interface SubagentStats {
   costRead: SessionCostRead | null
 }
 
-const EMPTY_HEADS: ReadonlyMap<string, ContextTimeline> = new Map()
+type LandedHeads = ReadonlyMap<string, ContextTimeline | null>
+
+const EMPTY_HEADS: LandedHeads = new Map()
 
 export function makeSubagentCost(
   ctx: ClientCtx,
@@ -77,6 +79,8 @@ export function makeSubagentCost(
     const [externalFamily, setExternalFamily] = useState<{ id: string; snapshot: ReturnType<typeof fleetFamilySnapshotOf> } | null>(null)
     const [nativeHeads, setNativeHeads] = useState(EMPTY_HEADS)
     const [externalHeads, setExternalHeads] = useState(EMPTY_HEADS)
+    const [invalidationVersion, setInvalidationVersion] = useState(0)
+    const generationRef = useRef(0)
     const snapshot = externalId === undefined
       ? nativeSnapshot
       : externalFamily?.id === externalId ? externalFamily.snapshot : null
@@ -98,35 +102,58 @@ export function makeSubagentCost(
       [snapshot, sessionId, landed],
     )
     useEffect(() => subscribeInvalidations((event) => {
-      if (event.kind !== 'pricing') return
-      const dropUnready = (prev: ReadonlyMap<string, ContextTimeline>): ReadonlyMap<string, ContextTimeline> => {
-        for (const head of prev.values()) {
-          if (head.costRead?.ready !== true) return EMPTY_HEADS
+      if (event.kind === 'pricing') {
+        generationRef.current += 1
+        setInvalidationVersion(version => version + 1)
+        const dropUnready = (prev: LandedHeads): LandedHeads => {
+          for (const head of prev.values()) {
+            if (head !== null && head.costRead !== undefined && !head.costRead.ready) return EMPTY_HEADS
+          }
+          return prev
         }
-        return prev
+        setNativeHeads(dropUnready)
+        setExternalHeads(dropUnready)
+        return
       }
-      setNativeHeads(dropUnready)
-      setExternalHeads(dropUnready)
+      if (event.kind !== 'heads') return
+      generationRef.current += 1
+      setInvalidationVersion(version => version + 1)
+      const dropStale = (prev: LandedHeads): LandedHeads => {
+        let next: Map<string, ContextTimeline | null> | null = null
+        for (const [id, head] of prev) {
+          if (event.sessionId !== undefined ? id === event.sessionId : head === null) {
+            next ??= new Map(prev)
+            next.delete(id)
+          }
+        }
+        return next ?? prev
+      }
+      setNativeHeads(dropStale)
+      setExternalHeads(dropStale)
     }), [])
     useEffect(() => {
       const cold = fold.cold
       if (cold.length === 0) return
       let disposed = false
-      const land = (head: ContextTimeline | null | undefined, id: string): void => {
-        if (externalId !== undefined && disposed) return
-        /* v8 ignore next 1 */
-        if (head !== null && head !== undefined) setLanded(prev => prev.get(id) === head ? prev : new Map(prev).set(id, head))
+      const startedAt = generationRef.current
+      const landAll = (entries: readonly (readonly [string, ContextTimeline | null])[]): void => {
+        if (disposed || startedAt !== generationRef.current) return
+        setLanded((prev) => {
+          const next = new Map(prev)
+          for (const [id, head] of entries) next.set(id, head)
+          return next
+        })
       }
       if (cold.length > 1) {
         void readHeads(heads, cold).then((reads) => {
-          for (const id of cold) land(reads.get(id), id)
+          landAll(cold.map(id => [id, reads.get(id) ?? null] as const))
         }).catch(() => {})
       } else {
         const [only] = cold
-        void heads.headOf(only).then((head) => { land(head, only) }).catch(() => {})
+        void heads.headOf(only).then((head) => { landAll([[only, head ?? null]]) }).catch(() => {})
       }
       return () => { disposed = true }
-    }, [externalId, fold, heads, setLanded])
+    }, [externalId, fold, heads, setLanded, invalidationVersion])
     return { usage: fold.usage, count: fold.count, costRead: fold.costRead }
   }
 }

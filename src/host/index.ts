@@ -168,7 +168,7 @@ export function apply(ctx: Context, config: Config): void {
   watchHistoryChannel(ctx, bounds, { coldReads, detailState: detailStateOf, observe })
   watchCommandPageChannel(ctx, bounds, coldReads, { observe })
   const cache = createOverviewCache({ config })
-  watchHeadsChannel(ctx, { bounds, coldReads, cost: pricing, cache, observe })
+  watchHeadsChannel(ctx, { bounds, coldReads, cost: pricing, cache, observe, externalHead: id => external.headOf(id) })
   gate.retain('contextTimeline', ctx.sessionProjections.register(createContextTimelineDefinition(config, () => gate.live, pricing)))
   ctx.sessionProjections.register(createContextHeadersDefinition(name => attribution.ownerOf(name)))
   ctx.sessionProjections.register(createContextActivityDefinition())

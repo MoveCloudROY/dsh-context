@@ -320,6 +320,13 @@ export class ExternalCorpus {
     }
   }
 
+  headOf(id: string): HostSession | undefined {
+    const scope = this.scope
+    if (scope === undefined || !this.current(scope) || Date.now() >= scope.expires) return undefined
+    const session = scope.state?.rows.get(id)
+    return session?.fidelity === 'metadata-only' ? undefined : session
+  }
+
   async read(): Promise<ExternalOverview | undefined> {
     const scope = this.scopeOf()
     if (scope === undefined) return

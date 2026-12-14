@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { CONTENT_ROUTE as CLIENT_CONTENT, EXTERNAL_SOURCES_ROUTE as CLIENT_SOURCES } from '../../src/client/apiRoutes'
 import { createContextActivityDefinition } from '../../src/host/activity'
@@ -6,12 +8,13 @@ import { COMMANDS_ROUTE } from '../../src/host/commandPages'
 import type { Config } from '../../src/host/config'
 import { DELTA_ROUTE } from '../../src/host/delta'
 import { DETAIL_ROUTE } from '../../src/host/detail'
+import { ExternalCorpus } from '../../src/host/external/corpus'
 import { ExternalRegistry } from '../../src/host/external/registry'
 import { CONTENT_ROUTE, EXTERNAL_SOURCES_ROUTE, watchExternalRoutes } from '../../src/host/external/routes'
 import type { CanonicalEvent, DiscoveredExternalSession, HarnessAdapter, OrchestratorAdapter } from '../../src/host/external/types'
 import { FACTS_ROUTE } from '../../src/host/facts'
 import { FLEET_ROUTE } from '../../src/host/fleet'
-import { HEADS_ROUTE } from '../../src/host/headsRoute'
+import { HEADS_ROUTE, watchHeadsChannel } from '../../src/host/headsRoute'
 import { HISTORY_ROUTE } from '../../src/host/history'
 import { apply } from '../../src/host/index'
 import { observeWithExternal } from '../../src/host/postRoute'
@@ -573,5 +576,62 @@ describe('external observation dispatch', () => {
     expect(observeSession).toHaveBeenCalledExactlyOnceWith('native', { projectionMode: 'none' })
     fake.dispose()
     expect(dispose).toHaveBeenCalledTimes(1)
+  })
+
+  test('ExternalCorpus.headOf serves warm materialized external heads and headsRoute skips batch prepare', async () => {
+    await mkdir('.tmp', { recursive: true })
+    const scratch = await mkdtemp(resolve('.tmp', 'external-heads-'))
+    vi.stubEnv('DSH_HOME', scratch)
+    const adapter = adapterOf()
+    const paseo: OrchestratorAdapter = {
+      orchestrator: 'paseo', version: 1,
+      discoverTopology: vi.fn(async () => ({
+        projects: [], workspaces: [], edges: [],
+        nodes: [{ id: 'agent', session: { id: STUB, createdAt: 100, updatedAt: 1_000, fidelity: 'metadata-only' as const, cotFidelity: 'none' as const } }],
+      })),
+    }
+    const registry = new ExternalRegistry({})
+    registry.register(adapter)
+    registry.register(paseo)
+    const corpus = new ExternalCorpus(registry, OPEN_GATE, {}, () => undefined)
+    try {
+      expect(corpus.headOf(SESSION)).toBeUndefined()
+      await corpus.read()
+      await vi.waitFor(() => { expect(corpus.headOf(SESSION)?.materialization).toBeDefined() })
+      expect(corpus.headOf(STUB)).toBeUndefined()
+      const prepare = vi.fn(async () => {})
+      const observe = vi.fn(async () => null)
+      const fake = fakeCtx({
+        connection: connectionOf(),
+        sessionQuery: { listSessions: async () => [] },
+        sessions: { get: () => undefined },
+        sessionProjectionCache: { cachedSnapshot: () => undefined },
+        sessionProjections: { snapshot: () => undefined },
+      })
+      watchHeadsChannel(fake.ctx, {
+        coldReads: OPEN_GATE,
+        externalHead: id => corpus.headOf(id),
+        observe: () => Object.assign(observe, { prepare }),
+      })
+      expect(await post(fake, HEADS_ROUTE, { ids: [SESSION, MISSING] })).toMatchObject({
+        ok: true, value: { [SESSION]: { asOfSeq: 5, head: { model: 'model' } } },
+      })
+      expect(prepare).not.toHaveBeenCalled()
+      expect(observe).toHaveBeenCalledTimes(1)
+      expect(await post(fake, HEADS_ROUTE, { ids: [MISSING] })).toEqual({ ok: true, value: {} })
+      expect(prepare).toHaveBeenCalledExactlyOnceWith(MISSING)
+      const now = Date.now()
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 25_000)
+      expect(corpus.headOf(SESSION)).toBeUndefined()
+      clock.mockRestore()
+      expect(corpus.headOf(SESSION)?.materialization).toBeDefined()
+      registry.noteRemoteChange()
+      expect(corpus.headOf(SESSION)).toBeUndefined()
+    } finally {
+      corpus.dispose()
+      registry.dispose()
+      vi.unstubAllEnvs()
+      await rm(scratch, { force: true, recursive: true })
+    }
   })
 })

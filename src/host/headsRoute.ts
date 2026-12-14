@@ -61,6 +61,7 @@ export interface HeadsRouteOptions {
   cost?: CostSource
   cache?: OverviewCache
   observe?: ObserveProvider
+  externalHead?: (id: string) => HostSession | undefined
 }
 
 function materializedHeadOf(
@@ -79,10 +80,11 @@ async function coldHeadOf(
   bounds: FoldBounds,
   cost: CostSource | undefined,
   id: string,
+  prepare: boolean,
 ): Promise<{ head: unknown; asOfSeq?: number } | null> {
   const read = observe
   if (read === undefined) return null
-  await read.prepare?.(id)
+  if (prepare) await read.prepare?.(id)
   return await coldReads.admit(async () => {
     const observation = await read(id, { projectionMode: 'none' })
     const release = leaseOf(observation)
@@ -109,7 +111,7 @@ export function watchHeadsChannel(ctx: Context, options: HeadsRouteOptions = {})
     label: 'dsh-context: heads route',
     handler: (c) => {
       const observe = (options.observe ?? observeOf)(c)
-      const coldHead = (id: string) => coldHeadOf(observe, coldReads, bounds, cost, id).catch(() => null)
+      const coldHead = (id: string, prepare = true) => coldHeadOf(observe, coldReads, bounds, cost, id, prepare).catch(() => null)
       const query = c.get('sessionQuery') as SessionQueryFace
       const cache = c.get('sessionProjectionCache') as CachedSnapshotFace
       const projections = c.get('sessionProjections') as SnapshotProjectionsFace
@@ -157,7 +159,7 @@ export function watchHeadsChannel(ctx: Context, options: HeadsRouteOptions = {})
           }
           for (const id of ids) {
             if (isExternalSessionId(id)) {
-              const head = await coldHead(id)
+              const head = materializedHeadOf(options.externalHead?.(id), cost) ?? await coldHead(id, ids.length === 1)
               if (head !== null) values[id] = head
               continue
             }

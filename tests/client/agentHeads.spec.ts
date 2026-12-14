@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { afterEach, describe, test, vi } from 'vitest'
 import { makeAgentHeads, makeBatchHeadFetcher, makeHeadFetcher, headsOf, readHeads, useSessionsSnapshot } from '../../src/client/agentHeads'
-import { invalidate, resetInvalidations } from '../../src/client/invalidation'
+import { resetCostRefresh } from '../../src/client/costRefresh'
+import { invalidate, resetInvalidations, subscribeInvalidations } from '../../src/client/invalidation'
 import { disposeRetention } from '../../src/client/retention'
 import { act, createElement as h } from 'react'
 import { type SessionsFaceLike, type AgentNode } from '../../src/client/agentTree'
@@ -564,6 +565,28 @@ describe('makeAgentHeads per-id detail fallback', () => {
     assert.equal(reads.size, 1, 'the in-flight answer still serves this caller')
     await heads.headOfMany!(['a'])
     assert.ok(detailCalls >= 2, 'the invalidated answer is not cached')
+  })
+
+  test('a fallback head with pending pricing schedules a pricing invalidation', async () => {
+    vi.useFakeTimers()
+    resetCostRefresh()
+    resetInvalidations()
+    const kinds: string[] = []
+    const off = subscribeInvalidations((event) => { kinds.push(event.kind) })
+    stubRoutes(async () => ({
+      rev: 1,
+      head: { ok: true, current: { system: 1, tools: 0, user: 0, inject: 0, skill: 0, assistant: 0, tool: 0, total: 1 }, costRead: { usd: null, ready: false } },
+    }))
+    try {
+      await makeAgentHeads().headOfMany!(['pending-price'])
+      await vi.advanceTimersByTimeAsync(1_500)
+      assert.deepEqual(kinds, ['pricing'])
+    } finally {
+      off()
+      resetCostRefresh()
+      resetInvalidations()
+      vi.useRealTimers()
+    }
   })
 })
 })

@@ -184,6 +184,7 @@ export function makeAgentHeads(): AgentHeads {
             const entry: HeadEntry = { promise: Promise.resolve(head), bytes: byteSizeOf(head) }
             heads.set(id, entry)
           }
+          noteCostPending(head.costRead)
           return { id, head }
         }))
         for (const read of reads) {

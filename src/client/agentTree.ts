@@ -393,7 +393,7 @@ interface SubagentCostFold {
 export function subagentCostFoldOf(
   snapshot: unknown,
   currentId: string | undefined,
-  landed?: ReadonlyMap<string, ContextTimeline>,
+  landed?: ReadonlyMap<string, ContextTimeline | null>,
 ): SubagentCostFold {
   const rows = familyRowsOf(snapshot)
   if (rows === null || currentId === undefined || currentId === '') {
@@ -408,12 +408,13 @@ export function subagentCostFoldOf(
   let sawRead = false
   const reads: SessionCostRead[] = []
   for (const kid of descendants) {
+    const hasLanded = landed !== undefined && landed.has(kid.id)
     const head = landed?.get(kid.id)
     const values = kid.row.projections
     let timeline: ContextTimeline | null = null
     if (values?.contextTimeline === undefined) {
-      if (head === undefined) cold.push(kid.id)
-      else timeline = head
+      if (!hasLanded) cold.push(kid.id)
+      else if (head !== null && head !== undefined) timeline = head
     } else {
       timeline = timelineOf(values.contextTimeline)
     }
