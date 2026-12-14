@@ -237,7 +237,7 @@ export function AnalysisView({ sessionId, t, onJump, onOpenSession }: AnalysisVi
                   <span className="lc-analysis-detail">
                     {t('analysis.health.fleetMeta', {
                       branches: fmt(delegation?.branchCount ?? 0),
-                      repeat: health.avgRepeat === null ? '—' : fmtShare(health.avgRepeat, 0),
+                      repeat: health.avgRepeat === null ? '—' : fmtShare(health.avgRepeat, 1),
                     })}
                   </span>
                 </button>
@@ -245,7 +245,7 @@ export function AnalysisView({ sessionId, t, onJump, onOpenSession }: AnalysisVi
                 <button type="button" className="lc-card lc-an-kpi" onClick={() => { setSubView('drift') }}>
                   <span className="lc-an-kpi-label">{t('analysis.health.drift')}</span>
                   <div className="lc-an-kpi-val">
-                    <strong>{health.planAlignment === null ? '—' : fmtShare(health.planAlignment, 0)}</strong>
+                    <strong>{health.planAlignment === null ? '—' : fmtShare(health.planAlignment, 1)}</strong>
                     <span className={`lc-an-pill lc-an-pill-${health.driftTone}`}>{t(`analysis.health.tone.${health.driftTone}`)}</span>
                   </div>
                   <span className="lc-analysis-detail">

@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactElement } from 'react'
 import type { CotAnalysis, SemanticAiResponse, SemanticsAnalysis } from '../../shared/analysis'
 import {
-  loadSavedRules, projectAiSemantics, projectPresetSemantics, projectRuleSemantics,
+  buildPulseBars, loadSavedRules, projectAiSemantics, projectPresetSemantics, projectRuleSemantics,
   RULE_PALETTE, saveRules, type SemanticLensMode, type SemanticRuleBucket,
 } from '../analysisModel'
 import { fmt, fmtBytes, fmtShare } from '../format'
@@ -60,21 +60,23 @@ export function AnalysisSemanticsCard({
     saveRules(next)
   }
 
+  const pulseBars = useMemo(
+    () => buildPulseBars(projection.steps, semantics.compactions),
+    [projection.steps, semantics.compactions],
+  )
+
   const maxStepMetric = useMemo(() => {
     let max = 1
-    for (const s of projection.steps) {
-      const val = s.reasoningTokens > 0 ? s.reasoningTokens : s.tokens
-      if (val > max) max = val
-    }
+    for (const bar of pulseBars) if (bar.metric > max) max = bar.metric
     return max
-  }, [projection.steps])
+  }, [pulseBars])
 
-  const hoveredStep = hoveredSeq === null ? undefined : projection.steps.find(step => step.seq === hoveredSeq)
+  const hoveredBar = hoveredSeq === null ? undefined : pulseBars.find(bar => bar.seq === hoveredSeq)
 
   const brackets = useMemo(() => {
     const out: { index: number; start: number; count: number; label: string }[] = []
-    for (let i = 0; i < projection.steps.length; i++) {
-      const idx = projection.steps[i].interactionIndex
+    for (let i = 0; i < pulseBars.length; i++) {
+      const idx = pulseBars[i].interactionIndex
       const prev = out.at(-1)
       if (prev !== undefined && prev.index === idx) {
         prev.count++
@@ -83,16 +85,7 @@ export function AnalysisSemanticsCard({
       }
     }
     return out
-  }, [projection.steps])
-
-  const compactionIndexSet = useMemo(() => {
-    const set = new Set<number>()
-    for (const compSeq of semantics.compactions) {
-      const pos = projection.steps.findIndex(s => s.seq >= compSeq)
-      if (pos >= 0) set.add(pos)
-    }
-    return set
-  }, [semantics.compactions, projection.steps])
+  }, [pulseBars])
 
   const okAi = ai.data?.status === 'ok' ? ai.data : null
   const aiPresets = [
@@ -103,7 +96,7 @@ export function AnalysisSemanticsCard({
   return (
     <section className="lc-card lc-analysis-card lc-an-full" data-analysis-part="semantics">
       <div className="lc-an-card-head">
-        <div>
+        <div className="lc-an-head-left">
           <h2>{t('analysis.p1.title')}</h2>
           {cot !== undefined && (
             <span className={`lc-analysis-badge lc-analysis-fidelity-${cot.cotFidelity}`}>
@@ -228,7 +221,7 @@ export function AnalysisSemanticsCard({
                 <span key={cat.id} className="lc-an-legend-item">
                   <span className="lc-an-dot" style={{ background: cat.color }} />
                   <span>{cat.label}</span>
-                  <strong>{fmtShare(cat.share, 0)}</strong>
+                  <strong>{fmtShare(cat.share, 1)}</strong>
                 </span>
               ))}
             </div>
@@ -250,18 +243,18 @@ export function AnalysisSemanticsCard({
                       <li key={item.index}>
                         <button type="button"
                           className={'lc-an-inter-row' + (active ? ' lc-an-inter-active' : '')}
-                          style={active ? { borderLeftColor: item.color } : undefined}
+                          style={{ borderLeftColor: item.color }}
                           aria-pressed={active}
                           onClick={() => { onSelectInteraction(active ? null : item.index) }}>
                           <div className="lc-an-inter-top">
                             <span className="lc-an-inter-title">#{item.index} {item.prompt}</span>
-                            <span className="lc-analysis-badge" style={{ color: item.color }}>{item.intent}</span>
+                            <span className="lc-analysis-badge lc-an-intent-pill" style={{ color: item.color }}>{item.intent}</span>
                           </div>
                           <div className="lc-an-inter-bar-row">
                             <span className="lc-an-mini-track">
                               <span className="lc-an-mini-fill" style={{ width: `${Math.max(2, item.share * 100)}%`, background: item.color }} />
                             </span>
-                            <strong className="lc-an-num">{fmtShare(item.share, 0)}</strong>
+                            <strong className="lc-an-num">{fmtShare(item.share, 1)}</strong>
                           </div>
                           <div className="lc-analysis-detail">
                             {t('analysis.sem.interMeta', {
@@ -318,36 +311,37 @@ export function AnalysisSemanticsCard({
                   <button key={`${b.index}/${b.start}`} type="button"
                     className={'lc-an-bracket' + (selectedInteraction === b.index ? ' lc-an-bracket-on' : '')}
                     style={{ flexGrow: b.count }}
+                    title={b.label}
+                    aria-label={t('analysis.p2.interTag', { n: b.index })}
+                    aria-pressed={selectedInteraction === b.index}
                     onClick={() => { onSelectInteraction(selectedInteraction === b.index ? null : b.index) }}>
-                    {b.label}
+                    {b.count >= 3 ? b.label : ''}
                   </button>
                 ))}
               </div>
             )}
             <div className="lc-an-pulse" role="group" aria-label={t('analysis.sem.pulseTitle')}>
-              {projection.steps.map((step, index) => {
-                const metric = step.reasoningTokens > 0 ? step.reasoningTokens : step.tokens
-                const heightPct = Math.max(8, Math.round((metric / maxStepMetric) * 100))
-                const dimmed = selectedInteraction !== null && step.interactionIndex !== selectedInteraction
-                const compact = compactionIndexSet.has(index)
+              {pulseBars.map((bar) => {
+                const heightPct = Math.max(6, Math.round((bar.metric / maxStepMetric) * 100))
+                const dimmed = selectedInteraction !== null && bar.interactionIndex !== selectedInteraction
                 return (
-                  <button key={step.seq} type="button"
-                    className={'lc-an-pulse-bar' + (dimmed ? ' lc-an-pulse-dim' : '') + (compact ? ' lc-an-pulse-compact' : '')}
-                    style={{ height: `${heightPct}%`, background: step.color }}
-                    aria-label={t('analysis.findingStep', { n: step.step ?? step.seq })}
-                    onMouseEnter={() => { setHoveredSeq(step.seq) }}
-                    onFocus={() => { setHoveredSeq(step.seq) }}
-                    onClick={() => { onPickStep(step.seq) }} />
+                  <button key={bar.seq} type="button"
+                    className={'lc-an-pulse-bar' + (dimmed ? ' lc-an-pulse-dim' : '') + (bar.compact ? ' lc-an-pulse-compact' : '')}
+                    style={{ height: `${heightPct}%`, background: bar.color }}
+                    aria-label={t('analysis.findingStep', { n: bar.step ?? bar.seq })}
+                    onMouseEnter={() => { setHoveredSeq(bar.seq) }}
+                    onFocus={() => { setHoveredSeq(bar.seq) }}
+                    onClick={() => { onPickStep(bar.seq) }} />
                 )
               })}
             </div>
             <div className="lc-an-pulse-foot">
-              {hoveredStep !== undefined ? (
+              {hoveredBar !== undefined ? (
                 <div className="lc-an-pulse-tip">
-                  <strong>{t('analysis.findingStep', { n: hoveredStep.step ?? hoveredStep.seq })}</strong>
-                  <span> · #{hoveredStep.interactionIndex} · {hoveredStep.categoryLabel}</span>
-                  <span> · {t('tokens.thinking')} {fmt(hoveredStep.reasoningTokens)}</span>
-                  {hoveredStep.errors > 0 && <span className="lc-an-tone-bad"> · {t('analysis.sem.stepErrors', { n: hoveredStep.errors })}</span>}
+                  <strong>{t('analysis.findingStep', { n: hoveredBar.step ?? hoveredBar.seq })}</strong>
+                  <span> · #{hoveredBar.interactionIndex} · {hoveredBar.categoryLabel}</span>
+                  <span> · {t('tokens.thinking')} {fmt(hoveredBar.reasoningTokens)}</span>
+                  {hoveredBar.errors > 0 && <span className="lc-an-tone-bad"> · {t('analysis.sem.stepErrors', { n: hoveredBar.errors })}</span>}
                 </div>
               ) : (
                 <span className="lc-analysis-detail">{t('analysis.sem.pulseHint')}</span>

@@ -48,7 +48,7 @@ export function AnalysisDriftCard({
                 {stages.map(s => (
                   <span key={s.phase} className="lc-an-stack-seg"
                     style={{ width: `${Math.max(3, s.share * 100)}%`, background: s.color }}
-                    title={`${t(`analysis.phase.${s.phase}`)} ${fmtShare(s.share, 0)}`} />
+                    title={`${t(`analysis.phase.${s.phase}`)} ${fmtShare(s.share, 1)}`} />
                 ))}
               </div>
               <div className="lc-an-legend">
@@ -56,7 +56,7 @@ export function AnalysisDriftCard({
                   <span key={s.phase} className="lc-an-legend-item">
                     <span className="lc-an-dot" style={{ background: s.color }} />
                     <span>{t(`analysis.phase.${s.phase}`)}</span>
-                    <strong>{fmtShare(s.share, 0)}</strong>
+                    <strong>{fmtShare(s.share, 1)}</strong>
                   </span>
                 ))}
               </div>

@@ -1,8 +1,8 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import {
-  averageRepeatExploration, branchToneOf, branchWasteScore, buildFleetGantt, enrichLoopFindings,
-  filterFleetBranches, healthSummaryOf, loadSavedRules, projectAiSemantics, projectPresetSemantics,
-  projectRuleSemantics, saveRules, severityOfKind, stageDistributionOf,
+  averageRepeatExploration, branchToneOf, branchWasteScore, buildFleetGantt, buildPulseBars,
+  enrichLoopFindings, filterFleetBranches, healthSummaryOf, loadSavedRules, projectAiSemantics,
+  projectPresetSemantics, projectRuleSemantics, saveRules, severityOfKind, stageDistributionOf,
 } from '../../src/client/analysisModel'
 import { disposeRetention } from '../../src/client/retention'
 import {
@@ -198,6 +198,28 @@ test('buildFleetGantt, branchToneOf, branchWasteScore, and filterFleetBranches c
   expect(branchWasteScore(branches[2])).toBeGreaterThan(1)
   expect(branchWasteScore(branches[8])).toBe(0)
 
+  const pendingOnly = buildFleetGantt({
+    ...emptyDel,
+    branches: [
+      { source: 'paseo', dispatchSeq: 1, dispatchedAt: 1000, status: 'pending' },
+      { source: 'paseo', dispatchSeq: 2, dispatchedAt: 5000, status: 'pending' },
+    ],
+    branchCount: 2,
+  })
+  expect(pendingOnly.lanes).toBe(1)
+  expect(pendingOnly.gaps).toEqual([])
+
+  const mixedPending = buildFleetGantt({
+    ...emptyDel,
+    branches: [
+      { source: 'codex', dispatchSeq: 1, dispatchedAt: 1000, finishedAt: 1200, status: 'completed' },
+      { source: 'paseo', dispatchSeq: 2, dispatchedAt: 2000, status: 'pending' },
+      { source: 'paseo', dispatchSeq: 3, dispatchedAt: 5000, status: 'pending' },
+    ],
+    branchCount: 3,
+  })
+  expect(mixedPending.gaps).toEqual([])
+
   expect(filterFleetBranches(branches, 'repeat', '', 'repeat')).toHaveLength(1)
   expect(filterFleetBranches(branches, 'all', '', 'repeat')).toHaveLength(branches.length)
   expect(filterFleetBranches(branches, 'waste', '', 'tokens').length).toBeGreaterThan(0)
@@ -205,6 +227,41 @@ test('buildFleetGantt, branchToneOf, branchWasteScore, and filterFleetBranches c
   expect(filterFleetBranches(branches, 'all', '', 'duration')).toHaveLength(branches.length)
   expect(filterFleetBranches(branches, 'all', 'matchme', 'duration')).toHaveLength(1)
   expect(filterFleetBranches(branches, 'all', 'nonexistent', 'waste')).toHaveLength(0)
+})
+
+test('buildPulseBars handles empty, direct, token-fallback, and downsampled bucketed series with peak and compaction preservation', () => {
+  expect(buildPulseBars([], [])).toEqual([])
+
+  const projected = projectPresetSemantics(baseSem, t)
+  const direct = buildPulseBars(projected.steps, [3, 999], 4)
+  expect(direct).toHaveLength(2)
+  expect(direct[0]).toMatchObject({ seq: 2, compact: false, metric: 80 })
+  expect(direct[1]).toMatchObject({ seq: 4, step: 2, compact: true, metric: 40 })
+
+  const noReasoning = projected.steps.map(s => ({ ...s, reasoningTokens: 0 }))
+  expect(buildPulseBars(noReasoning, [], 4).map(b => b.metric)).toEqual([200, 100])
+
+  const manySteps = Array.from({ length: 10 }, (_, i) => ({
+    ...projected.steps[0],
+    seq: i + 1,
+    ...(i === 1 ? { step: 2 } : {}),
+    interactionIndex: i < 5 ? 1 : 2,
+    reasoningTokens: i === 1 ? 500 : i === 6 ? 900 : 100,
+    errors: i === 3 ? 2 : 0,
+  }))
+  const bucketed = buildPulseBars(manySteps, [4], 4)
+  expect(bucketed).toHaveLength(4)
+  expect(bucketed[0]).toMatchObject({ seq: 2, step: 2, metric: 500, reasoningTokens: 500, errors: 0 })
+  expect(bucketed[1]).toMatchObject({ seq: 4, reasoningTokens: 100, errors: 2, compact: true })
+  expect(bucketed[2]).toMatchObject({ seq: 7, metric: 900, reasoningTokens: 900 })
+
+  const hundred = Array.from({ length: 100 }, (_, i) => ({
+    ...projected.steps[0],
+    seq: i + 1,
+    reasoningTokens: i === 99 ? 9999 : 10,
+    errors: 0,
+  }))
+  expect(buildPulseBars(hundred, [], 29).at(-1)?.seq).toBe(100)
 })
 
 test('viewFocus analysis return helpers handle missing/boundary entries cleanly', () => {

@@ -194,6 +194,9 @@ test('renders unified overview in one fetch with zero auto AI calls, supports ru
   expect(fetch.mock.calls[1][0]).toBe('api/dsh-context/analysis')
   expect(text(m.container)).toContain('1. User Interaction & Semantic Reasoning Breakdown')
   expect(text(m.container)).toContain('2. Agent Dead Loops & Rework')
+  expect(text(m.container)).toContain('65.0%')
+  expect(text(m.container)).toContain('50.0%')
+  expect(text(m.container)).toContain('75.0%')
   expect(text(m.container)).toContain('Optimize kernel ops')
   expect(text(m.container)).toContain('Fix shared memory error')
   expect(text(query(m.container, '[data-testid="analysis-evidence-preview"]'))).toContain('RuntimeError: shared mem limit exceeded')
@@ -533,17 +536,17 @@ test('exercises pulse hover/click, group chip selection, KPI navigation, fleet s
 
   const partialTaskAndBadges: Record<AnalysisPart, unknown> = {
     ...fullParts,
-    cot: { ...cot, findings: [{ seq: 20, kind: 'plan-drift' }, { seq: 25, kind: 'plan-drift' }], steps: [] },
+    cot: { ...cot, planAlignmentRate: null, findings: [{ seq: 99, kind: 'plan-drift' }, { seq: 20, kind: 'plan-drift' }], steps: [] },
     semantics: {
       ...semantics,
       compactions: [999],
-      steps: [{ seq: 20, interactionIndex: 1, category: 'progress', tokens: 50, reasoningTokens: 0, answerTokens: 50, toolCalls: 0, errors: 0, tools: [], paths: [] }],
+      steps: [
+        { seq: 20, interactionIndex: 1, category: 'progress', tokens: 50, reasoningTokens: 0, answerTokens: 50, toolCalls: 0, errors: 0, tools: [], paths: [] },
+        { seq: 21, interactionIndex: 1, category: 'progress', tokens: 40, reasoningTokens: 0, answerTokens: 40, toolCalls: 0, errors: 0, tools: [], paths: [] },
+        { seq: 22, interactionIndex: 1, category: 'progress', tokens: 30, reasoningTokens: 0, answerTokens: 30, toolCalls: 0, errors: 0, tools: [], paths: [] },
+      ],
     },
-    taskFlow: {
-      taskCount: 1, phaseCount: 1, reworkCycles: 0, unverifiedChanges: 0, contextSamples: 0,
-      phases: [{ phase: 'explore', startSeq: 1, endSeq: 2, elapsedMs: 10, tokens: 10, steps: 1 }],
-      transitions: [{ from: 'deliver', to: 'fix', count: 1 }], tasks: [], findings: [],
-    },
+    taskFlow: undefined,
     skills: {
       distinctSkills: 1, loads: 1, reloadsAfterCompaction: 0, residencyTokens: 10,
       rows: [{ name: 's', loadedSeq: 1, utilization: 'unused', residencyTokens: 10, roi: null, before: {}, after: {} }],
@@ -551,35 +554,55 @@ test('exercises pulse hover/click, group chip selection, KPI navigation, fleet s
     },
     delegation: {
       ...fullParts.delegation as Record<string, unknown>,
+      serialWaitMs: 10_000,
       analyzedChildCount: undefined, totalChildCount: undefined,
       branches: [
         { source: 'antigravity', dispatchSeq: 1, dispatchedAt: T0, status: 'completed', childId: 'ext:antigravity:very-long-identifier-exceeding-24-chars', repeatedExplorationRate: 0.3 },
         { source: 'paseo', dispatchSeq: 2, dispatchedAt: T0 + 100, status: 'pending' },
-        { source: 'dsh', dispatchSeq: 3, dispatchedAt: T0 + 200, status: 'completed', childId: 'short-id' },
+        { source: 'dsh', dispatchSeq: 3, dispatchedAt: T0 + 200, status: 'completed', childId: 'short-id', repeatedExplorationRate: 0.1 },
       ],
     },
   }
   stubBundle(partialTaskAndBadges)
   const badgeView = await mount(h(AnalysisView, { sessionId: 'badges', t: kit.t, onJump: vi.fn() }))
+  expect(text(query(badgeView.container, '.lc-an-bracket'))).toBe('#1')
   await act(async () => {
     ;(query(badgeView.container, '.lc-an-pulse-bar') as HTMLElement).focus()
   })
+  await click(buttonByText(badgeView.container, 'Locate in context ↗'))
   await click(buttonStarting(badgeView.container, 'Fleet Efficiency'))
   expect(text(badgeView.container)).toContain('Antigravity')
   expect(text(badgeView.container)).toContain('Paseo')
   expect(text(badgeView.container)).toContain('DSH')
-  await click(buttonStarting(badgeView.container, 'Goal Drift'))
-  expect(text(badgeView.container)).toContain('Deliver → Fix')
+  expect(text(badgeView.container)).toContain('58.0%')
   await click(buttonStarting(badgeView.container, 'Skills'))
   expect(text(badgeView.container)).toContain('—')
   await badgeView.unmount()
 
-  stubBundle({ cot: { ...cot, findings: [] }, taskFlow: { taskCount: 1, phaseCount: 1, reworkCycles: 0, unverifiedChanges: 0, contextSamples: 0, phases: [], transitions: [], tasks: [], findings: [] } })
+  stubBundle({
+    cot: { ...cot, findings: [{ seq: 77, kind: 'plan-drift' }] },
+    taskFlow: { taskCount: 1, phaseCount: 1, reworkCycles: 0, unverifiedChanges: 0, contextSamples: 0, phases: [{ phase: 'explore', startSeq: 1, endSeq: 2, elapsedMs: 10, tokens: 10, steps: 1 }], transitions: [{ from: 'deliver', to: 'fix', count: 1 }], tasks: [], findings: [] },
+    delegation: {
+      branchCount: 1, peakConcurrency: 1, serialWaitMs: 0, overlapRate: 0,
+      reviewLoopCount: 0, completedReviewLoopCount: 0, findingCount: 0,
+      concurrency: [], branches: [{ source: 'paseo', dispatchSeq: 1, dispatchedAt: T0, status: 'pending' }],
+      reviewLoops: [], findings: [],
+    },
+  })
   const onlyCotTf = await mount(h(AnalysisView, { sessionId: 'only-cot-tf', t: kit.t, onJump: vi.fn() }))
+  await click(buttonStarting(onlyCotTf.container, 'Fleet Efficiency'))
+  expect(text(onlyCotTf.container)).toContain('—')
   await click(buttonStarting(onlyCotTf.container, 'Goal Drift'))
-  expect(text(onlyCotTf.container)).toContain('No plan drift or unverified edits detected.')
-  expect(text(onlyCotTf.container)).toContain('No analysis data yet.')
+  expect(text(onlyCotTf.container)).toContain('Deliver → Fix')
+  await click(buttonByText(onlyCotTf.container, 'Locate in context ↗'))
   await onlyCotTf.unmount()
+
+  stubBundle({ cot: { ...cot, findings: [] }, taskFlow: { taskCount: 1, phaseCount: 1, reworkCycles: 0, unverifiedChanges: 0, contextSamples: 0, phases: [], transitions: [], tasks: [], findings: [] } })
+  const noTransitions = await mount(h(AnalysisView, { sessionId: 'no-trans', t: kit.t, onJump: vi.fn() }))
+  await click(buttonStarting(noTransitions.container, 'Goal Drift'))
+  expect(text(noTransitions.container)).toContain('No plan drift or unverified edits detected.')
+  expect(text(noTransitions.container)).toContain('No analysis data yet.')
+  await noTransitions.unmount()
 
   stubBundle(null)
   const nullView = await mount(h(AnalysisView, { sessionId: 'null-ui', t: kit.t, onJump: vi.fn() }))

@@ -60,16 +60,21 @@ export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession }: Analys
     return sum
   }, [data.branches])
 
-  const curvePath = useMemo(() => {
-    if (data.concurrency.length < 2 || gantt.maxTime <= gantt.minTime) return ''
+  const curveGeometry = useMemo(() => {
+    if (data.concurrency.length < 2 || gantt.maxTime <= gantt.minTime) return { line: '', area: '' }
     const span = gantt.maxTime - gantt.minTime
     const maxY = Math.max(1, data.peakConcurrency)
-    const pts = data.concurrency.map((sample) => {
-      const x = Math.max(0, Math.min(100, ((sample.time - gantt.minTime) / span) * 100))
-      const y = 36 - (sample.active / maxY) * 30
-      return `${x.toFixed(2)},${y.toFixed(2)}`
-    })
-    return `M ${pts.join(' L ')}`
+    const coords = data.concurrency.map(sample => ({
+      x: Math.max(0, Math.min(100, ((sample.time - gantt.minTime) / span) * 100)),
+      y: 36 - (sample.active / maxY) * 30,
+    }))
+    const segs = [`M ${coords[0].x.toFixed(2)},${coords[0].y.toFixed(2)}`]
+    for (let i = 1; i < coords.length; i++) {
+      segs.push(`H ${coords[i].x.toFixed(2)} V ${coords[i].y.toFixed(2)}`)
+    }
+    const line = segs.join(' ')
+    const area = `${line} V 38 H ${coords[0].x.toFixed(2)} Z`
+    return { line, area }
   }, [data.concurrency, data.peakConcurrency, gantt.minTime, gantt.maxTime])
 
   const coverageText = data.totalChildCount !== undefined && data.analyzedChildCount !== undefined
@@ -90,7 +95,7 @@ export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession }: Analys
           <dl className="lc-analysis-metrics lc-an-kpi6">
             <div><dt>{t('analysis.branches')}</dt><dd>{fmt(data.branchCount)}</dd></div>
             <div><dt>{t('analysis.peak')}</dt><dd>{fmt(data.peakConcurrency)}</dd></div>
-            <div><dt>{t('analysis.overlap')}</dt><dd>{fmtShare(data.overlapRate, 0)}</dd></div>
+            <div><dt>{t('analysis.overlap')}</dt><dd>{fmtShare(data.overlapRate, 1)}</dd></div>
             <div>
               <dt>{t('analysis.wait')}</dt>
               <dd className={data.serialWaitMs >= 60_000 ? 'lc-an-tone-warn' : undefined}>{fmtDuration(data.serialWaitMs)}</dd>
@@ -98,7 +103,7 @@ export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession }: Analys
             <div>
               <dt>{t('analysis.p3.avgRepeat')}</dt>
               <dd className={avgRepeat !== null && avgRepeat >= 0.25 ? 'lc-an-tone-warn' : undefined}>
-                {avgRepeat === null ? '—' : fmtShare(avgRepeat, 0)}
+                {avgRepeat === null ? '—' : fmtShare(avgRepeat, 1)}
               </dd>
             </div>
             <div><dt>{t('analysis.p3.childTokens')}</dt><dd>{totalTokens > 0 ? fmt(totalTokens) : '—'}</dd></div>
@@ -112,9 +117,10 @@ export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession }: Analys
                 <span><i className="lc-an-dot lc-an-bg-bad" />{t('analysis.p3.tone.bad')}</span>
                 <span><i className="lc-an-dot lc-an-bg-gap" />{t('analysis.p3.serialGap')}</span>
               </div>
-              {curvePath !== '' && (
+              {curveGeometry.line !== '' && (
                 <svg className="lc-an-curve" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
-                  <path d={curvePath} fill="none" stroke="var(--dsw-alias-brand-primary, #0d9488)" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+                  <path d={curveGeometry.area} fill="color-mix(in srgb, var(--color-teal-500, #0d9488) 14%, transparent)" />
+                  <path d={curveGeometry.line} fill="none" stroke="var(--color-teal-500, #0d9488)" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
                 </svg>
               )}
               <div className="lc-an-gantt" role="img" aria-label={t('analysis.p3.title')}>
@@ -169,6 +175,10 @@ export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession }: Analys
                 const title = displayTitle(branch, t)
                 const tone = branchToneOf(branch)
                 const rep = branch.repeatedExplorationRate
+                const metaParts: string[] = []
+                if (branch.durationMs !== undefined && branch.durationMs > 0) metaParts.push(fmtDuration(branch.durationMs))
+                if (branch.childTokens !== undefined && branch.childTokens > 0) metaParts.push(`${fmt(branch.childTokens)} tok`)
+                if (rep !== undefined) metaParts.push(t('analysis.repeatExploration', { n: fmtShare(rep, 1) }))
                 return (
                   <li key={`${branch.dispatchSeq}/${idx}`} className="lc-analysis-row lc-an-fleet-row">
                     <div className="lc-an-fleet-main">
@@ -179,11 +189,7 @@ export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession }: Analys
                           {t(`analysis.task.${branch.status}`)}
                         </span>
                       </div>
-                      <div className="lc-analysis-detail">
-                        {fmtDuration(branch.durationMs ?? 0)}
-                        {branch.childTokens !== undefined && branch.childTokens > 0 ? ` · ${fmt(branch.childTokens)} tok` : ''}
-                        {rep !== undefined ? ` · ${t('analysis.repeatExploration', { n: fmtShare(rep, 0) })}` : ''}
-                      </div>
+                      {metaParts.length > 0 && <div className="lc-analysis-detail">{metaParts.join(' · ')}</div>}
                     </div>
                     {rep !== undefined && (
                       <div className="lc-an-rep-meter" aria-hidden="true">
@@ -191,7 +197,7 @@ export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession }: Analys
                           <span className={`lc-an-mini-fill lc-an-bg-${rep >= 0.4 ? 'bad' : rep >= 0.25 ? 'warn' : 'good'}`}
                             style={{ width: `${Math.min(100, Math.max(4, Math.round(rep * 100)))}%` }} />
                         </span>
-                        <span className="lc-an-num">{fmtShare(rep, 0)}</span>
+                        <span className="lc-an-num">{fmtShare(rep, 1)}</span>
                       </div>
                     )}
                     <div className="lc-an-fleet-actions">

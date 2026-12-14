@@ -134,7 +134,7 @@ export function AnalysisLoopsCard({
                   <span className="lc-analysis-badge">{t('tokens.thinking')} {fmt(active.reasoningTokens)}</span>
                 )}
                 {typeof active.repeatRate === 'number' && (
-                  <span className="lc-analysis-badge">{t('analysis.stepRepeat')} {fmtShare(active.repeatRate, 0)}</span>
+                  <span className="lc-analysis-badge">{t('analysis.stepRepeat')} {fmtShare(active.repeatRate, 1)}</span>
                 )}
                 {active.tools.slice(0, 3).map(tool => (
                   <span key={tool} className="lc-analysis-badge">{tool}</span>

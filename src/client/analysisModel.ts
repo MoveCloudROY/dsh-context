@@ -113,6 +113,77 @@ export interface StageShare {
   color: string
 }
 
+export interface PulseBar {
+  seq: number
+  step?: number
+  interactionIndex: number
+  categoryLabel: string
+  color: string
+  metric: number
+  reasoningTokens: number
+  errors: number
+  compact: boolean
+}
+
+export function buildPulseBars(
+  steps: readonly SemanticDisplayStep[],
+  compactions: readonly number[],
+  maxBars = 64,
+): PulseBar[] {
+  if (steps.length === 0) return []
+  const hasReasoning = steps.some(s => s.reasoningTokens > 0)
+  const metricOf = (s: SemanticDisplayStep): number => (hasReasoning ? s.reasoningTokens : s.tokens)
+  const compactAt = new Set<number>()
+  for (const seq of compactions) {
+    const idx = steps.findIndex(s => s.seq >= seq)
+    if (idx >= 0) compactAt.add(idx)
+  }
+
+  if (steps.length <= maxBars) {
+    return steps.map((s, i) => ({
+      seq: s.seq,
+      ...(s.step === undefined ? {} : { step: s.step }),
+      interactionIndex: s.interactionIndex,
+      categoryLabel: s.categoryLabel,
+      color: s.color,
+      metric: metricOf(s),
+      reasoningTokens: s.reasoningTokens,
+      errors: s.errors,
+      compact: compactAt.has(i),
+    }))
+  }
+
+  const out: PulseBar[] = []
+  for (let b = 0; b < maxBars; b++) {
+    const start = Math.floor((b * steps.length) / maxBars)
+    const end = Math.max(start + 1, Math.floor(((b + 1) * steps.length) / maxBars))
+    let peak = steps[start]
+    let peakMetric = metricOf(peak)
+    let compact = false
+    for (let i = start; i < end && i < steps.length; i++) {
+      const s = steps[i]
+      const m = metricOf(s)
+      if (compactAt.has(i)) compact = true
+      if (s.errors > peak.errors || (s.errors === peak.errors && m > peakMetric)) {
+        peak = s
+        peakMetric = m
+      }
+    }
+    out.push({
+      seq: peak.seq,
+      ...(peak.step === undefined ? {} : { step: peak.step }),
+      interactionIndex: peak.interactionIndex,
+      categoryLabel: peak.categoryLabel,
+      color: peak.color,
+      metric: peakMetric,
+      reasoningTokens: peak.reasoningTokens,
+      errors: peak.errors,
+      compact,
+    })
+  }
+  return out
+}
+
 export const PRESET_COLORS: Record<SemanticCategory, string> = {
   progress: '#0d9488',
   rework: '#d97706',
@@ -508,8 +579,9 @@ export function buildFleetGantt(delegation: DelegationAnalysis): {
   const timed = delegation.branches
     .map((branch, index) => {
       const start = branch.dispatchedAt
+      const hasDuration = branch.finishedAt !== undefined || (branch.durationMs !== undefined && branch.durationMs > 0)
       const end = branch.finishedAt ?? (branch.durationMs !== undefined ? start + Math.max(1, branch.durationMs) : start + 1)
-      return { branch, index, start, end: Math.max(start + 1, end) }
+      return { branch, index, start, end: Math.max(start + 1, end), hasDuration }
     })
     .filter(item => Number.isFinite(item.start) && item.start > 0)
     .sort((a, b) => a.start - b.start || a.end - b.end)
@@ -550,20 +622,23 @@ export function buildFleetGantt(delegation: DelegationAnalysis): {
   }
 
   const gaps: GanttGap[] = []
-  let busyEnd = timed[0].end
-  for (let i = 1; i < timed.length; i++) {
-    const next = timed[i]
-    if (next.start > busyEnd) {
-      const durationMs = next.start - busyEnd
-      if (durationMs / span >= 0.025) {
-        gaps.push({
-          startPct: ((busyEnd - minTime) / span) * 100,
-          widthPct: (durationMs / span) * 100,
-          durationMs,
-        })
+  const bounded = timed.filter(item => item.hasDuration)
+  if (bounded.length > 1) {
+    let busyEnd = bounded[0].end
+    for (let i = 1; i < bounded.length; i++) {
+      const next = bounded[i]
+      if (next.start > busyEnd) {
+        const durationMs = next.start - busyEnd
+        if (durationMs / span >= 0.025) {
+          gaps.push({
+            startPct: ((busyEnd - minTime) / span) * 100,
+            widthPct: (durationMs / span) * 100,
+            durationMs,
+          })
+        }
       }
+      if (next.end > busyEnd) busyEnd = next.end
     }
-    if (next.end > busyEnd) busyEnd = next.end
   }
 
   return { lanes: laneEnds.length, bars, gaps, minTime, maxTime }
