@@ -48,6 +48,7 @@ import './styles/pulse.css'
 import './styles/overview.css'
 import './styles/external.css'
 import './styles/analysis.css'
+import './styles/agent.css'
 import './styles/contextPanel.css'
 import './styles/dateRange.css'
 import './styles/recom.css'
@@ -95,7 +96,7 @@ function apply(ctx: ClientCtx): void {
   const heads = makeAgentHeads()
   const ContextView = makeContextView(ctx, kit, settings, heads)
   const FleetView = makeFleetView(ctx, kit, heads)
-  const AnalysisView = makeAnalysisView(ctx, kit)
+  const AnalysisView = makeAnalysisView(ctx, kit, settings)
 
   ctx.effect(() => watchPlacement(settings, {
     tab: () => ctx.slots.inject('conversation.view', () => ctx.slots.register(

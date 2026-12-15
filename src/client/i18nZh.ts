@@ -1,3 +1,4 @@
+import { AGENT_ZH } from './i18nAgent'
 import { ANALYSIS_ZH } from './i18nAnalysisPrimary'
 export const DICT_ZH = {
   'tab.context': '上下文',
@@ -852,6 +853,7 @@ export const DICT_ZH = {
   'settings.external.savedHosts': '已保存的 Paseo 主机',
   'settings.external.savedHostsTip': '同时同步本机 paseo host ls 中已启用的主机。',
   ...ANALYSIS_ZH,
+  ...AGENT_ZH,
 } satisfies Record<string, string>
 
 export type DictKey = keyof typeof DICT_ZH

@@ -5,7 +5,8 @@ import { prepareExternalSession } from '../externalSources'
 import { fmtBytes } from '../format'
 import type { Translate } from '../i18n'
 import { invalidate } from '../invalidation'
-import type { ContextViewProps, SessionStandardProps } from '../services'
+import type { ClientCtx, ContextViewProps, SessionStandardProps } from '../services'
+import type { ContextSettings } from '../settings'
 import { AnalysisView } from './analysisView'
 import { ExternalBadges } from './externalBadges'
 
@@ -24,12 +25,13 @@ interface ExternalInspectorProps extends InspectorViews {
   onBack: () => void
   onOpenExternal: (row: FleetFamilyRow) => void
   t: Translate
+  agent?: { ctx: ClientCtx; settings: ContextSettings }
 }
 
 const views = ['context', 'fleet', 'analysis'] as const
 const PREPARE_POLL_MS = 2_500
 
-export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, FleetView, t }: ExternalInspectorProps): ReactElement {
+export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, FleetView, t, agent }: ExternalInspectorProps): ReactElement {
   const [view, setView] = useState<(typeof views)[number]>('context')
   const [resolved, setResolved] = useState<{ fromId: string; row: FleetFamilyRow } | null>(null)
   const [remoteState, setRemoteState] = useState<'syncing' | 'offline' | 'metadata-only'>('syncing')
@@ -140,6 +142,9 @@ export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, Fl
             <AnalysisView
               sessionId={active.id}
               t={t}
+              agent={agent === undefined ? undefined : {
+                ...agent, title, cwd: active.cwd, source: active.source ?? parseExternalSessionId(active.id)?.source, preferSidebar: false,
+              }}
               onJump={() => { setView('context') }}
               onOpenSession={(id, title) => {
                 const parsed = parseExternalSessionId(id)
@@ -161,6 +166,7 @@ export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, Fl
           ) : (
             <ContextView
               sessionId={active.id}
+              cwd={active.cwd}
               onOpenFleet={() => { setView('fleet') }}
               onReturnAnalysis={() => { setView('analysis') }}
             />

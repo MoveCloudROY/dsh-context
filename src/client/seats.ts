@@ -53,6 +53,7 @@ export interface SessionStandardProps {
 
 export interface ContextViewProps extends SessionStandardProps {
   host?: 'sidebar'
+  cwd?: string
   onOpenFleet?: () => void
   onReturnAnalysis?: () => void
 }

@@ -19,7 +19,7 @@ function hookFor(state: SettingsState) {
 }
 
 function stateOf(partial: Partial<SettingsState> = {}): SettingsState {
-  return { status: 'ready', placement: 'all', granularity: 'step', mode: 'total', deltaBase: 'step', toolSort: 'count', fileSort: 'count', insightsEntry: 'show', overviewAutoSteps: '100', overviewRange: '30d', fleetTab: 'show', balanceSource: 'account', promptPrefix: '', promptSuffix: '', externalPaseoRemotes: '', externalPaseoSavedHosts: 'off', writable: true, ...partial }
+  return { status: 'ready', placement: 'all', granularity: 'step', mode: 'total', deltaBase: 'step', toolSort: 'count', fileSort: 'count', insightsEntry: 'show', overviewAutoSteps: '100', overviewRange: '30d', fleetTab: 'show', balanceSource: 'account', agentTools: 'off', promptPrefix: '', promptSuffix: '', externalPaseoRemotes: '', externalPaseoSavedHosts: 'off', writable: true, ...partial }
 }
 
 function menuItems(): HTMLElement[] {
@@ -32,6 +32,36 @@ const clearOf = (area: HTMLTextAreaElement): HTMLElement | null =>
   area.closest('.lc-settings-textrow')?.querySelector('.lc-settings-textx') ?? null
 
 describe('PluginConfigCard (the Plugins-page seat)', () => {
+  test('persists and reflects the diagnostic tools switch through the config namespace', async () => {
+    const settings = createContextSettings()
+    let agentTools = 'off'
+    let sync = (): void => {}
+    const detach = settings.attach({
+      getSnapshot: () => ({ status: 'ready', writable: true, value: { agentTools } }),
+      subscribe: (listener) => { sync = listener; return () => {} },
+      set: async (field, value) => {
+        assert.equal(field, 'agentTools')
+        agentTools = String(value)
+        sync()
+      },
+    })
+    const card = () => h(PluginConfigCard, { useContextSettings: hookFor(settings.store.getSnapshot()), set: settings.set })
+    const m = await mount(card())
+    const group = query(m.container, '[aria-label="Agent Integration"]')
+    const toggle = query(group, '[role=switch]')
+    assert.equal(toggle.getAttribute('aria-checked'), 'false')
+    await click(toggle)
+    await m.update(card())
+    assert.equal(agentTools, 'on')
+    assert.equal(toggle.getAttribute('aria-checked'), 'true')
+    await click(toggle)
+    assert.equal(agentTools, 'off')
+    await m.update(h(PluginConfigCard, { useContextSettings: hookFor(stateOf()) }))
+    await click(toggle)
+    assert.equal(agentTools, 'off')
+    detach()
+  })
+
   test('reads and changes external source preferences through the configuration form', async () => {
     const settings = createContextSettings()
     assert.equal(settings.store.getSnapshot().externalPaseoRemotes, '')
@@ -139,15 +169,16 @@ describe('PluginConfigCard (the Plugins-page seat)', () => {
     await m.unmount()
   })
 
-  test('renders the eleven selects and the two prompt text rows across three titled groups — no card chrome', async () => {
+  test('renders the eleven selects, diagnostic switch, and two prompt text rows in titled groups', async () => {
     const m = await mount(h(PluginConfigCard, { useContextSettings: hookFor(stateOf({ status: 'loading', writable: false })) }))
     assert.equal(m.container.querySelector('.lc-settings-card'), null, 'no settings-section chrome')
     assert.ok(query(m.container, '.lc-settings-prefs'))
     const groups = queryAll(m.container, '.lc-settings-group')
-    assert.equal(groups.length, 3)
+    assert.equal(groups.length, 4)
     assert.deepEqual(groups.map(g => g.getAttribute('aria-label')), [
       DICT_EN['settings.group.entry'],
       DICT_EN['settings.group.view'],
+      DICT_EN['settings.group.agent'],
       DICT_EN['settings.group.prompt'],
     ])
     const selects = queryAll<HTMLButtonElement>(m.container, '.lc-settings-select')
@@ -156,7 +187,8 @@ describe('PluginConfigCard (the Plugins-page seat)', () => {
     const textareas = queryAll<HTMLTextAreaElement>(m.container, '.lc-settings-textarea')
     assert.equal(textareas.length, 2)
     assert.ok(textareas.every(t => t.disabled), 'loading is not ready: the text rows are disabled')
-    assert.ok(text(groups[2]).includes(DICT_EN['settings.promptHint']), 'the prompt hint lives inside the prompt group')
+    assert.equal(query<HTMLButtonElement>(groups[2], '[role=switch]').disabled, true)
+    assert.ok(text(groups[3]).includes(DICT_EN['settings.promptHint']), 'the prompt hint lives inside the prompt group')
     assert.equal(m.container.querySelector('[role="status"]'), null, 'no read-only notice while loading')
     await m.unmount()
   })

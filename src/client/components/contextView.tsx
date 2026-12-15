@@ -499,9 +499,10 @@ export function makeContextView(
     if (activeIdx < 0 && displayRequests.length > 0) activeIdx = displayRequests.length - 1
     const activeReq = activeIdx >= 0 ? displayRequests[activeIdx] : null
     let filesBefore: number | null = null
+    let requestIndex = -1
     if (activeReq !== null) {
-      const ri = requests.findIndex(r => r.seq === activeReq.seq)
-      filesBefore = ri + 1 < requests.length ? requests[ri + 1].seq : null
+      requestIndex = requests.findIndex(r => r.seq === activeReq.seq)
+      filesBefore = requestIndex + 1 < requests.length ? requests[requestIndex + 1].seq : null
     }
     const brief = useMemo(
       () => (activeReq !== null ? briefOf(briefList, displayRequests, activeIdx) : null),
@@ -827,6 +828,14 @@ export function makeContextView(
                 onLocate={locateNode}
                 hoverKey={timelineHoverCat}
                 onHoverKey={handleHoverKey}
+                agent={sessionKey === undefined ? undefined : {
+                  ctx,
+                  settings,
+                  sessionId: sessionKey,
+                  cwd: props.cwd,
+                  stepIndex: requestIndex,
+                  previousStepTotal: requests[requestIndex - 1]?.total,
+                }}
               />
             </div>
           )}

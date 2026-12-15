@@ -12,12 +12,13 @@ interface AnalysisLoopsCardProps {
   selectedKey: string | null
   onSelectKey: (key: string) => void
   onJumpEvidence: (finding: EnrichedFinding, queue: readonly EnrichedFinding[]) => void
+  onAskFinding?: (finding: EnrichedFinding) => ReactElement
   t: Translate
 }
 
 export function AnalysisLoopsCard({
   findings, severity, onSeverityChange, selectedInteraction, onClearInteraction,
-  selectedKey, onSelectKey, onJumpEvidence, t,
+  selectedKey, onSelectKey, onJumpEvidence, onAskFinding, t,
 }: AnalysisLoopsCardProps): ReactElement {
   const byInteraction = useMemo(() => (
     selectedInteraction === null
@@ -112,10 +113,13 @@ export function AnalysisLoopsCard({
                   <h3>{t('analysis.p2.previewTitle', { n: active.step ?? active.seq })}</h3>
                   <span className="lc-analysis-detail">{t(`analysis.finding.${active.kind}`)}</span>
                 </div>
-                <button type="button" className="lc-analysis-action lc-an-btn-primary"
-                  onClick={() => { onJumpEvidence(active, visible) }}>
-                  {t('analysis.p2.locateContext')} ↗
-                </button>
+                <div className="lc-an-finding-actions">
+                  <button type="button" className="lc-analysis-action lc-an-btn-primary"
+                    onClick={() => { onJumpEvidence(active, visible) }}>
+                    {t('analysis.p2.locateContext')} ↗
+                  </button>
+                  {onAskFinding?.(active)}
+                </div>
               </div>
               {active.errorSnippet !== undefined && (
                 <pre className="lc-an-code lc-an-code-err">{active.errorSnippet}</pre>

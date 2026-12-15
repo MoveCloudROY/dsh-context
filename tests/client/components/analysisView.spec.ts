@@ -5,11 +5,12 @@ import { afterEach, expect, test, vi } from 'vitest'
 import { AnalysisReturnBar } from '../../../src/client/components/analysisReturnBar'
 import { AnalysisView, makeAnalysisView } from '../../../src/client/components/analysisView'
 import { disposeRetention } from '../../../src/client/retention'
+import { createContextSettings } from '../../../src/client/settings'
 import { currentAnalysisReturn, takeContextFocusRequest } from '../../../src/client/viewFocus'
 import type { AnalysisPart, SemanticAiResponse, SemanticsAnalysis } from '../../../src/shared/analysis'
 import { asClientCtx, TestClientCtx } from '../helpers/harness'
 import { click, makeKit, mount, query, queryAll, text } from '../helpers/kit'
-import { buttonByText, makeView, projectionsFor, richTimeline, T0 } from './contextViewHarness'
+import { buttonByText, makeView, projectionsFor, richTimeline, settingsWith, T0 } from './contextViewHarness'
 
 const kit = makeKit()
 
@@ -383,7 +384,7 @@ test('keys the native seat, waits for compatibility marker, handles load errors,
   const fetch = stubBundle()
   const openTab = vi.fn()
   const ctx = new TestClientCtx({ services: { sidebarRight: { openTab } } })
-  const Native = makeAnalysisView(asClientCtx(ctx), kit)
+  const Native = makeAnalysisView(asClientCtx(ctx), kit, createContextSettings())
   const m = await mount(h(Native, {}))
   expect(text(m.container)).toBe('')
   await m.update(h(Native, { sessionId: 'old', useProjection: (_key, select) => select?.(undefined) }))
@@ -664,10 +665,57 @@ test('exercises pulse hover/click, group chip selection, KPI navigation, fleet s
   const openSessionMock = vi.fn()
   stubBundle()
   const ctx = new TestClientCtx({ services: { uiWorkspace: { openSession: openSessionMock } } })
-  const Native = makeAnalysisView(asClientCtx(ctx), kit)
+  const Native = makeAnalysisView(asClientCtx(ctx), kit, createContextSettings())
   const nat = await mount(h(Native, { sessionId: 'nat-open' }))
   await click(buttonStarting(nat.container, 'Fleet Efficiency'))
-  await click(query(nat.container, '.lc-an-fleet-actions button:last-child'))
+  await click(buttonByText(nat.container, 'Open child ↗'))
   expect(openSessionMock).toHaveBeenCalledOnce()
   await nat.unmount()
+})
+
+test('drafts the native session, selected loop, drift row, and delegation with their evidence anchors', async () => {
+  stubBundle()
+  const ctx = new TestClientCtx({
+    services: {
+      sessions: {
+        list: {
+          getSnapshot: () => ({ byId: { analysis: { displayTitle: 'Kernel tuning' } } }),
+          subscribe: () => () => {},
+        },
+        create: vi.fn().mockResolvedValue('diagnosis'),
+      },
+      uiWorkspace: { openSession: vi.fn() },
+    },
+  })
+  const Native = makeAnalysisView(asClientCtx(ctx), kit, settingsWith({ agentTools: 'on' }))
+  const m = await mount(h(Native, { sessionId: 'analysis' }))
+  const ask = async (scope: ParentNode) => {
+    await click(query(scope, '.lc-agent-trigger'))
+    return JSON.parse(localStorage.getItem('dsh.conversation.diagnosis') ?? '{}').draft as string
+  }
+  const session = await ask(query(m.container, '.lc-an-subnav'))
+  expect(session).toContain('Title Kernel tuning · Source dsh')
+  expect(session).toContain('Steps 4 · Tokens 1000')
+  expect(session).toContain('Health')
+  const loop = await ask(query(m.container, '.lc-an-evidence'))
+  expect(loop).toContain('seq 10 · Step 3')
+  expect(loop).toContain('RuntimeError: shared mem limit exceeded')
+  await click(buttonStarting(m.container, kit.t('analysis.nav.drift')))
+  const driftRows = queryAll(m.container, '[data-analysis-part=taskFlow] .lc-agent-trigger')
+  for (const row of driftRows) await click(row)
+  expect(driftRows.length).toBeGreaterThan(1)
+  await click(buttonStarting(m.container, 'Fleet Efficiency'))
+  const rows = queryAll(m.container, '.lc-an-fleet-row')
+  const failed = rows.find(row => text(row).includes('child-2'))!
+  const finding = await ask(failed)
+  expect(finding).toContain('seq 9 · childSessionId ext:codex:child-2')
+  expect(finding).toContain('Kind failed')
+  const branch = await ask(rows.find(row => text(row).includes('Check precision'))!)
+  expect(branch).toContain('seq 10')
+  expect(branch).toContain('Finding Check precision · Kind delegation')
+  stubBundle(null)
+  await m.update(h(Native, { sessionId: 'no-analysis' }))
+  const blank = await ask(query(m.container, '.lc-an-subnav'))
+  expect(blank).toContain('sessionId no-analysis')
+  expect(blank).not.toContain('Health')
 })

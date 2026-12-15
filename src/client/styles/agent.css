@@ -1,0 +1,88 @@
+.lc-agent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  -webkit-app-region: no-drag;
+}
+
+.lc-agent-button {
+  min-block-size: 28px;
+  max-inline-size: 100%;
+  padding: 3px 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.lc-agent-trigger, .lc-agent-primary {
+  font-weight: 600;
+}
+.lc-agent-compact .lc-agent-trigger {
+  padding-inline: 7px;
+}
+.lc-agent-button:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.lc-agent-button:focus-visible {
+  outline: 2px solid var(--dsw-alias-label-primary);
+  outline-offset: 2px;
+}
+.lc-agent-button[aria-disabled='true'] {
+  cursor: wait;
+  opacity: .65;
+}
+.lc-agent-session {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+.lc-agent-dialog {
+  box-sizing: border-box;
+  flex: 1 1 100%;
+  inline-size: 19rem;
+  max-inline-size: min(19rem, 100%);
+  padding: 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.lc-agent-dialog p {
+  margin: 5px 0 8px;
+  color: var(--dsw-alias-label-secondary);
+}
+.lc-agent-actions, .lc-an-finding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-inline-size: 100%;
+}
+.lc-agent-feedback {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 420px) {
+  .lc-agent:has(.lc-agent-dialog) {
+    flex-basis: 100%;
+  }
+  .lc-an-finding-actions:has(.lc-agent-dialog),
+  .lc-an-fleet-actions:has(.lc-agent-dialog) {
+    inline-size: 100%;
+  }
+}

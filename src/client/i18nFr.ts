@@ -1,3 +1,4 @@
+import { AGENT_FR } from './i18nAgent'
 import { ANALYSIS_FR } from './i18nAnalysisExtra'
 import type { DictKey } from './i18nZh'
 
@@ -854,4 +855,5 @@ export const DICT_FR = {
   'settings.external.savedHosts': 'Hôtes Paseo enregistrés',
   'settings.external.savedHostsTip': 'Synchronise aussi les hôtes activés dans la liste locale de paseo host ls.',
   ...ANALYSIS_FR,
+  ...AGENT_FR,
 } satisfies Record<DictKey, string>

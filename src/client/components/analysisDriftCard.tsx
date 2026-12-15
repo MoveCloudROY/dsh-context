@@ -10,11 +10,12 @@ interface AnalysisDriftCardProps {
   driftFindings: readonly EnrichedFinding[]
   onJumpEvidence: (finding: EnrichedFinding, queue: readonly EnrichedFinding[]) => void
   onJumpStep: (seq: number, label: string) => void
+  onAskFinding?: (finding: EnrichedFinding) => ReactElement
   t: Translate
 }
 
 export function AnalysisDriftCard({
-  data, driftFindings, onJumpEvidence, onJumpStep, t,
+  data, driftFindings, onJumpEvidence, onJumpStep, onAskFinding, t,
 }: AnalysisDriftCardProps): ReactElement {
   const [mode, setMode] = useState<'time' | 'tokens'>('tokens')
   const stages = useMemo(() => stageDistributionOf(data, mode), [data, mode])
@@ -80,10 +81,13 @@ export function AnalysisDriftCard({
                           {item.snippet !== undefined ? ` · ${item.snippet.slice(0, 72)}` : ''}
                         </div>
                       </div>
-                      <button type="button" className="lc-analysis-action"
-                        onClick={() => { onJumpEvidence(item, driftFindings) }}>
-                        {t('analysis.p2.locateContext')} ↗
-                      </button>
+                      <div className="lc-an-fleet-actions">
+                        <button type="button" className="lc-analysis-action"
+                          onClick={() => { onJumpEvidence(item, driftFindings) }}>
+                          {t('analysis.p2.locateContext')} ↗
+                        </button>
+                        {onAskFinding?.(item)}
+                      </div>
                     </li>
                   ))}
                 </ul>

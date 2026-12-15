@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
 import type { AnalysisPart } from '../../shared/analysis'
+import { agentRowOf, sessionsFaceOf } from '../agentTree'
 import { enrichLoopFindings, healthSummaryOf, stageDistributionOf, type EnrichedFinding, type FindingSeverity } from '../analysisModel'
 import { useAnalysisBundle, useAnalysisPart, useSemanticAi } from '../analysisSource'
 import { fmt, fmtShare } from '../format'
 import type { Translate } from '../i18n'
 import { asRecord, openSessionVia, seatKeyOf, seatOf, unsupportedOf, type ClientCtx, type SessionStandardProps } from '../services'
+import type { ContextSettings } from '../settings'
 import {
   activateViewTab, openContextSidebar, requestContextFocus, setAnalysisReturn, takeAnalysisRestore,
   type AnalysisReturnItem, type AnalysisSubView,
@@ -14,16 +16,27 @@ import { AnalysisDriftCard, AnalysisSkillsPanel } from './analysisDriftCard'
 import { AnalysisFleetCard } from './analysisFleetCard'
 import { AnalysisLoopsCard } from './analysisLoopsCard'
 import { AnalysisSemanticsCard } from './analysisSemanticsCard'
+import { AskAgentButton, type AgentFindingBrief } from './askAgentButton'
 import { makeErrorBoundary } from './errorBoundary'
 import { LoadingLane, SkeletonRows } from './skeleton'
 import { makeUpgradeGate } from './upgradeGate'
 import { useConversationSurface } from './useConversationSurface'
+
+interface AnalysisAgent {
+  ctx: ClientCtx
+  settings: ContextSettings
+  title?: string
+  cwd?: string
+  source?: string
+  preferSidebar?: boolean
+}
 
 interface AnalysisViewProps {
   sessionId: string
   t: Translate
   onJump: () => void
   onOpenSession?: (sessionId: string, title?: string) => void
+  agent?: AnalysisAgent
 }
 
 const noProjection = (): undefined => undefined
@@ -55,7 +68,7 @@ function writeScrollTop(node: HTMLElement | null, top: number): void {
 }
 /* v8 ignore stop */
 
-export function AnalysisView({ sessionId, t, onJump, onOpenSession }: AnalysisViewProps): ReactElement {
+export function AnalysisView({ sessionId, t, onJump, onOpenSession, agent }: AnalysisViewProps): ReactElement {
   const ref = useRef<HTMLElement>(null)
   useConversationSurface(ref)
 
@@ -105,6 +118,24 @@ export function AnalysisView({ sessionId, t, onJump, onOpenSession }: AnalysisVi
   ), [loopFindings])
   const health = useMemo(() => healthSummaryOf(semantics, cot, delegation, taskFlow), [semantics, cot, delegation, taskFlow])
   const previewStages = useMemo(() => (taskFlow === undefined ? [] : stageDistributionOf(taskFlow, 'tokens')), [taskFlow])
+
+  const identity = (): { sessionId: string; title?: string; source?: string } => ({
+    sessionId, title: agent?.title, source: agent?.source,
+  })
+  const askFinding = agent === undefined ? undefined : (target: () => AgentFindingBrief): ReactElement => (
+    <AskAgentButton {...agent} t={t} sourceSessionId={sessionId} compact
+      label={t('agent.askFinding')} title={t('agent.askFindingTip')}
+      target={() => ({ kind: 'finding', ...identity(), ...target() })} />
+  )
+  const askLoop = askFinding === undefined ? undefined : (finding: EnrichedFinding): ReactElement => askFinding(() => ({
+    findingKind: finding.kind,
+    findingLabel: t(`analysis.finding.${finding.kind}`),
+    seq: finding.seq,
+    step: finding.step,
+    interactionIndex: finding.interactionIndex,
+    severity: t(`analysis.p2.sev.${finding.severity}`),
+    detail: [finding.detail, finding.errorSnippet, finding.snippet].filter(Boolean).join(' · '),
+  }))
 
   const currentScrollTop = (): number => readScrollTop(ref.current)
   const clearInteraction = (): void => { setSelectedInteraction(null) }
@@ -182,6 +213,19 @@ export function AnalysisView({ sessionId, t, onJump, onOpenSession }: AnalysisVi
             <span className={`lc-analysis-badge lc-analysis-fidelity-${cot.cotFidelity}`}>
               {t(`analysis.fidelity.${cot.cotFidelity}`)}
             </span>
+          )}
+          {agent !== undefined && (
+            <AskAgentButton {...agent} t={t} className="lc-agent-session" sourceSessionId={sessionId}
+              label={t('agent.ask')} title={t('agent.askSessionTip')} target={() => ({
+                kind: 'session',
+                ...identity(),
+                steps: semantics?.stepCount,
+                tokens: semantics?.totalTokens,
+                healthSummary: parts === null ? undefined : [
+                  t('analysis.health.loopsMeta', { high: fmt(health.highLoopCount) }),
+                  ...(taskFlow === undefined ? [] : [t('analysis.health.driftMeta', { cycles: fmt(taskFlow.reworkCycles) })]),
+                ].join(' · '),
+              })} />
           )}
         </nav>
 
@@ -277,6 +321,7 @@ export function AnalysisView({ sessionId, t, onJump, onOpenSession }: AnalysisVi
                 selectedKey={selectedFindingKey}
                 onSelectKey={setSelectedFindingKey}
                 onJumpEvidence={jumpEvidence}
+                onAskFinding={askLoop}
                 t={t}
               />
             )}
@@ -341,6 +386,7 @@ export function AnalysisView({ sessionId, t, onJump, onOpenSession }: AnalysisVi
                   t={t}
                   onJumpStep={jumpSingleStep}
                   onOpenSession={onOpenSession}
+                  onAskFinding={askFinding}
                 />
               )
             )}
@@ -351,6 +397,7 @@ export function AnalysisView({ sessionId, t, onJump, onOpenSession }: AnalysisVi
                 driftFindings={driftFindings}
                 onJumpEvidence={jumpEvidence}
                 onJumpStep={jumpSingleStep}
+                onAskFinding={askLoop}
                 t={t}
               />
             )}
@@ -365,7 +412,7 @@ export function AnalysisView({ sessionId, t, onJump, onOpenSession }: AnalysisVi
   )
 }
 
-export function makeAnalysisView(ctx: ClientCtx, kit: ViewKit): (props: SessionStandardProps) => ReactElement {
+export function makeAnalysisView(ctx: ClientCtx, kit: ViewKit, settings: ContextSettings): (props: SessionStandardProps) => ReactElement {
   const UpgradeGate = makeUpgradeGate(kit)
   const ErrorBoundary = makeErrorBoundary(kit.t)
   const { t } = kit
@@ -381,7 +428,10 @@ export function makeAnalysisView(ctx: ClientCtx, kit: ViewKit): (props: SessionS
     const gate = unsupportedOf(marker)
     if (gate !== null) return <UpgradeGate sessionId={sessionId} {...gate} />
     if (marker === undefined && read !== noProjection) return <LoadingLane />
-    return <AnalysisView sessionId={sessionId} t={t} onJump={onJump} onOpenSession={onOpenSession} />
+    const catalog = asRecord(sessionsFaceOf(ctx)?.list?.getSnapshot())
+    const row = agentRowOf(asRecord(catalog?.byId)?.[sessionId])
+    return <AnalysisView sessionId={sessionId} t={t} onJump={onJump} onOpenSession={onOpenSession}
+      agent={{ ctx, settings, title: row?.displayTitle ?? row?.title, source: 'dsh', preferSidebar: true }} />
   }
 
   return function NativeAnalysisView(props: SessionStandardProps): ReactElement {

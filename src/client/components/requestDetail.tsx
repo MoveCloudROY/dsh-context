@@ -2,13 +2,16 @@ import { formLabelOf } from '../labels'
 import { memo, type ComponentType, type MouseEvent, type ReactElement, type ReactNode } from 'react'
 import type { ContextEventRecord, RequestRecord, SurfaceNode, UnrecordedCategory } from '../../shared/types'
 import { plausibleTpsOf } from '../../shared/tps'
+import { parseExternalSessionId } from '../../shared/external'
 import { CATS, markUnrecorded, partsOf } from '../categories'
 import { cacheHitPercent } from '../format'
 import type { StepBrief } from '../brief'
 import { blockSummaryOf, callNamesOf, callSummaryOf } from '../callSummary'
-import type { ConversationNodeLike } from '../services'
+import type { ClientCtx, ConversationNodeLike } from '../services'
+import type { ContextSettings } from '../settings'
 import type { StackedBarProps, LegendProps } from './stackedBar'
 import type { ViewKit } from '../viewkit'
+import { AskAgentButton } from './askAgentButton'
 
 export interface RequestDetailProps {
   request: RequestRecord | null
@@ -21,6 +24,29 @@ export interface RequestDetailProps {
   onLocate?: (node: SurfaceNode, isResponse: boolean) => void
   hoverKey?: string | null
   onHoverKey?: (key: string | null) => void
+  agent?: { ctx: ClientCtx; settings: ContextSettings; sessionId: string; cwd?: string; stepIndex: number; previousStepTotal?: number }
+}
+
+function StepAgentButton({ ctx, settings, sessionId, cwd, stepIndex, previousStepTotal, request, t }: NonNullable<RequestDetailProps['agent']> & {
+  request: RequestRecord
+  t: ViewKit['t']
+}): ReactElement {
+  const external = parseExternalSessionId(sessionId)
+  return <AskAgentButton ctx={ctx} settings={settings} t={t} sourceSessionId={sessionId} cwd={cwd} preferSidebar={external === null}
+    compact label={t('agent.ask')} title={t('agent.askStepTip')} target={() => {
+      const cache = request.cacheRead === undefined || request.prompt === undefined
+        ? null : cacheHitPercent(request.cacheRead, request.prompt)
+      return {
+        kind: 'step',
+        sessionId,
+        source: external?.source ?? 'dsh',
+        step: request.step ?? stepIndex + 1,
+        seq: request.seq,
+        totalTokens: request.total,
+        deltaTokens: previousStepTotal === undefined ? undefined : request.total - previousStepTotal,
+        cacheHit: cache === null ? undefined : `${cache}%`,
+      }
+    }} />
 }
 
 export function makeRequestDetail(
@@ -188,6 +214,7 @@ export function makeRequestDetail(
           {isTurn ? <span className="lc-detail-tag">{t('detail.lastStep')}</span> : null}
           {delta ? <span className="lc-detail-tag">{t('gran.delta')}</span> : null}
           <span className="lc-detail-time">{fmtTime(req.time)}</span>
+          {props.agent !== undefined && <StepAgentButton key={req.seq} {...props.agent} request={req} t={t} />}
           <span className="lc-detail-metrics">
             {delta ? (
               <span className={'lc-detail-metric' + (net > 0 ? ' lc-detail-metric-up' : net < 0 ? ' lc-detail-metric-down' : '')}>

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { act } from 'react'
-import { afterEach, beforeEach, describe, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { resetInvalidations } from '../../../src/client/invalidation'
-import { click, flush, text } from '../helpers/kit'
-import { COMPLETE_COVERAGE, panelSummaryRaw as summaryRaw, pinCurrentSession, stubPanelRoutes as stubRoutes } from '../overview.fixtures'
-import { makeCtx, openPanelFake } from './overviewPanelHarness'
+import { click, flush, query, queryAll, text, typeText, until } from '../helpers/kit'
+import { COMPLETE_COVERAGE, panelSummaryRaw as summaryRaw, pinCurrentSession, scopeOf, stubPanelRoutes as stubRoutes, TODAY } from '../overview.fixtures'
+import { makeCtx, openPanel, openPanelFake } from './overviewPanelHarness'
+import { settingsWith } from './contextViewHarness'
+import { deferred } from './statsContextHarness'
 
 beforeEach(() => {
   pinCurrentSession('a')
@@ -221,4 +223,62 @@ describe('OverviewPanel coverage state', () => {
     assert.ok(text(m.container).includes(progress(2, 3)), 'the label follows the host coverage')
     await m.unmount()
   })
+})
+
+test('drafts the active day, group, and tally filter and excludes stale or unpriced totals', async () => {
+  stubRoutes({
+    summary: () => ({ revision: 'audit-summary', pricingReady: false, summary: summaryRaw({ costUsd: null }) }),
+  })
+  const pending = deferred<Response>()
+  const fetch = globalThis.fetch
+  vi.stubGlobal('fetch', (input: RequestInfo, init?: RequestInit) => {
+    if (String(input).endsWith('/overview')) {
+      const req = JSON.parse(String(init?.body)) as Record<string, unknown>
+      if (scopeOf(req).query === 'pending') return pending.promise
+    }
+    return fetch(input, init)
+  })
+  const ctx = makeCtx({ create: vi.fn().mockResolvedValue('overview-audit') })
+  ctx.setService('uiWorkspace', { openSession: vi.fn() })
+  const { m } = await openPanel(ctx, {}, settingsWith({ agentTools: 'on' }))
+  const audit = async (): Promise<string> => {
+    await click(query(m.container, '.lc-ov-pagehead .lc-agent-trigger'))
+    return JSON.parse(localStorage.getItem('dsh.conversation.overview-audit') ?? '{}').draft as string
+  }
+
+  expect(await audit()).toContain('Tokens 1.8k')
+  expect(await audit()).not.toContain('Cost $1.50')
+  await click(query(m.container, '.lc-dp-trigger'))
+  const today = query(document.body, `[role=gridcell][aria-label="${TODAY}"]`)
+  await click(today)
+  await click(today)
+  expect(await audit()).toContain(`Range ${TODAY} – ${TODAY}`)
+
+  await click(query(m.container, `button.lc-heat-cell[aria-label^="${TODAY}"]`))
+  expect(await audit()).toContain(`Range ${TODAY} ·`)
+  await click(query(m.container, '.lc-ov-day-chip'))
+  await click(query(m.container, '.lc-dp-trigger'))
+  await click(query(document.body, '.lc-dp-clear'))
+  await click(query(m.container, '.lc-dp-trigger'))
+  const ungrouped = queryAll(m.container, '.lc-ov-groups button').find(el => text(el).startsWith('Ungrouped'))!
+  await click(ungrouped)
+  expect(await audit()).toContain('Group Ungrouped')
+  await click(queryAll(m.container, 'button.lc-ov-tally').find(row => text(row).includes('grep'))!)
+  const filtered = await audit()
+  expect(filtered).toContain('Tool · grep')
+  expect(filtered).toContain('Sessions 1')
+  expect(filtered).toContain('sessionId b')
+  expect(filtered).not.toContain('Tokens 1.8k')
+  await click(query(m.container, '[title="Clear the tool filter"]'))
+
+  await typeText(query<HTMLInputElement>(m.container, '.lc-ov-search input, input.lc-ov-search'), 'pending')
+  const stale = await audit()
+  expect(stale).toContain('Query pending')
+  expect(stale).not.toContain('sessionId b')
+  expect(stale).not.toContain('Tokens 1.8k')
+  expect(stale).not.toContain('Sessions 1')
+
+  pending.resolve(new Response(null, { status: 500 }))
+  await until(() => m.container.getAttribute('aria-busy') === null, 'overview did not settle')
+  await m.unmount()
 })

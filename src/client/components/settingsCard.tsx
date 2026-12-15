@@ -339,6 +339,21 @@ function PreferenceRows(props: { t: Translate; state: SettingsState; set?: Setti
           )}
         </Group>
       )}
+      <Group title={t('settings.group.agent')}>
+        <div className="lc-settings-row">
+          <div className="lc-settings-label">
+            {t('settings.agentTools')}
+            <p className="lc-settings-note">{t('settings.agentToolsTip')}</p>
+          </div>
+          <Switch
+            label={t('settings.agentTools')}
+            title={t('settings.agentToolsTip')}
+            checked={state.agentTools === 'on'}
+            disabled={disabled}
+            onChange={(checked) => { set?.('agentTools', checked ? 'on' : 'off') }}
+          />
+        </div>
+      </Group>
       <Group title={t('settings.group.prompt')}>
         <p className="lc-settings-note">{t('settings.promptHint')}</p>
         <PromptTextRow

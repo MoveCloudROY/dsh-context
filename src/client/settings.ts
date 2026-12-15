@@ -28,6 +28,7 @@ const EXTERNAL_DIRS = Object.values(EXTERNAL_DIRECTORY_FIELDS)
 
 type ExternalSettings = Pick<PluginSettings, 'externalSources' | typeof EXTERNAL_DIRS[number]>
 type RemoteSettings = Required<Pick<PluginSettings, 'externalPaseoRemotes' | 'externalPaseoSavedHosts'>>
+type AgentTools = NonNullable<PluginSettings['agentTools']>
 
 function externalSettingsOf(value: Partial<Record<keyof ExternalSettings, unknown>> | undefined): ExternalSettings {
   const settings: ExternalSettings = {}
@@ -52,13 +53,14 @@ export interface SettingsState extends ExternalSettings, RemoteSettings {
   overviewRange: DefaultOverviewRange
   fleetTab: FleetTab
   balanceSource: BalanceSource
+  agentTools: AgentTools
   promptPrefix: string
   promptSuffix: string
   writable: boolean
 }
 
 export interface ContextSettings {
-  store: { subscribe(listener: () => void): () => void; getSnapshot(): SettingsState }
+  store: { subscribe: (listener: () => void) => () => void; getSnapshot(): SettingsState }
   defaultPlacement(): DefaultPlacement
   defaultGranularity(): DefaultGranularity
   defaultTimelineMode(): DefaultTimelineMode
@@ -70,7 +72,9 @@ export interface ContextSettings {
   defaultOverviewRange(): DefaultOverviewRange
   fleetTab(): FleetTab
   balanceSource(): BalanceSource
+  agentTools: () => AgentTools
   attach(scope: SettingsScopeLike): () => void
+  set(field: 'agentTools', value: AgentTools): Promise<boolean>
   set(field: SettingsField, value: string): void
 }
 
@@ -86,6 +90,7 @@ type Prefs = ExternalSettings & Partial<RemoteSettings> & {
   overviewRange?: DefaultOverviewRange
   fleetTab?: FleetTab
   balanceSource?: BalanceSource
+  agentTools?: AgentTools
   promptPrefix?: string
   promptSuffix?: string
 }
@@ -108,6 +113,7 @@ function prefsOf(value: unknown): Prefs {
     ...(v.defaultOverviewRange === 'today' || v.defaultOverviewRange === '7d' || v.defaultOverviewRange === '30d' ? { overviewRange: v.defaultOverviewRange } : {}),
     ...(v.fleetTab === 'show' || v.fleetTab === 'hide' ? { fleetTab: v.fleetTab } : {}),
     ...(v.balanceSource === 'account' || v.balanceSource === 'api' ? { balanceSource: v.balanceSource } : {}),
+    ...(v.agentTools === 'on' || v.agentTools === 'off' ? { agentTools: v.agentTools } : {}),
     ...(typeof v.promptPrefix === 'string' ? { promptPrefix: v.promptPrefix } : {}),
     ...(typeof v.promptSuffix === 'string' ? { promptSuffix: v.promptSuffix } : {}),
   }
@@ -127,6 +133,7 @@ export function createContextSettings(): ContextSettings {
     overviewRange: '30d',
     fleetTab: 'show',
     balanceSource: 'account',
+    agentTools: 'off',
     promptPrefix: '',
     promptSuffix: '',
     externalPaseoRemotes: '',
@@ -163,6 +170,7 @@ export function createContextSettings(): ContextSettings {
       overviewRange: prefs.overviewRange ?? (raw?.defaultOverviewRange === undefined ? state.overviewRange : '30d'),
       fleetTab: prefs.fleetTab ?? (raw?.fleetTab === undefined ? state.fleetTab : 'show'),
       balanceSource: prefs.balanceSource ?? state.balanceSource,
+      agentTools: prefs.agentTools ?? 'off',
       promptPrefix: prefs.promptPrefix ?? (raw?.promptPrefix === undefined ? state.promptPrefix : ''),
       promptSuffix: prefs.promptSuffix ?? (raw?.promptSuffix === undefined ? state.promptSuffix : ''),
       externalPaseoRemotes: prefs.externalPaseoRemotes ?? '',
@@ -192,6 +200,7 @@ export function createContextSettings(): ContextSettings {
     defaultOverviewRange: () => state.overviewRange,
     fleetTab: () => state.fleetTab,
     balanceSource: () => state.balanceSource,
+    agentTools: () => state.agentTools,
     attach(bound) {
       scope = bound
       sync(bound)
@@ -201,11 +210,11 @@ export function createContextSettings(): ContextSettings {
         if (scope === bound) scope = undefined
       }
     },
-    set(field, value) {
+    async set(field, value) {
       if (field === 'externalPaseoRemotes') value = value.trim()
-      publish({ ...state, ...prefsOf({ [field]: value }) })
+      if (field !== 'agentTools') publish({ ...state, ...prefsOf({ [field]: value }) })
       const bound = scope
-      if (bound === undefined) return
+      if (bound === undefined) return false
       const restore = (): void => {
         if (scope !== bound) return
         const truth = sync(bound)
@@ -215,7 +224,11 @@ export function createContextSettings(): ContextSettings {
         else if (field === 'fleetTab' && truth.fleetTab === undefined) refused.fleetTab = 'show'
         if (Object.keys(refused).length > 0) publish({ ...state, ...refused })
       }
-      void bound.set(field, value).then((accepted) => { if (accepted === false) restore() }, restore)
+      try {
+        if (await bound.set(field, value) !== false) return scope === bound
+      } catch {}
+      restore()
+      return false
     },
   }
 }

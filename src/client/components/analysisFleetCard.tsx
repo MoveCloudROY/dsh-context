@@ -6,12 +6,14 @@ import {
 } from '../analysisModel'
 import { fmt, fmtDuration, fmtShare } from '../format'
 import type { Translate } from '../i18n'
+import type { AgentFindingBrief } from './askAgentButton'
 
 interface AnalysisFleetCardProps {
   data: DelegationAnalysis
   t: Translate
   onJumpStep: (seq: number, label: string) => void
   onOpenSession?: (sessionId: string, title?: string) => void
+  onAskFinding?: (target: () => AgentFindingBrief) => ReactElement
 }
 
 function harnessBadge(branch: DelegationBranch): string {
@@ -32,7 +34,7 @@ function displayTitle(branch: DelegationBranch, t: Translate): string {
   return t('fleet.role.subagent')
 }
 
-export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession }: AnalysisFleetCardProps): ReactElement {
+export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession, onAskFinding }: AnalysisFleetCardProps): ReactElement {
   const [filter, setFilter] = useState<FleetFilter>('all')
   const [sort, setSort] = useState<FleetSort>('waste')
   const [query, setQuery] = useState('')
@@ -211,6 +213,18 @@ export function AnalysisFleetCard({ data, t, onJumpStep, onOpenSession }: Analys
                           {t('analysis.p3.openChild')} ↗
                         </button>
                       )}
+                      {onAskFinding?.(() => {
+                        const finding = data.findings.find(item => (
+                          item.dispatchSeq === branch.dispatchSeq && item.childId === branch.childId
+                        ))
+                        return {
+                          findingKind: finding?.kind ?? 'delegation',
+                          findingLabel: finding === undefined ? title : t(`analysis.finding.${finding.kind}`),
+                          seq: branch.dispatchSeq,
+                          childSessionId: branch.childId,
+                          detail: [title, harnessBadge(branch), t(`analysis.task.${branch.status}`), ...metaParts].join(' · '),
+                        }
+                      })}
                     </div>
                   </li>
                 )

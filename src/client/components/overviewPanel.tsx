@@ -34,9 +34,11 @@ import type { TallyCardKind } from './overviewTally'
 import { makeUpdatePill } from './updatePill'
 import { useLazyMount } from './useLazyMount'
 import { IconGauge, IconSettings } from '../primitives'
-import { isExternalSessionId } from '../../shared/external'
+import { isExternalSessionId, parseExternalSessionId } from '../../shared/external'
 import { ExternalInspector, type InspectorViews } from './externalInspector'
 import { OverviewSources } from './overviewSources'
+import { SOURCE_NAMES } from '../externalSources'
+import { AskAgentButton } from './askAgentButton'
 
 export interface OverviewPanelProps {
   useSessions?: unknown
@@ -291,7 +293,7 @@ export function makeOverviewPanel(
     const latest = refreshed ?? inspected
     if (latest !== null) {
       return <ExternalInspector key={latest.id} row={latest} onBack={() => { setInspected(null) }}
-        onOpenExternal={setInspected} t={t} {...inspectorViews} />
+        onOpenExternal={setInspected} t={t} {...inspectorViews} agent={{ ctx, settings }} />
     }
 
     return (
@@ -309,6 +311,33 @@ export function makeOverviewPanel(
               <button type="button" className="lc-ov-settings" title={t('plugin.settingsOpen')} onClick={() => { openPluginSettings(ctx) }}>
                 <IconSettings size={14} />{t('plugin.settings')}
               </button>
+              <AskAgentButton ctx={ctx} settings={settings} t={t} preferSidebar={false}
+                label={t('agent.askOverview')} title={t('agent.askOverviewTip')} target={() => {
+                  const totals = summaryFresh && pick === null ? summary : null
+                  const auditPage = pageState.stale ? null : pageValue
+                  return {
+                    kind: 'overview',
+                    rangeLabel: [
+                      day ?? (custom === null ? t(`ov.range.${preset}`) : `${custom.from} – ${custom.to}`),
+                      t(`ov.cover.${coverage}`),
+                      ...(pick === null ? [] : [t(PICK_FILTER[pick.field].label, { name: pick.name })]),
+                    ].join(' · '),
+                    sourceLabel: [source === 'all' ? t('ov.group.all') : SOURCE_NAMES[source],
+                      ...(host === 'all' ? [] : [summary?.hostLabels?.[host] ?? host])].join(' · '),
+                    query: listScope.query,
+                    group: group === UNGROUPED_KEY ? t('ov.group.ungrouped') : group ?? undefined,
+                    totalSessions: totals?.sessions ?? auditPage?.total,
+                    totalTokensText: totals === null ? undefined : fmt(totals.tokens),
+                    totalCostText: totals?.costUsd == null ? undefined : formatCost(toCurrency(totals.costUsd, currency), currency),
+                    topSessions: (auditPage?.items ?? []).slice(0, 10).map(row => ({
+                      sessionId: row.id,
+                      title: row.title,
+                      source: row.source ?? parseExternalSessionId(row.id)?.source ?? 'dsh',
+                      tokensText: fmt(row.tokens),
+                      costText: cardCostOf(row, currency),
+                    })),
+                  }
+                }} />
               <BalanceCapsule />
               <UpdatePill />
               {backfill !== null && (fold !== 'idle' || unreadable > 0) && (
@@ -584,6 +613,6 @@ export function makeOverviewPanel(
   }
 }
 
-function cardCostOf(row: OverviewCardRow, currency: CostCurrency): string {
+function cardCostOf(row: Pick<OverviewCardRow, 'costUsd'>, currency: CostCurrency): string {
   return row.costUsd === null ? '—' : formatCost(toCurrency(row.costUsd, currency), currency)
 }

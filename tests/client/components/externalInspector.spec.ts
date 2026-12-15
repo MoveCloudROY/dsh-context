@@ -11,6 +11,7 @@ import {
   overviewBodies, panelPageValue, panelRows, panelSummaryRaw, scopeOf, stubPanelRoutes,
 } from '../overview.fixtures'
 import { click, flush, makeKit, mount, query, queryAll, text, typeText, until } from '../helpers/kit'
+import { settingsWith } from './contextViewHarness'
 import { makeCtx, openPanel } from './overviewPanelHarness'
 
 const full = { id: 'ext:codex:thread', title: 'Imported thread', cwd: '/work/tree', updatedAt: 1, source: 'codex' as const,
@@ -102,7 +103,7 @@ test('renders metadata, switches views locally, and handles back without opening
 
 test('uses full-scope counts, sends the filter across the overview, and returns to the same filter', async () => {
   const rows = panelRows().slice(0, 2)
-  rows[0] = { ...rows[0], ...full, updatedAt: rows[0].updatedAt }
+  rows[0] = { ...rows[0], ...full, source: undefined, updatedAt: rows[0].updatedAt }
   const calls = stubPanelRoutes({
     rows,
     summary: body => ({
@@ -120,11 +121,18 @@ test('uses full-scope counts, sends the filter across the overview, and returns 
     ? Promise.resolve(Response.json({ ok: true, value: {
       sources: [{ source: 'claude', enabled: true }, { source: 'antigravity', enabled: false }, { enabled: true }, null],
     } }))
-    : baseFetch(route, init))
+    : String(route).endsWith('/analysis')
+      ? Promise.resolve(Response.json({ ok: true, value: {
+        version: 1, sessionId: full.id, revision: 'external-audit', parts: {
+          cot: { cotFidelity: 'summary', findings: [] },
+        },
+      } }))
+      : baseFetch(route, init))
   const open = vi.fn()
-  const ctx = makeCtx()
+  const create = vi.fn().mockResolvedValue('audit')
+  const ctx = makeCtx({ create })
   ctx.setService('uiWorkspace', { openSession: open })
-  const { m } = await openPanel(ctx)
+  const { m } = await openPanel(ctx, {}, settingsWith({ agentTools: 'on' }))
   const buttons = () => queryAll(m.container, '.lc-ext-filters button')
   await until(() => buttons().length === 5, 'source list did not land')
   expect(buttons().map(text)).toEqual(['All2', 'DSH1', 'Claude0', 'Codex1', 'Paseo1'])
@@ -141,6 +149,13 @@ test('uses full-scope counts, sends the filter across the overview, and returns 
   await until(() => cards().length === 1, 'filtered card did not land')
   expect(buttons().map(text)).toEqual(['All2', 'DSH1', 'Claude0', 'Codex1', 'Paseo1'])
   expect(text(cards()[0])).toContain('Summary CoT')
+  await click(query(m.container, '.lc-ov-pagehead .lc-agent-trigger'))
+  const stored = () => JSON.parse(localStorage.getItem('dsh.conversation.audit') ?? '{}').draft as string
+  expect(stored()).toContain('Source Codex')
+  expect(stored()).toContain('Query fix')
+  expect(stored()).toContain('Sessions 1')
+  expect(stored()).toContain(`sessionId ${full.id} · Title ${full.title} · Source codex`)
+  open.mockClear()
   const scroll = query(m.container, '.lc-ov-pagescroll')
   await act(async () => {
     scroll.scrollTop = 125
@@ -149,6 +164,13 @@ test('uses full-scope counts, sends the filter across the overview, and returns 
   await click(cards()[0])
   expect(queryAll(m.container, '.lc-ov-grid')).toHaveLength(0)
   expect(open).not.toHaveBeenCalled()
+  await click(query(m.container, '.lc-ext-tabs button:last-child'))
+  await until(() => m.container.querySelector('.lc-an-health') !== null, 'external analysis snapshot did not land')
+  await click(query(m.container, '.lc-an-subnav .lc-agent-trigger'))
+  expect(create).toHaveBeenLastCalledWith({ cwd: full.cwd })
+  expect(open).toHaveBeenCalledExactlyOnceWith('audit')
+  expect(stored()).toContain(`sessionId ${full.id}`)
+  expect(stored()).toContain(`Title ${full.title} · Source codex`)
   await click(query(m.container, '.lc-ext-back'))
   expect(query(m.container, '.lc-ov-pagescroll').scrollTop).toBe(125)
   expect(text(query(m.container, '.lc-ext-filters [aria-pressed=true]'))).toBe('Codex1')
@@ -157,6 +179,7 @@ test('uses full-scope counts, sends the filter across the overview, and returns 
   await until(() => cards().length === 2, 'clearing the filter did not restore the grid')
   expect(scopeOf(overviewBodies(calls, 'page').at(-1)!)).not.toHaveProperty('source')
   await m.unmount()
+  localStorage.removeItem('dsh.conversation.audit')
   ctx.dispose()
 })
 
@@ -196,8 +219,13 @@ test('uses host totals across the overview and refreshes the open inspector with
     : String(route).endsWith('/external/prepare')
       ? Promise.resolve(Response.json({ ok: true, value: { status: 'metadata-only' } }))
       : baseFetch(route, init))
-  const ctx = makeCtx()
-  const { m } = await openPanel(ctx)
+  const ctx = makeCtx({ create: vi.fn().mockResolvedValue('host-audit') })
+  ctx.setService('uiWorkspace', { openSession: vi.fn() })
+  const { m } = await openPanel(ctx, {}, settingsWith({ agentTools: 'on' }))
+  const audit = async (): Promise<string> => {
+    await click(query(m.container, '.lc-ov-pagehead .lc-agent-trigger'))
+    return JSON.parse(localStorage.getItem('dsh.conversation.host-audit') ?? '{}').draft as string
+  }
   const hosts = () => queryAll<HTMLButtonElement>(m.container, '.lc-ext-hosts button')
   const cards = () => queryAll(m.container, '.lc-ov-session')
   await until(() => hosts().length === 5, 'remote hosts did not land')
@@ -208,6 +236,7 @@ test('uses host totals across the overview and refreshes the open inspector with
   expect(scopeOf(overviewBodies(calls, 'summary')[0])).not.toHaveProperty('host')
   await click(hosts()[1])
   await until(() => scopeOf(overviewBodies(calls, 'page').at(-1)!).host === 'local', 'local scope did not land')
+  expect(await audit()).toContain('Source All · local')
   await click(hosts()[2])
   await click(query(m.container, '.lc-ext-filters button[aria-label="Codex 1"]'))
   await until(() => cards().length === 1 && text(cards()[0]).includes('remote-1')
@@ -216,6 +245,7 @@ test('uses host totals across the overview and refreshes the open inspector with
       return scope.host === 'remote-1' && scope.source === 'codex'
     }), 'host and source did not reach all overview parts')
   expect(text(query(cards()[0], '.lc-ext-host'))).toBe('remote-1')
+  expect(await audit()).toContain('Source Codex · GPU runner')
   const scroll = query(m.container, '.lc-ov-pagescroll')
   await act(async () => {
     scroll.scrollTop = 161
@@ -256,6 +286,7 @@ test('uses host totals across the overview and refreshes the open inspector with
   await click(hosts()[0])
   await until(() => !Object.hasOwn(scopeOf(overviewBodies(calls, 'page').at(-1)!), 'host'), 'clearing the host did not remove the scope')
   await m.unmount()
+  localStorage.removeItem('dsh.conversation.host-audit')
   ctx.dispose()
 })
 
