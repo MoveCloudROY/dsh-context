@@ -66,6 +66,7 @@ export const Config = z.object({
   balanceSource: volatileField(z.union(['account', 'api']).default('account').loose()),
   promptPrefix: volatileField(z.string().default('').loose()),
   promptSuffix: volatileField(z.string().default('').loose()),
+  agentTools: volatileField(z.union(['on', 'off']).default('off').loose()),
   externalSources: volatileField(z.union(['on', 'off']).default('on').loose()),
   externalClaudeDir: volatileField(z.string().default('').loose()),
   externalCodexDir: volatileField(z.string().default('').loose()),

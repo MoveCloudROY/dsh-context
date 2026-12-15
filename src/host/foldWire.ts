@@ -127,7 +127,7 @@ function skillNamesCountOf(state: TimelineState): number {
   return skills.size
 }
 
-function retainedCountsOf(state: TimelineState): NonNullable<Snapshot['counts']> {
+function retainedCountsOf(state: TimelineState): Required<NonNullable<Snapshot['counts']>> {
   const turns = new Set<number>()
   for (const r of state.requests) turns.add(r.turn ?? 0)
   let injects = 0
@@ -152,7 +152,7 @@ function retainedCountsOf(state: TimelineState): NonNullable<Snapshot['counts']>
   }
 }
 
-function countsOf(state: TimelineState): NonNullable<Snapshot['counts']> {
+export function countsOf(state: TimelineState): Required<NonNullable<Snapshot['counts']>> {
   const totals = state.totals
   return totals !== undefined
     ? {

@@ -18,6 +18,7 @@ import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBo
 import { isExternalSessionId, parseExternalSessionId, scopeExternalSessionId } from '../shared/external'
 import { makeFoldCache, type FoldCache } from './foldCache'
 import { asRecord } from './record'
+import { numOf } from './overviewDecode'
 import { serviceIdentityOf } from './serviceIdentity'
 
 export const FLEET_ROUTE = '/api/dsh-context/fleet'
@@ -456,6 +457,29 @@ export function fleetDetailOfEvents(
   const fold = new FleetFold(capsOf(mode), hostId)
   fold.apply(events, inheritedEventCount)
   return fold.serve()
+}
+
+export function fleetBranchOfEvents(
+  events: readonly unknown[], childId: string, inheritedEventCount: number, hostId?: string,
+): { delegation: FleetDelegation; settled?: FleetMessage } | null {
+  const detail = fleetDetailOfEvents(events, 'preview', inheritedEventCount, hostId)
+  const delegation = detail.delegations?.find(item => item.to === childId)
+  if (delegation === undefined) return null
+  for (let index = events.length - 1; index >= inheritedEventCount; index--) {
+    const event = asRecord(events[index])
+    if (event?.type !== 'user/message') continue
+    const data = asRecord(event.data)
+    if (data === null) continue
+    const source = asRecord(data.source)
+    const rawSender = source?.senderSessionId
+    const sender = typeof rawSender === 'string'
+      ? (hostId !== undefined && isExternalSessionId(rawSender) ? scopeExternalSessionId(rawSender, hostId) : rawSender)
+      : undefined
+    if (source?.kind !== 'subagent-settled' || sender !== childId) continue
+    const settled = messageOf(numOf(event.seq), numOf(event.time), data, MESSAGE_TEXT_MAX)
+    if (settled !== null) return { delegation, settled }
+  }
+  return { delegation }
 }
 
 interface FoldEntry {

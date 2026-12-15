@@ -875,6 +875,7 @@ describe('Config validator (cordis Standard Schema face)', () => {
       balanceSource: 'account',
       promptPrefix: '',
       promptSuffix: '',
+      agentTools: 'off',
       externalSources: 'on',
       externalClaudeDir: '',
       externalCodexDir: '',

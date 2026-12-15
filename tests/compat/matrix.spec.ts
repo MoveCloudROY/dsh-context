@@ -339,6 +339,28 @@ describe.skipIf(reasons.length > 0)('compat matrix — real dsh sources per base
       assert.equal(loaderVolatile, true, 'the loader volatile-only commit')
     })
 
+    test('host: the optional agent tool and runtime skill registration seams', async () => {
+      const [tools, skills, volatileUpdate] = await Promise.all([
+        staging.dshHasString(baseline.tag, '  register(.*ToolDefinition', 'packages/core/tools/src/index.ts'),
+        staging.dshHasString(baseline.tag, '  register(skill: SkillRegistration)', 'packages/skill/skill/src/index.ts'),
+        staging.dshHasString(baseline.tag, "emit(self, 'loader/volatile-update', paths)", 'vendor/loader/src/config/entry.ts'),
+      ])
+      assert.equal(tools, true)
+      assert.equal(skills, true)
+      assert.equal(volatileUpdate, true)
+    })
+
+    test('client: the optional agent handoff seams', async () => {
+      const [workspacesList, sessionsCreate, sessionsBinding] = await Promise.all([
+        staging.dshHasString(baseline.tag, 'readonly list: WorkspaceSource', 'packages/api/workspace-controller/src/client/service.ts'),
+        staging.dshHasString(baseline.tag, 'create(opts?:', 'packages/api/session-controller/src/client/contract/sessions.ts'),
+        staging.dshHasString(baseline.tag, 'binding(id: SessionId)', 'packages/api/session-controller/src/client/contract/sessions.ts'),
+      ])
+      assert.equal(workspacesList, true)
+      assert.equal(sessionsCreate, true)
+      assert.equal(sessionsBinding, true)
+    })
+
     test('client: platform module table answers every bundle require', async () => {
       const table = await staging.platformModulesOf(baseline)
       const unanswerable = staging.bundleRequires().filter(spec => !table.includes(spec))

@@ -69,4 +69,7 @@ export const FIRST_PARTY_SOURCES: Readonly<Record<string, string>> = Object.free
   get_goal: '@deepseek-ai/dsh-tool-goal',
   update_goal: '@deepseek-ai/dsh-tool-goal',
   lsp: '@deepseek-ai/dsh-tool-lsp',
+  context_list_sessions: 'dsh-context',
+  context_diagnose_session: 'dsh-context',
+  context_inspect_evidence: 'dsh-context',
 })

@@ -199,6 +199,7 @@ export interface PluginSettings {
   balanceSource: BalanceSource
   promptPrefix: string
   promptSuffix: string
+  agentTools?: 'on' | 'off'
   externalSources?: 'on' | 'off'
   externalClaudeDir?: string
   externalCodexDir?: string

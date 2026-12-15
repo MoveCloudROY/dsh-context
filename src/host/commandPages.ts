@@ -51,7 +51,7 @@ function reusable(
   return live || (entry.revision === revision && entry.persistence === persistence)
 }
 
-function pageOf(state: TimelineState, beforeSeq: number | undefined, limit: number): CommandPage {
+export function commandPageOf(state: TimelineState, beforeSeq: number | undefined, limit: number): CommandPage {
   const older: CommandStateRecord[] = []
   for (const rec of state.commands) if (beforeSeq === undefined || rec.seq < beforeSeq) older.push(rec)
   older.sort((a, b) => a.seq - b.seq)
@@ -92,7 +92,7 @@ async function readPage(
   if (keyed) {
     cache.set(sessionId, { live, persistence, ...(revision !== undefined ? { revision } : {}), cursor: cut, state })
   }
-  return pageOf(state, beforeSeq, limit)
+  return commandPageOf(state, beforeSeq, limit)
 }
 
 export function watchCommandPageChannel(

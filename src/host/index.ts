@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { createContextActivityDefinition } from './activity'
+import { watchAgentIntegration } from './agent'
 import { watchAnalysisChannel } from './analysis/route'
 import { createCatalogService } from './catalog'
 import { watchVersionChannel } from './versionRoute'
@@ -145,14 +146,11 @@ export function apply(ctx: Context, config: Config): void {
     ctx.sessionProjections.register(createFallbackActivityDefinition() as never)
     return
   }
-  watchAnalysisChannel(ctx, {
-    coldReads,
-    observe,
-    prepare: async (sessionId) => {
-      await prepareRemote(sessionId)
-      return external.topology([sessionId])
-    },
-  })
+  const prepare = async (sessionId: string) => {
+    await prepareRemote(sessionId)
+    return external.topology([sessionId])
+  }
+  watchAnalysisChannel(ctx, { coldReads, observe, prepare })
   const attribution = createToolAttribution(ctx, harnessVersion)
   watchStepIdentity(ctx)
   const gate = createDetailGate(ctx)
@@ -182,6 +180,18 @@ export function apply(ctx: Context, config: Config): void {
   })
   watchSnapshotRoute(ctx, backfill, cache, pricing)
   overview = watchOverviewRoute(ctx, pricing, backfill, { cache, external })
+  watchAgentIntegration(ctx, config, {
+    ctx,
+    coldReads,
+    observe,
+    prepare,
+    shadow,
+    coldStates,
+    gate,
+    resolve: ownerOf,
+    pricing,
+    queryRows: overview.listCandidates,
+  })
   watchPromptInjection(ctx, config)
 }
 

@@ -14,6 +14,7 @@ import type {
   OverviewTallyField,
   OverviewValue,
 } from '../shared/types'
+import type { ListSessionsDeps, SessionListCandidate } from './agent/listSessionsTool'
 import type { ExternalCorpus, ExternalOverview } from './external/corpus'
 import type { BackfillHandle } from './backfill'
 import { optionalNumOf } from './overviewDecode'
@@ -257,6 +258,31 @@ export interface OverviewRouteOptions {
 export interface OverviewHandle {
   (): Promise<void>
   warm(): Promise<void>
+  listCandidates: ListSessionsDeps['queryRows']
+}
+
+function candidateOf(row: HostRow, cost: CostSource): SessionListCandidate {
+  const { session, totals, archived } = row
+  const timeline = row.sourceScoped === true ? row.family[0].timeline : session.timeline
+  const usd = cost.usd(totals.usage)
+  return {
+    sessionId: session.id,
+    source: session.source ?? 'dsh',
+    updatedAt: row.sourceUpdatedAt ?? session.updatedAt,
+    steps: timeline?.steps ?? 0,
+    turns: totals.turns,
+    totalTokens: totals.tokens,
+    hasFleet: row.family.length > 1,
+    archived,
+    ...(session.title === '' ? {} : { title: session.title }),
+    ...(session.hostId === undefined ? {} : { hostId: session.hostId }),
+    ...(session.hostLabel === undefined ? {} : { hostLabel: session.hostLabel }),
+    ...(session.cwd === undefined ? {} : { cwd: session.cwd }),
+    ...(timeline === null ? {} : { currentTokens: timeline.total }),
+    ...(timeline?.contextWindow === undefined ? {} : { contextWindow: timeline.contextWindow }),
+    ...(usd === null ? {} : { costUsd: usd }),
+    ...(timeline?.timing === undefined ? {} : { activeMs: Math.max(0, timeline.timing.wallMs - (timeline.timing.idleMs ?? 0)) }),
+  }
 }
 
 export function watchOverviewRoute(
@@ -287,6 +313,7 @@ export function watchOverviewRoute(
   let disposePromise: Promise<void> | null = null
   let cache: OverviewCache | null = options.cache ?? null
   let warmHandler: (() => Promise<void>) | null = null
+  let listHandler: OverviewHandle['listCandidates'] | null = null
   const cacheOf = (): OverviewCache => {
     cache ??= createOverviewCache(options.cachePath === undefined ? {} : { path: options.cachePath })
     return cache
@@ -326,6 +353,7 @@ export function watchOverviewRoute(
     if (disposePromise !== null) return disposePromise
     disposed = true
     warmHandler = null
+    listHandler = null
     clearIdle()
     disposePromise = (async () => {
       if (cache !== null) await cache.dispose()
@@ -338,301 +366,326 @@ export function watchOverviewRoute(
     return run
   }
   ctx.effect(() => dispose)
-  mountPostRoute({
-    ctx,
-    deps: ['connection', 'sessionQuery', 'sessions', 'sessionProjectionCache', 'sessionProjections'],
-    path: OVERVIEW_ROUTE,
-    label: 'dsh-context: overview route',
-    handler: (c) => {
-      const query = c.get('sessionQuery') as SessionQueryFace
-      const cacheFace = c.get('sessionProjectionCache') as CachedSnapshotFace
-      const projections = c.get('sessionProjections') as SnapshotProjectionsFace
-      const sessions = c.get('sessions') as { get?(id: string): unknown }
-      const listSessions = query.listSessions.bind(query)
-      const getSession = typeof sessions.get === 'function' ? sessions.get.bind(sessions) : undefined
-      const statOf = (): ((id: string) => Promise<unknown>) | undefined => {
-        const persistence = asRecord(c.get('sessionPersistence'))
-        if (persistence === null || typeof persistence.stat !== 'function') return undefined
-        return (persistence.stat as (id: string) => Promise<unknown>).bind(persistence)
+  ctx.inject(['sessionQuery', 'sessions', 'sessionProjectionCache', 'sessionProjections'], (c) => {
+    const query = c.get('sessionQuery') as SessionQueryFace
+    const cacheFace = c.get('sessionProjectionCache') as CachedSnapshotFace
+    const projections = c.get('sessionProjections') as SnapshotProjectionsFace
+    const sessions = c.get('sessions') as { get?(id: string): unknown }
+    const listSessions = query.listSessions.bind(query)
+    const getSession = typeof sessions.get === 'function' ? sessions.get.bind(sessions) : undefined
+    const statOf = (): ((id: string) => Promise<unknown>) | undefined => {
+      const persistence = asRecord(c.get('sessionPersistence'))
+      if (persistence === null || typeof persistence.stat !== 'function') return undefined
+      return (persistence.stat as (id: string) => Promise<unknown>).bind(persistence)
+    }
+    const awaitScan = (): Promise<ScanResult> => scanWindow.read(async () => {
+      const listed: unknown = await listSessions()
+      const entries = scanEntriesOf(listed, getSession)
+      const coldIds = new Set<string>()
+      for (const entry of entries) {
+        if (!entry.live) coldIds.add(entry.id)
       }
-      const awaitScan = (): Promise<ScanResult> => scanWindow.read(async () => {
-        const listed: unknown = await listSessions()
-        const entries = scanEntriesOf(listed, getSession)
-        const coldIds = new Set<string>()
-        for (const entry of entries) {
-          if (!entry.live) coldIds.add(entry.id)
-        }
-        return { entries, coldIds, identitiesSynced: false }
-      }, () => backfill.version())
+      return { entries, coldIds, identitiesSynced: false }
+    }, () => backfill.version())
 
-      const syncIdentities = async (
-        coldIds: ReadonlySet<string>,
-        refresh: boolean,
-        persistentStat: (id: string) => Promise<unknown>,
-      ): Promise<Set<string>> => {
-        const dirty = new Set<string>()
-        if (!identitiesReady) {
-          const loaded = await cacheOf().load(coldIds)
-          identities = loaded.identities
-          identitiesReady = true
-          warm = loaded.sessions
-          for (const id of loaded.rebuild) dirty.add(id)
-        } else if (refresh) {
-          const refreshed = await cacheOf().refresh(coldIds, identities)
-          const next = new Map<string, DurableIdentity | null>()
-          for (const id of coldIds) {
-            const known = refreshed.identities.get(id)
-            if (known !== undefined) next.set(id, known)
-            else if (identities.has(id)) next.set(id, identities.get(id) ?? null)
-          }
-          identities = next
-          for (const id of refreshed.changed) dirty.add(id)
-        }
-        const missing: string[] = []
+    const syncIdentities = async (
+      coldIds: ReadonlySet<string>,
+      refresh: boolean,
+      persistentStat: (id: string) => Promise<unknown>,
+    ): Promise<Set<string>> => {
+      const dirty = new Set<string>()
+      if (!identitiesReady) {
+        const loaded = await cacheOf().load(coldIds)
+        identities = loaded.identities
+        identitiesReady = true
+        warm = loaded.sessions
+        for (const id of loaded.rebuild) dirty.add(id)
+      } else if (refresh) {
+        const refreshed = await cacheOf().refresh(coldIds, identities)
+        const next = new Map<string, DurableIdentity | null>()
         for (const id of coldIds) {
-          if (!identities.has(id)) missing.push(id)
+          const known = refreshed.identities.get(id)
+          if (known !== undefined) next.set(id, known)
+          else if (identities.has(id)) next.set(id, identities.get(id) ?? null)
         }
-        if (missing.length > 0) {
-          if (missing.length <= INLINE_CAPTURE_MAX) {
-            const captured = await cacheOf().capture(missing, { stat: persistentStat })
-            for (const id of missing) {
-              identities.set(id, captured.get(id) ?? null)
-              dirty.add(id)
-            }
-          } else {
-            for (const id of missing) {
-              identities.set(id, null)
-              dirty.add(id)
-            }
-            captureInBackground(missing, coldIds, persistentStat)
+        identities = next
+        for (const id of refreshed.changed) dirty.add(id)
+      }
+      const missing: string[] = []
+      for (const id of coldIds) {
+        if (!identities.has(id)) missing.push(id)
+      }
+      if (missing.length > 0) {
+        if (missing.length <= INLINE_CAPTURE_MAX) {
+          const captured = await cacheOf().capture(missing, { stat: persistentStat })
+          for (const id of missing) {
+            identities.set(id, captured.get(id) ?? null)
+            dirty.add(id)
           }
-        }
-        return dirty
-      }
-
-      const loadColdSessions = async (coldIds: ReadonlySet<string>): Promise<Map<string, HostSession>> => {
-        if (warm !== null) {
-          const pending = warm
-          warm = null
-          return pending
-        }
-        if (!identitiesReady) return new Map()
-        const loaded = await cacheOf().load(coldIds, identities)
-        return loaded.sessions
-      }
-
-      const saveCache = async (
-        coldIds: ReadonlySet<string>,
-        prune = true,
-        changedIds: ReadonlySet<string> = coldIds,
-      ): Promise<boolean> => {
-        const records: CachedSession[] = []
-        for (const id of changedIds) {
-          const session = feed.sessions.get(id)
-          if (session === undefined) continue
-          records.push({ session, identity: identities.get(id) ?? null })
-        }
-        if (records.length === 0 && !prune) return true
-        return await cacheOf().save(records, prune ? coldIds : undefined)
-      }
-
-      let captureInflight = false
-      const captureInBackground = (
-        ids: readonly string[],
-        coldIds: ReadonlySet<string>,
-        persistentStat: (id: string) => Promise<unknown>,
-      ): void => {
-        /* v8 ignore next 1 */
-        if (captureInflight) return
-        captureInflight = true
-        const runCapture = (): void => {
-          void (async () => {
-            try {
-              const captured = await cacheOf().capture(ids, { stat: persistentStat })
-              for (const id of ids) identities.set(id, captured.get(id) ?? null)
-              if (!await saveCache(coldIds, false)) backfill.request()
-            } catch {
-            } finally {
-              captureInflight = false
-            }
-          })()
-        }
-        const startedAt = Date.now()
-        const waitForBackfill = (): void => {
-          const coverage = backfill.coverage()
-          if (disposed) return
-          if (coverage.running || !coverage.complete) {
-            /* v8 ignore next 1 */
-            if (Date.now() - startedAt < CAPTURE_MAX_WAIT_MS) {
-              const timer = setTimeout(waitForBackfill, capturePollMs)
-              ;(timer as { unref?: () => void }).unref?.()
-              return
-            }
-          }
-          runCapture()
-        }
-        setTimeout(waitForBackfill, captureDelayMs)
-      }
-
-      const materialize = async (parsed: ParsedRequest, scanned: ScanResult): Promise<OverviewValue> => {
-        const external = await options.external?.read()
-        if (external === undefined && (parsed.scope.source !== undefined || parsed.scope.host !== undefined)) {
-          const { source: _source, host: _host, ...scope } = parsed.scope
-          parsed = { ...parsed, scope }
-        }
-        const externalKey = external === undefined ? [] : [external.revision]
-        const entries = scanned.entries
-        const coldIds = scanned.coldIds
-        const workspace = workspaceOf(c, external !== undefined)
-        const persistentStat = statOf()
-        const identityMode = persistentStat !== undefined
-        const journalMode = identityMode && typeof backfill.foldedSince === 'function'
-        const dirty = identityMode
-          ? await syncIdentities(coldIds, !scanned.identitiesSynced, persistentStat)
-          : new Set<string>()
-        if (identityMode) scanned.identitiesSynced = true
-        const workerFolded: string[] = []
-        if (journalMode) {
-          const folded = backfill.foldedSince(foldMarker)
-          foldMarker = folded.version
-          if (folded.ids === null) {
-            for (const id of coldIds) dirty.add(id)
-            workerFolded.push(...coldIds)
-          } else {
-            for (const id of folded.ids) {
-              if (coldIds.has(id)) dirty.add(id)
-            }
-          }
-          if (folded.workerIds !== null) workerFolded.push(...folded.workerIds)
-        }
-        if (dirty.size > 0) foldEpoch++
-        const backfillVersion = backfill.version()
-        const corpusRevision = signaturesOf(entries, entry => (identityMode
-          ? `C${identityKey(identities.get(entry.id))}`
-          : `C${backfillVersion}`))
-        const coverage = coverageOf(backfill.coverage(), external)
-        const issueKey = [...(coverage.failedSessions ?? []), ...(coverage.unreadableSessions ?? [])]
-          .map(entry => `${entry.id}\u0000${entry.reason}`).join('\u0001')
-        const coverageKey = `${coverage.complete ? 'c' : 'i'}:${coverage.running ? 'r' : 's'}:${coverage.remaining}:${coverage.failed}:${coverage.unsupported}:${coverage.unreadable}:${coverage.total}:${coverage.covered}:${issueKey}`
-        const pricingKey = cost.ready() ? `ready${cost.version?.() ?? 0}` : 'cold'
-        const revision = revisionOf([corpusRevision, workspace.signature, coverageKey, pricingKey, `f${foldEpoch}`, ...externalKey])
-        const expectedRowsRevision = journalMode
-          ? revisionOf([corpusRevision, workspace.signature, `f${foldEpoch}`, ...externalKey])
-          : revisionOf([corpusRevision, workspace.signature, coverageKey, `f${foldEpoch}`, ...externalKey])
-        if (feed.revision !== revision) feed.served.clear()
-        const now = Math.floor(Date.now() / 60_000) * 60_000
-        const filters = filtersOf(parsed, now)
-        const timeKey = dayKeyOf(filters.window.start) ?? ''
-        const requestKey = requestKeyOf(parsed, timeKey)
-        if (dirty.size === 0 && feed.rowsRevision === expectedRowsRevision && parsed.revision !== undefined
-          && parsed.revision === revision && servedOf(feed, requestKey)) {
-          return { revision, unchanged: true }
-        }
-        let rows: HostRow[]
-        if (feed.rows !== null && feed.rowsRevision === expectedRowsRevision && sessionsReady && dirty.size === 0) {
-          rows = feed.rows
         } else {
-          const coldFeedLoad = !sessionsReady
-          if (!sessionsReady) {
-            const cachedSessions = await loadColdSessions(coldIds)
-            for (const [id, session] of cachedSessions) feed.sessions.set(id, session)
-            sessionsReady = true
+          for (const id of missing) {
+            identities.set(id, null)
+            dirty.add(id)
           }
-          for (const id of dirty) feed.sessions.delete(id)
-          const missing = workerFolded.filter(id => coldIds.has(id) && !feed.sessions.has(id))
-          if (missing.length > 0) {
-            const reloaded = await loadColdSessions(new Set(missing))
-            for (const [id, session] of reloaded) feed.sessions.set(id, session)
-          }
-          for (const entry of entries) {
-            if (entry.live) continue
-            const session = feed.sessions.get(entry.id)
-            if (session !== undefined) session.signature = entry.signature
-          }
-          const buildOptions = options.yieldEvery === undefined && options.yieldTo === undefined
-            ? {}
-            : {
-              ...(options.yieldEvery === undefined ? {} : { yieldEvery: options.yieldEvery }),
-              ...(options.yieldTo === undefined ? {} : { yieldTo: options.yieldTo }),
-            }
-          const previousSessions = feed.sessions
-          const build = options.buildRows ?? buildRows
-          const built = await build(feed.sessions, { entries }, workspace, cacheFace, projections, c, {
-            ...buildOptions,
-            ...(external === undefined ? {} : { external }),
-          })
-          feed.sessions = built.reusableSessions
-          rows = built.rows
-          feed.rows = rows
-          feed.rowsRevision = built.incomplete > 0 ? '' : expectedRowsRevision
-          if (identityMode) {
-            const fullSave = coldFeedLoad || [...previousSessions.keys()].some(id => !built.reusableSessions.has(id))
-            if ((fullSave || dirty.size > 0 || built.rebuilt > 0)
-              && !await saveCache(coldIds, fullSave, fullSave ? coldIds : new Set([...dirty, ...built.rebuiltIds]))) {
-              backfill.request()
-            }
-          }
+          captureInBackground(missing, coldIds, persistentStat)
         }
-        const sourceRows = rowsOfSource(rowsOfHost(rows, filters.host), filters.source)
-        const value = valueOf(parsed, revision, cost, {
-          allRows: rows,
-          sourceRows,
-          rows: sourceRows.filter(row => matches(row, filters)),
-          scoped: sourceRows.filter(row => matches(row, { ...filters, group: null, pick: null })),
-          workspace,
-          coverage: coverageOf(backfill.coverage(), external),
-          filters,
-          external: external !== undefined,
-          ...(external?.hostLabels === undefined ? {} : { hostLabels: external.hostLabels }),
-        })
-        feed.revision = revision
-        rememberServed(feed, requestKey, servedKeysMax)
-        return value
       }
+      return dirty
+    }
 
-      const warmingRequest: ParsedRequest = {
-        part: 'summary', scope: { range: '30d' }, sort: 'recent', page: 0, tally: 'skills', pick: null,
+    const loadColdSessions = async (coldIds: ReadonlySet<string>): Promise<Map<string, HostSession>> => {
+      if (warm !== null) {
+        const pending = warm
+        warm = null
+        return pending
       }
-      let warmTail: Promise<void> | null = null
-      let warmAgain = false
-      const warmingAgain = (): boolean => warmAgain && !disposed
-      warmHandler = () => {
-        if (warmTail !== null) {
-          warmAgain = true
-          return warmTail
+      if (!identitiesReady) return new Map()
+      const loaded = await cacheOf().load(coldIds, identities)
+      return loaded.sessions
+    }
+
+    const saveCache = async (
+      coldIds: ReadonlySet<string>,
+      prune = true,
+      changedIds: ReadonlySet<string> = coldIds,
+    ): Promise<boolean> => {
+      const records: CachedSession[] = []
+      for (const id of changedIds) {
+        const session = feed.sessions.get(id)
+        if (session === undefined) continue
+        records.push({ session, identity: identities.get(id) ?? null })
+      }
+      if (records.length === 0 && !prune) return true
+      return await cacheOf().save(records, prune ? coldIds : undefined)
+    }
+
+    let captureInflight = false
+    const captureInBackground = (
+      ids: readonly string[],
+      coldIds: ReadonlySet<string>,
+      persistentStat: (id: string) => Promise<unknown>,
+    ): void => {
+      /* v8 ignore next 1 */
+      if (captureInflight) return
+      captureInflight = true
+      const runCapture = (): void => {
+        void (async () => {
+          try {
+            const captured = await cacheOf().capture(ids, { stat: persistentStat })
+            for (const id of ids) identities.set(id, captured.get(id) ?? null)
+            if (!await saveCache(coldIds, false)) backfill.request()
+          } catch {
+          } finally {
+            captureInflight = false
+          }
+        })()
+      }
+      const startedAt = Date.now()
+      const waitForBackfill = (): void => {
+        const coverage = backfill.coverage()
+        if (disposed) return
+        if (coverage.running || !coverage.complete) {
+          /* v8 ignore next 1 */
+          if (Date.now() - startedAt < CAPTURE_MAX_WAIT_MS) {
+            const timer = setTimeout(waitForBackfill, capturePollMs)
+            ;(timer as { unref?: () => void }).unref?.()
+            return
+          }
         }
-        warmTail = (async () => {
-          do {
-            warmAgain = false
-            await runMaterialize(async () => {
-              const scanned = await awaitScan()
-              if (disposed) return
-              await withMaterializeLock(() => materialize(warmingRequest, scanned))
-            })
-          } while (warmingAgain())
-        })().catch(() => {}).finally(() => { warmTail = null })
+        runCapture()
+      }
+      setTimeout(waitForBackfill, captureDelayMs)
+    }
+
+    async function materialize(parsed: ParsedRequest, scanned: ScanResult): Promise<OverviewValue>
+    async function materialize(parsed: null, scanned: ScanResult): Promise<HostRow[] | null>
+    async function materialize(parsed: ParsedRequest | null, scanned: ScanResult): Promise<OverviewValue | HostRow[] | null> {
+      const external = await options.external?.read()
+      if (parsed !== null && external === undefined && (parsed.scope.source !== undefined || parsed.scope.host !== undefined)) {
+        const { source: _source, host: _host, ...scope } = parsed.scope
+        parsed = { ...parsed, scope }
+      }
+      const externalKey = external === undefined ? [] : [external.revision]
+      const entries = scanned.entries
+      const coldIds = scanned.coldIds
+      const workspace = workspaceOf(c, external !== undefined)
+      const persistentStat = statOf()
+      const identityMode = persistentStat !== undefined
+      const journalMode = identityMode && typeof backfill.foldedSince === 'function'
+      const dirty = identityMode
+        ? await syncIdentities(coldIds, !scanned.identitiesSynced, persistentStat)
+        : new Set<string>()
+      if (identityMode) scanned.identitiesSynced = true
+      const workerFolded: string[] = []
+      if (journalMode) {
+        const folded = backfill.foldedSince(foldMarker)
+        foldMarker = folded.version
+        if (folded.ids === null) {
+          for (const id of coldIds) dirty.add(id)
+          workerFolded.push(...coldIds)
+        } else {
+          for (const id of folded.ids) {
+            if (coldIds.has(id)) dirty.add(id)
+          }
+        }
+        if (folded.workerIds !== null) workerFolded.push(...folded.workerIds)
+      }
+      if (dirty.size > 0) foldEpoch++
+      const backfillVersion = backfill.version()
+      const corpusRevision = signaturesOf(entries, entry => (identityMode
+        ? `C${identityKey(identities.get(entry.id))}`
+        : `C${backfillVersion}`))
+      const coverage = coverageOf(backfill.coverage(), external)
+      const issueKey = [...(coverage.failedSessions ?? []), ...(coverage.unreadableSessions ?? [])]
+        .map(entry => `${entry.id}\u0000${entry.reason}`).join('\u0001')
+      const coverageKey = `${coverage.complete ? 'c' : 'i'}:${coverage.running ? 'r' : 's'}:${coverage.remaining}:${coverage.failed}:${coverage.unsupported}:${coverage.unreadable}:${coverage.total}:${coverage.covered}:${issueKey}`
+      const pricingKey = cost.ready() ? `ready${cost.version?.() ?? 0}` : 'cold'
+      const revision = revisionOf([corpusRevision, workspace.signature, coverageKey, pricingKey, `f${foldEpoch}`, ...externalKey])
+      const expectedRowsRevision = journalMode
+        ? revisionOf([corpusRevision, workspace.signature, `f${foldEpoch}`, ...externalKey])
+        : revisionOf([corpusRevision, workspace.signature, coverageKey, `f${foldEpoch}`, ...externalKey])
+      if (feed.revision !== revision) feed.served.clear()
+      const now = Math.floor(Date.now() / 60_000) * 60_000
+      const filters = parsed === null ? null : filtersOf(parsed, now)
+      const requestKey = parsed === null || filters === null ? '' : requestKeyOf(parsed, dayKeyOf(filters.window.start) ?? '')
+      if (dirty.size === 0 && feed.rowsRevision === expectedRowsRevision && parsed?.revision !== undefined
+        && parsed.revision === revision && servedOf(feed, requestKey)) {
+        return { revision, unchanged: true }
+      }
+      let rows: HostRow[]
+      if (feed.rows !== null && feed.rowsRevision === expectedRowsRevision && sessionsReady && dirty.size === 0) {
+        rows = feed.rows
+      } else {
+        const coldFeedLoad = !sessionsReady
+        if (!sessionsReady) {
+          const cachedSessions = await loadColdSessions(coldIds)
+          for (const [id, session] of cachedSessions) feed.sessions.set(id, session)
+          sessionsReady = true
+        }
+        for (const id of dirty) feed.sessions.delete(id)
+        const missing = workerFolded.filter(id => coldIds.has(id) && !feed.sessions.has(id))
+        if (missing.length > 0) {
+          const reloaded = await loadColdSessions(new Set(missing))
+          for (const [id, session] of reloaded) feed.sessions.set(id, session)
+        }
+        for (const entry of entries) {
+          if (entry.live) continue
+          const session = feed.sessions.get(entry.id)
+          if (session !== undefined) session.signature = entry.signature
+        }
+        const buildOptions = options.yieldEvery === undefined && options.yieldTo === undefined
+          ? {}
+          : {
+            ...(options.yieldEvery === undefined ? {} : { yieldEvery: options.yieldEvery }),
+            ...(options.yieldTo === undefined ? {} : { yieldTo: options.yieldTo }),
+          }
+        const previousSessions = feed.sessions
+        const build = options.buildRows ?? buildRows
+        const built = await build(feed.sessions, { entries }, workspace, cacheFace, projections, c, {
+          ...buildOptions,
+          ...(external === undefined ? {} : { external }),
+        })
+        feed.sessions = built.reusableSessions
+        rows = built.rows
+        feed.rows = rows
+        feed.rowsRevision = built.incomplete > 0 ? '' : expectedRowsRevision
+        if (identityMode) {
+          const fullSave = coldFeedLoad || [...previousSessions.keys()].some(id => !built.reusableSessions.has(id))
+          if ((fullSave || dirty.size > 0 || built.rebuilt > 0)
+            && !await saveCache(coldIds, fullSave, fullSave ? coldIds : new Set([...dirty, ...built.rebuiltIds]))) {
+            backfill.request()
+          }
+        }
+      }
+      feed.revision = revision
+      if (parsed === null || filters === null) {
+        return feed.rowsRevision !== '' && coverageOf(backfill.coverage(), external).complete ? rows : null
+      }
+      const sourceRows = rowsOfSource(rowsOfHost(rows, filters.host), filters.source)
+      const value = valueOf(parsed, revision, cost, {
+        allRows: rows,
+        sourceRows,
+        rows: sourceRows.filter(row => matches(row, filters)),
+        scoped: sourceRows.filter(row => matches(row, { ...filters, group: null, pick: null })),
+        workspace,
+        coverage: coverageOf(backfill.coverage(), external),
+        filters,
+        external: external !== undefined,
+        ...(external?.hostLabels === undefined ? {} : { hostLabels: external.hostLabels }),
+      })
+      rememberServed(feed, requestKey, servedKeysMax)
+      return value
+    }
+
+    const warmingRequest: ParsedRequest = {
+      part: 'summary', scope: { range: '30d' }, sort: 'recent', page: 0, tally: 'skills', pick: null,
+    }
+    let warmTail: Promise<void> | null = null
+    let warmAgain = false
+    const warmingAgain = (): boolean => warmAgain && !disposed
+    warmHandler = () => {
+      if (warmTail !== null) {
+        warmAgain = true
         return warmTail
       }
-
-      return async (request: Request): Promise<Response> => {
-        const read = await readBody(request)
-        if (!read.ok) return read.response
-        const parsed = requestOf(read.body)
-        if (parsed === null) return failure('dsh-context/bad-request', 'unknown overview part')
-        try {
-          const value = await runMaterialize(async () => {
+      warmTail = (async () => {
+        do {
+          warmAgain = false
+          await runMaterialize(async () => {
             const scanned = await awaitScan()
-            return await withMaterializeLock(() => materialize(parsed, scanned))
+            if (disposed) return
+            await withMaterializeLock(() => materialize(warmingRequest, scanned))
           })
-          return reply({ ok: true, value })
-        } catch (err) {
-          return failure('gateway/internal', err instanceof Error ? err.message : String(err))
-        }
+        } while (warmingAgain())
+      })().catch(() => {}).finally(() => { warmTail = null })
+      return warmTail
+    }
+
+    listHandler = ({ range, source, coverage, signal }) => runMaterialize(async () => {
+      const cancelled = (): boolean => disposed || signal?.aborted === true
+      if (cancelled()) return null
+      const scanned = await awaitScan()
+      if (cancelled()) return null
+      return await withMaterializeLock(async () => {
+        if (cancelled()) return null
+        const rows = await materialize(null, scanned)
+        if (cancelled() || rows === null) return null
+        const window = range === 'all' ? { start: -Infinity, end: null } : windowOf(range, null, Date.now())
+        const filters: Filters = { window, coverage, day: null, group: null, pick: null, query: '' }
+        return rowsOfSource(rows, source).filter(row => matches(row, filters)).map(row => candidateOf(row, cost))
+      })
+    })
+
+    const fetch = async (request: Request): Promise<Response> => {
+      const read = await readBody(request)
+      if (!read.ok) return read.response
+      const parsed = requestOf(read.body)
+      if (parsed === null) return failure('dsh-context/bad-request', 'unknown overview part')
+      try {
+        const value = await runMaterialize(async () => {
+          const scanned = await awaitScan()
+          return await withMaterializeLock(() => materialize(parsed, scanned))
+        })
+        return reply({ ok: true, value })
+      } catch (err) {
+        return failure('gateway/internal', err instanceof Error ? err.message : String(err))
       }
-    },
+    }
+    mountPostRoute({
+      ctx: c,
+      deps: ['connection'],
+      path: OVERVIEW_ROUTE,
+      label: 'dsh-context: overview route',
+      handler: () => fetch,
+    })
+    return () => {
+      warmHandler = null
+      listHandler = null
+    }
   })
   return Object.assign(dispose, {
     warm: (): Promise<void> => warmHandler?.() ?? Promise.resolve(),
+    listCandidates: (params: Parameters<OverviewHandle['listCandidates']>[0]) => listHandler?.(params) ?? Promise.resolve(null),
   })
 }
 

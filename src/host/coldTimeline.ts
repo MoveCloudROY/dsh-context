@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { HeaderRecord } from '../shared/types'
-import type { FoldBounds } from './config'
+import { historyBounds, type FoldBounds } from './config'
 import { type ColdReadGate, makeColdReadGate } from './coldRead'
 import { foldLog } from './detailShadow'
 import { stateBytesOf, type TimelineState } from './foldState'
@@ -26,13 +26,20 @@ export interface ColdTimelineStatesOptions {
 
 export interface ColdTimelineStates {
   touch(): void
-  stateOf(sessionId: string, options?: { trustedOnly?: boolean }): Promise<ColdTimelineStateEntry | null>
+  stateOf(sessionId: string, options?: StateOptions): Promise<ColdTimelineStateEntry | null>
+}
+
+interface StateOptions {
+  trustedOnly?: boolean
+  fullHistory?: boolean
+  signal?: AbortSignal
 }
 
 interface CachedEntry {
   persistence: unknown
   revision: string
   trusted: boolean
+  fullHistory: boolean
   state: TimelineState
   headers: HeaderRecord[]
 }
@@ -73,28 +80,35 @@ export function createColdTimelineStates(ctx: Context, bounds: FoldBounds, optio
     touch(): void {
       cache.touch()
     },
-    async stateOf(sessionId, { trustedOnly = false } = {}): Promise<ColdTimelineStateEntry | null> {
+    async stateOf(sessionId, readOptions: StateOptions = {}): Promise<ColdTimelineStateEntry | null> {
+      const { trustedOnly = false, fullHistory = false, signal } = readOptions
       cache.touch()
       const observe = observer(ctx)
       if (observe === undefined) return null
       await observe.prepare?.(sessionId)
       const read = async (): Promise<ColdTimelineStateEntry | null> => {
-        const observation = await observe(sessionId, { projectionMode: 'none' })
+        signal?.throwIfAborted()
+        const observation = await observe(sessionId, { projectionMode: 'none', ...(signal === undefined ? {} : { signal }) })
         const release = leaseOf(observation)
         try {
+          signal?.throwIfAborted()
           const persistence = serviceIdentityOf(ctx.get('sessionPersistence'))
           const events = asRecord(observation)?.events
           if (!Array.isArray(events)) return null
           const observedRevision = revisionOf(observation)
           const revision = observedRevision ?? coldCursorOf(events)
           const header = asRecord(asRecord(observation)?.header) ?? undefined
-          const cached = cache.get(sessionId, entry => entry.revision === revision
+          const cacheKey = fullHistory ? `${sessionId}\0full` : sessionId
+          const cached = cache.get(cacheKey, entry => entry.revision === revision
             && entry.persistence === persistence
+            && entry.fullHistory === fullHistory
             && (!trustedOnly || entry.trusted))
           if (cached !== undefined) return { state: cached.state, headers: cached.headers, header }
-          const state = (await foldLog(events as SessionEvent[], bounds)).state
+          const foldBounds = fullHistory ? { ...historyBounds(bounds), maxCommands: Number.MAX_SAFE_INTEGER } : bounds
+          const state = (await foldLog(events as SessionEvent[], foldBounds, signal === undefined ? undefined : () => signal.aborted)).state
+          signal?.throwIfAborted()
           const headers = headersOfEvents(events, options.resolve)
-          cache.set(sessionId, { persistence, revision, trusted: observedRevision !== undefined, state, headers })
+          cache.set(cacheKey, { persistence, revision, fullHistory, trusted: observedRevision !== undefined, state, headers })
           return { state, headers, header }
         } finally {
           release()

@@ -26,7 +26,7 @@ function seqOf(value: unknown): number | null | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 }
 
-function deltaOf(
+export function deltaOf(
   state: TimelineState,
   headers: readonly HeaderRecord[],
   request: DeltaRequest,
@@ -44,7 +44,7 @@ function deltaOf(
   return delta
 }
 
-function headersOfState(
+export function headersOfState(
   value: unknown,
   resolve?: (name: string) => string | undefined,
 ): HeaderRecord[] {
