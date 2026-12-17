@@ -10,7 +10,7 @@ import { failure, isRequestSessionId, leaseOf, mountPostRoute, observeOf, readBo
 import { isExternalSessionId } from '../shared/external'
 import { asRecord } from './record'
 import type { OverviewCache } from './overviewCache'
-import type { HostSession } from './overviewCorpus'
+import type { HostSession, SessionMaterialization } from './overviewCorpus'
 
 export const HEADS_ROUTE = '/api/dsh-context/heads'
 
@@ -62,13 +62,13 @@ export interface HeadsRouteOptions {
   cache?: OverviewCache
   observe?: ObserveProvider
   externalHead?: (id: string) => HostSession | undefined
+  cachedExternalHeads?: (ids: ReadonlySet<string>) => Promise<ReadonlyMap<string, SessionMaterialization>>
 }
 
 function materializedHeadOf(
-  session: HostSession | undefined,
+  materialization: SessionMaterialization | undefined,
   cost: CostSource | undefined,
 ): { head: unknown; asOfSeq?: number } | null {
-  const materialization = session?.materialization
   const head = asRecord(materialization?.values.contextTimeline)
   if (materialization === undefined || head === null) return null
   return { head: withCost(cost, head), asOfSeq: materialization.asOfSeq }
@@ -91,7 +91,7 @@ async function coldHeadOf(
     try {
       const events = asRecord(observation)?.events
       if (!Array.isArray(events)) return null
-      const folded = await foldLog(events, bounds)
+      const folded = await foldLog(events, { ...bounds, headOnly: true })
       const head = withCost(cost, buildTimelineHead(folded.state, isExternalSessionId(id)))
       return { head, ...(folded.lastSeq >= 0 ? { asOfSeq: folded.lastSeq } : {}) }
     } finally {
@@ -157,9 +157,25 @@ export function watchHeadsChannel(ctx: Context, options: HeadsRouteOptions = {})
               }
             } catch {}
           }
+          const warmExternal = new Map<string, { head: unknown; asOfSeq?: number }>()
+          const missingExternal = new Set<string>()
+          for (const id of ids) {
+            if (!isExternalSessionId(id)) continue
+            const warm = materializedHeadOf(options.externalHead?.(id)?.materialization, cost)
+            if (warm !== null) warmExternal.set(id, warm)
+            else missingExternal.add(id)
+          }
+          let cachedExternal: ReadonlyMap<string, SessionMaterialization> = new Map()
+          if (options.cachedExternalHeads !== undefined && missingExternal.size > 0) {
+            try {
+              cachedExternal = await options.cachedExternalHeads(missingExternal)
+            } catch {}
+          }
           for (const id of ids) {
             if (isExternalSessionId(id)) {
-              const head = materializedHeadOf(options.externalHead?.(id), cost) ?? await coldHead(id, ids.length === 1)
+              const head = warmExternal.get(id)
+                ?? materializedHeadOf(cachedExternal.get(id), cost)
+                ?? await coldHead(id, ids.length === 1)
               if (head !== null) values[id] = head
               continue
             }
@@ -177,7 +193,7 @@ export function watchHeadsChannel(ctx: Context, options: HeadsRouteOptions = {})
                 picked = null
               }
             }
-            if (picked === null) picked = materializedHeadOf(materialized.get(id), cost)
+            if (picked === null) picked = materializedHeadOf(materialized.get(id)?.materialization, cost)
             if (picked === null && !materializedStale.has(id)) {
               const header = await headerOf(id)
               if (header !== undefined) {

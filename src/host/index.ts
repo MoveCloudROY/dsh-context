@@ -19,6 +19,7 @@ import { DetailShadow } from './detailShadow'
 import type { TimelineState } from './foldState'
 import { observeOf, observeWithExternal } from './postRoute'
 import { createAntigravityAdapter } from './external/antigravity'
+import { loadCachedCatalogEdges } from './external/cache'
 import { createClaudeAdapter } from './external/claude'
 import { createCodexAdapter } from './external/codex'
 import { ExternalCorpus } from './external/corpus'
@@ -97,7 +98,11 @@ export function apply(ctx: Context, config: Config): void {
     registry.noteRemoteChange(hostId)
     scheduleOverview()
   }
-  const mirrors = createRemoteMirrorManager({ onChange: remoteChanged, onProgress: remoteProgress })
+  const mirrors = createRemoteMirrorManager({
+    onChange: remoteChanged,
+    onProgress: remoteProgress,
+    catalogEdges: loadCachedCatalogEdges,
+  })
   const registry = new ExternalRegistry(config, mirrors)
   registry.register(createClaudeAdapter())
   registry.register(createCodexAdapter())
@@ -166,7 +171,15 @@ export function apply(ctx: Context, config: Config): void {
   watchHistoryChannel(ctx, bounds, { coldReads, detailState: detailStateOf, observe })
   watchCommandPageChannel(ctx, bounds, coldReads, { observe })
   const cache = createOverviewCache({ config })
-  watchHeadsChannel(ctx, { bounds, coldReads, cost: pricing, cache, observe, externalHead: id => external.headOf(id) })
+  watchHeadsChannel(ctx, {
+    bounds,
+    coldReads,
+    cost: pricing,
+    cache,
+    observe: c => observe(c, null),
+    externalHead: id => external.headOf(id),
+    cachedExternalHeads: ids => external.cachedHeads(ids),
+  })
   gate.retain('contextTimeline', ctx.sessionProjections.register(createContextTimelineDefinition(config, () => gate.live, pricing)))
   ctx.sessionProjections.register(createContextHeadersDefinition(name => attribution.ownerOf(name)))
   ctx.sessionProjections.register(createContextActivityDefinition())

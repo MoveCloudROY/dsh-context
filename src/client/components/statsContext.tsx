@@ -6,7 +6,7 @@ import type {
 import { isExternalSessionId } from '../../shared/external'
 import { billedTokensOf, formatCost, formatPriceRate, mergeCostUsage, toCurrency, type CostCurrency } from '../cost'
 import { sessionsFaceOf, subagentCostFoldOf } from '../agentTree'
-import { readHeads, useSessionsSnapshot } from '../agentHeads'
+import { HEAD_BATCH_SIZE, readHeads, useSessionsSnapshot } from '../agentHeads'
 import { fleetFamilySnapshotOf, readFleetSummary } from '../fleetDetail'
 import { subscribeInvalidations } from '../invalidation'
 import type { AgentHeads } from '../agentHeads'
@@ -62,6 +62,7 @@ export interface SubagentStats {
   usage: SessionCostUsage | null
   count: number
   costRead: SessionCostRead | null
+  pending?: boolean
 }
 
 type LandedHeads = ReadonlyMap<string, ContextTimeline | null>
@@ -81,11 +82,13 @@ export function makeSubagentCost(
     const [externalHeads, setExternalHeads] = useState(EMPTY_HEADS)
     const [invalidationVersion, setInvalidationVersion] = useState(0)
     const generationRef = useRef(0)
+    const failedRef = useRef(new Set<string>())
     const snapshot = externalId === undefined
       ? nativeSnapshot
       : externalFamily?.id === externalId ? externalFamily.snapshot : null
     const landed = externalId === undefined ? nativeHeads : externalHeads
     const setLanded = externalId === undefined ? setNativeHeads : setExternalHeads
+    useEffect(() => { failedRef.current.clear() }, [externalId, sessionId])
     useEffect(() => {
       setExternalFamily(null)
       setExternalHeads(EMPTY_HEADS)
@@ -104,6 +107,7 @@ export function makeSubagentCost(
     useEffect(() => subscribeInvalidations((event) => {
       if (event.kind === 'pricing') {
         generationRef.current += 1
+        failedRef.current.clear()
         setInvalidationVersion(version => version + 1)
         const dropUnready = (prev: LandedHeads): LandedHeads => {
           for (const head of prev.values()) {
@@ -117,6 +121,7 @@ export function makeSubagentCost(
       }
       if (event.kind !== 'heads') return
       generationRef.current += 1
+      failedRef.current.clear()
       setInvalidationVersion(version => version + 1)
       const dropStale = (prev: LandedHeads): LandedHeads => {
         let next: Map<string, ContextTimeline | null> | null = null
@@ -132,7 +137,7 @@ export function makeSubagentCost(
       setExternalHeads(dropStale)
     }), [])
     useEffect(() => {
-      const cold = fold.cold
+      const cold = fold.cold.filter(id => !failedRef.current.has(id))
       if (cold.length === 0) return
       let disposed = false
       const startedAt = generationRef.current
@@ -145,16 +150,32 @@ export function makeSubagentCost(
         })
       }
       if (cold.length > 1) {
-        void readHeads(heads, cold).then((reads) => {
-          landAll(cold.map(id => [id, reads.get(id) ?? null] as const))
-        }).catch(() => {})
+        const chunks: string[][] = []
+        for (let offset = 0; offset < cold.length; offset += HEAD_BATCH_SIZE) {
+          chunks.push(cold.slice(offset, offset + HEAD_BATCH_SIZE))
+        }
+        void Promise.all(chunks.map(chunk => readHeads(heads, chunk).then(
+          reads => chunk.map(id => [id, reads.get(id) ?? null] as const),
+          () => {
+            for (const id of chunk) failedRef.current.add(id)
+            return []
+          },
+        ))).then((groups) => {
+          const entries = groups.flat()
+          if (entries.length > 0) landAll(entries)
+        })
       } else {
         const [only] = cold
         void heads.headOf(only).then((head) => { landAll([[only, head ?? null]]) }).catch(() => {})
       }
       return () => { disposed = true }
     }, [externalId, fold, heads, setLanded, invalidationVersion])
-    return { usage: fold.usage, count: fold.count, costRead: fold.costRead }
+    return {
+      usage: fold.usage,
+      count: fold.count,
+      costRead: fold.costRead,
+      ...(fold.cold.length > 0 ? { pending: true } : {}),
+    }
   }
 }
 
@@ -383,7 +404,7 @@ export function makeStatsContext(
     const usage = mergeCostUsage(props.cost, subUsage) ?? undefined
     const ownRead = props.costRead
     const subRead = sub.costRead
-    const familyUsd = costUsdOf([ownRead, subRead])
+    const familyUsd = sub.pending === true ? null : costUsdOf([ownRead, subRead])
     const subUsd = costUsdOf([subRead])
     const ownUsd = costUsdOf([ownRead])
     const cost = familyUsd === null ? null : toCurrency(familyUsd, currency)

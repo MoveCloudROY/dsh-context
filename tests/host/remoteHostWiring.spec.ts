@@ -634,3 +634,55 @@ test('prepares remote Paseo stubs via the prepare route with syncing, ready, off
     ok: true, value: { status: 'metadata-only' },
   })
 })
+
+test('remote mirror includes host-scoped catalog CLI subagents and tolerates catalog read failures', async () => {
+  const cliCodexPath = 'codex/sessions/2026/12/17/rollout-cli.jsonl'
+  const otherCodexPath = 'codex/sessions/2026/12/17/rollout-other.jsonl'
+  const cliClaudeId = '11111111-1111-4111-8111-111111111111'
+  const cliClaudePath = `claude/projects/repo/${cliClaudeId}.jsonl`
+  const files = new Map([
+    [cliCodexPath, { data: Buffer.from('cli-codex'), codexId: 'cli-thread' }],
+    [otherCodexPath, { data: Buffer.from('other-codex'), codexId: 'other-thread' }],
+    [cliClaudePath, { data: Buffer.from('cli-claude') }],
+  ])
+  const listFiles = vi.fn<RemoteTransport['listFiles']>().mockImplementation(filter => Promise.resolve(
+    [...files.entries()]
+      .filter(([relPath, item]) => filter?.sessionIds === undefined || !relPath.startsWith('codex/')
+        || (item.codexId !== undefined && filter.sessionIds.has(item.codexId)))
+      .map(([relPath, item], index) => ({
+        relPath, absPath: `/remote/${relPath}`, ino: index + 1, size: item.data.length, mtimeMs: START,
+      })),
+  ))
+  const readChunk = vi.fn<RemoteTransport['readChunk']>().mockImplementation(({ relPath }, offset, bytes) => {
+    const data = files.get(relPath)?.data
+    if (data === undefined) return Promise.resolve(null)
+    const slice = data.subarray(offset, offset + bytes)
+    return Promise.resolve({ data: slice, size: data.length, eof: offset + slice.length >= data.length })
+  })
+  const transport: RemoteTransport = {
+    kind: 'ssh',
+    probe: vi.fn<RemoteTransport['probe']>().mockResolvedValue({ hostname: 'alpha.test' }),
+    listFiles,
+    readChunk,
+  }
+  const catalogEdges = vi.fn()
+    .mockResolvedValueOnce([
+      { parentId: 'ext:antigravity@alpha:parent', childId: 'ext:codex@alpha:cli-thread' },
+      { parentId: 'ext:antigravity@alpha:parent', childId: `ext:claude@alpha:${cliClaudeId}` },
+      { parentId: 'ext:antigravity@beta:parent', childId: 'ext:codex@beta:other-thread' },
+      { parentId: 'ext:antigravity:local', childId: 'ext:codex:other-thread' },
+      { parentId: 'ext:antigravity@alpha:parent', childId: 'ext:paseo@alpha:stub' },
+      { parentId: 'ext:antigravity@alpha:parent', childId: 'native-child' },
+    ])
+    .mockRejectedValueOnce(new Error('cache unavailable'))
+  const manager = new RemoteMirrorManager({
+    rootDir: join(root, 'mirror'),
+    transportFactory: () => transport,
+    catalogEdges,
+  })
+  cleanup.push(() => manager.dispose())
+  manager.configure(parseRemotePaseoConfig('alpha=user@alpha.test'))
+  expect(await manager.syncHost('alpha')).toBe(true)
+  expect(readChunk.mock.calls.map(([entry]) => entry.relPath).sort()).toEqual([cliClaudePath, cliCodexPath])
+  expect(await manager.syncHost('alpha', { force: true })).toBe(true)
+})

@@ -5,9 +5,9 @@ import type { ColdReadGate } from '../coldRead'
 import { resolveBounds, type Config } from '../config'
 import type { SessionQueryFace } from '../faces'
 import { overviewFoldVersions } from '../overviewCache'
-import { headerFactsOf, hostSessionOf, type HeaderFacts, type HostSession } from '../overviewCorpus'
+import { headerFactsOf, hostSessionOf, type HeaderFacts, type HostSession, type SessionMaterialization } from '../overviewCorpus'
 import { asRecord } from '../record'
-import { loadCachedCatalogEdges, loadExternalSessions } from './cache'
+import { loadCachedCatalogEdges, loadCachedExternalHeads, loadExternalSessions } from './cache'
 import { externalEnabled, remotePreferencesOf, type ExternalRegistry } from './registry'
 import { parseRemotePaseoConfig, resolveRemotePaseoSpecs } from './remoteConfig'
 import type { RemoteMirrorManager } from './remoteMirror'
@@ -330,6 +330,14 @@ export class ExternalCorpus {
   async read(): Promise<ExternalOverview | undefined> {
     const scope = this.scopeOf()
     if (scope === undefined) return
+  cachedHeads(ids: ReadonlySet<string>): Promise<Map<string, SessionMaterialization>> {
+    if (this.disposed || !externalEnabled(this.config)) return Promise.resolve(new Map<string, SessionMaterialization>())
+    const scope = this.scope
+    const rows = scope !== undefined && this.current(scope) && Date.now() < scope.expires ? scope.state?.rows : undefined
+    const wanted = rows === undefined ? ids : new Set([...ids].filter(id => !rows.has(id)))
+    return loadCachedExternalHeads(wanted)
+  }
+
     const state = await (scope.overview ??= this.run(scope, () => this.materialize(scope)).catch((error: unknown) => {
       delete scope.overview
       if (!scope.controller.signal.aborted) throw error

@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from 'react'
+import { isExternalSessionId } from '../shared/external'
 import type { ContextTimeline } from '../shared/types'
 import type { SessionsFaceLike } from './agentTree'
 import { DETAIL_ROUTE, HEADS_ROUTE } from './apiRoutes'
@@ -56,7 +57,7 @@ export async function readHeads(heads: AgentHeads, ids: readonly string[]): Prom
   return result
 }
 
-const HEAD_BATCH_SIZE = 64
+export const HEAD_BATCH_SIZE = 64
 
 const HEAD_DETAIL_FALLBACK_MAX = 64
 
@@ -171,7 +172,7 @@ export function makeAgentHeads(): AgentHeads {
           continue
         }
         if (outcome.value.head !== null) result.set(outcome.value.id, outcome.value.head)
-        else missing.push(outcome.value.id)
+        else if (!isExternalSessionId(outcome.value.id)) missing.push(outcome.value.id)
       }
       const fallbacks = missing.slice(0, HEAD_DETAIL_FALLBACK_MAX)
       for (let offset = 0; offset < fallbacks.length; offset += HEAD_DETAIL_FALLBACK_CONCURRENCY) {

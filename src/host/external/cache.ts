@@ -218,25 +218,56 @@ interface CacheLoad {
   ): Promise<void>
 }
 
+function shardName(index: number): string {
+  return `shard-${String(index).padStart(2, '0')}.v1.json`
+}
+
+async function runShards<T>(items: readonly T[], visit: (item: T) => Promise<void>): Promise<void> {
+  let cursor = 0
+  const next = async (): Promise<void> => {
+    while (cursor < items.length) await visit(items[cursor++])
+  }
+  await Promise.all(Array.from({ length: Math.min(items.length, SHARD_READERS) }, next))
+}
+
+export async function loadCachedExternalHeads(
+  ids: ReadonlySet<string>,
+): Promise<Map<string, SessionMaterialization>> {
+  const byShard = new Map<number, string[]>()
+  for (const id of ids) {
+    if (!isExternalSessionId(id)) continue
+    const shard = shardOf(id)
+    const bucket = byShard.get(shard)
+    if (bucket === undefined) byShard.set(shard, [id])
+    else bucket.push(id)
+  }
+  if (byShard.size === 0) return new Map()
+  const directory = storagePathOf('external-cache')
+  const out = new Map<string, SessionMaterialization>()
+  await runShards([...byShard.entries()], async ([index, wanted]) => {
+    const shard = await readShard(join(directory, shardName(index)))
+    for (const id of wanted) {
+      const materialization = parseExternalMaterialization(asRecord(shard.get(id))?.materialization)
+      if (materialization?.facts.id === id) out.set(id, materialization)
+    }
+  })
+  return out
+}
+
 export async function loadCachedCatalogEdges(): Promise<DiscoveredCatalogEdge[]> {
   const directory = storagePathOf('external-cache')
   const files = (await readdir(directory).catch(() => [])).filter(name => /^shard-\d{2}\.v1\.json$/u.test(name))
   if (files.length === 0) return []
   const edges: DiscoveredCatalogEdge[] = []
-  let cursor = 0
-  const readNext = async (): Promise<void> => {
-    while (cursor < files.length) {
-      const file = files[cursor++]
-      const shard = await readShard(join(directory, file))
-      for (const [id, raw] of shard) {
-        const materialization = asRecord(asRecord(raw)?.materialization)
-        if (asRecord(materialization?.facts)?.id !== id) continue
-        const stored = storedCatalogOf(asRecord(materialization?.values)?.subagentCatalog)
-        if (stored !== undefined) for (const edge of stored) edges.push({ parentId: id, ...edge })
-      }
+  await runShards(files, async (file) => {
+    const shard = await readShard(join(directory, file))
+    for (const [id, raw] of shard) {
+      const materialization = asRecord(asRecord(raw)?.materialization)
+      if (asRecord(materialization?.facts)?.id !== id) continue
+      const stored = storedCatalogOf(asRecord(materialization?.values)?.subagentCatalog)
+      if (stored !== undefined) for (const edge of stored) edges.push({ parentId: id, ...edge })
     }
-  }
-  await Promise.all(Array.from({ length: Math.min(files.length, SHARD_READERS) }, readNext))
+  })
   return edges
 }
 
@@ -257,49 +288,44 @@ export async function loadExternalSessions(
   const existing = new Set(await readdir(directory).catch(() => []))
   const work: ShardWork[] = []
   for (const [index, candidates] of shards.entries()) {
-    const name = `shard-${String(index).padStart(2, '0')}.v1.json`
+    const name = shardName(index)
     if (candidates.size === 0 && (!prune || !existing.has(name))) continue
     work.push({ file: join(directory, name), candidates, pending: [], prune: [] })
   }
   const sessions: HostSession[] = []
   const refs: DiscoveredExternalSession[] = []
   const catalogEdges: DiscoveredCatalogEdge[] = []
-  let cursor = 0
-  const nextShard = async (): Promise<void> => {
-    while (cursor < work.length) {
-      const job = work[cursor++]
+  await runShards(work, async (job) => {
+    signal.throwIfAborted()
+    const shard = await readShard(job.file)
+    for (const [id, candidate] of job.candidates) {
       signal.throwIfAborted()
-      const shard = await readShard(job.file)
-      for (const [id, candidate] of job.candidates) {
-        signal.throwIfAborted()
-        let saved: SessionMaterialization | undefined
-        let signature = ''
-        try {
-          const stamp = await candidate.adapter.stat(adapterSession(candidate.session))
-          if (stamp === null) {
-            job.candidates.delete(id)
-            continue
-          }
-          const key = keyOf(candidate, stamp.revision, versions)
-          const old = asRecord(shard.get(id))
-          const materialization = old?.key === key ? parseExternalMaterialization(old.materialization) : undefined
-          if (materialization?.facts.id === id) {
-            saved = materialization
-            signature = key
-          }
-        } catch {
-          signal.throwIfAborted()
+      let saved: SessionMaterialization | undefined
+      let signature = ''
+      try {
+        const stamp = await candidate.adapter.stat(adapterSession(candidate.session))
+        if (stamp === null) {
+          job.candidates.delete(id)
+          continue
         }
-        if (saved === undefined) job.pending.push(candidate)
-        else for (const edge of catalogEdgesOf(id, saved)) catalogEdges.push(edge)
-        refs.push(candidate.session)
-        sessions.push(baseSession(candidate, signature, saved))
+        const key = keyOf(candidate, stamp.revision, versions)
+        const old = asRecord(shard.get(id))
+        const materialization = old?.key === key ? parseExternalMaterialization(old.materialization) : undefined
+        if (materialization?.facts.id === id) {
+          saved = materialization
+          signature = key
+        }
+      } catch {
+        signal.throwIfAborted()
       }
-      if (prune) job.prune = [...shard.keys()].filter(id => !job.candidates.has(id))
-      job.candidates.clear()
+      if (saved === undefined) job.pending.push(candidate)
+      else for (const edge of catalogEdgesOf(id, saved)) catalogEdges.push(edge)
+      refs.push(candidate.session)
+      sessions.push(baseSession(candidate, signature, saved))
     }
-  }
-  await Promise.all(Array.from({ length: Math.min(work.length, SHARD_READERS) }, nextShard))
+    if (prune) job.prune = [...shard.keys()].filter(id => !job.candidates.has(id))
+    job.candidates.clear()
+  })
   return {
     sessions,
     refs,

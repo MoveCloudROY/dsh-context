@@ -139,7 +139,7 @@ export function watchDetailChannel(
               }
               const events = asRecord(observation)?.events
               if (!Array.isArray(events)) return null
-              const state = (await foldLog(events, bounds)).state
+              const state = (await foldLog(events, headOnly ? { ...bounds, headOnly: true } : bounds)).state
               if (headOnly) return headPayloadOf(state, cost, external)
               const detail = buildTimelineDetail(state, bounds, external)
               if (revision === undefined) return withDetailCost(cost, detail)

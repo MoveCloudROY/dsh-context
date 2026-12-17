@@ -783,3 +783,75 @@ test('prepares remote metadata-only sessions on demand, retries offline hosts, a
   await flush()
   stop()
 })
+
+test('StatsContext dashes fleet cost while external subagent heads are still pending and settles once landed', async () => {
+  const { makeStatsContext } = await import('../../../src/client/components/statsContext')
+  const { COST, NO_COUNTS, NO_FILES, OWN_READ, costCellsOf, deferred, head, makeSeat } = await import('./statsContextHarness')
+  const rootId = 'ext:antigravity@citrus:root'
+  const kidA = 'ext:codex@citrus:kid-a'
+  const kidB = 'ext:codex@citrus:kid-b'
+  const headsGate = deferred<Response>()
+  vi.stubGlobal('fetch', (route: RequestInfo) => {
+    if (String(route).endsWith('/fleet')) {
+      return Promise.resolve(Response.json({
+        ok: true,
+        value: {
+          rootId,
+          detail: { messages: [] },
+          family: [{ id: rootId, updatedAt: 1 }, { id: kidA, parentId: rootId, updatedAt: 2 }],
+          members: [{ id: kidA }, { id: kidB }],
+        },
+      }))
+    }
+    return headsGate.promise
+  })
+  const Stats = makeStatsContext(makeKit(), makeSeat({}).seat)
+  const m = await mount(h(Stats, {
+    counts: NO_COUNTS, files: NO_FILES, tools: [], locale: 'en', sessionId: rootId, cost: COST, costRead: OWN_READ,
+  }))
+  await flush()
+  expect(costCellsOf(m.container)).toEqual(['Fleet?1.0M/—', 'Current Agent?1.0M/$0.30', 'Subagents × 2?0/—'])
+  await act(async () => {
+    headsGate.resolve(Response.json({ ok: true, value: { [kidA]: { head: head(COST, OWN_READ) } } }))
+  })
+  await flush()
+  expect(costCellsOf(m.container)).toEqual(['Fleet?2.0M/$0.60', 'Current Agent?1.0M/$0.30', 'Subagents × 2?1.0M/$0.30'])
+  await m.unmount()
+
+  const { invalidate } = await import('../../../src/client/invalidation')
+  const bigRoot = 'ext:antigravity@citrus:big-root'
+  const kids = Array.from({ length: 66 }, (_, i) => `ext:codex@citrus:kid-${i}`)
+  let failSecond = true
+  const headChunks: number[] = []
+  vi.stubGlobal('fetch', (route: RequestInfo, init?: RequestInit) => {
+    if (String(route).endsWith('/fleet')) {
+      return Promise.resolve(Response.json({
+        ok: true,
+        value: { rootId: bigRoot, detail: { messages: [] }, family: [{ id: bigRoot, updatedAt: 1 }], members: kids.map(id => ({ id })) },
+      }))
+    }
+    const { ids } = JSON.parse(String(init?.body)) as { ids: string[] }
+    headChunks.push(ids.length)
+    if (failSecond && ids.length < 64) return Promise.reject(new Error('chunk 2 offline'))
+    return Promise.resolve(Response.json({
+      ok: true,
+      value: Object.fromEntries(ids.map(id => [id, { head: head(COST, OWN_READ) }])),
+    }))
+  })
+  const big = await mount(h(makeStatsContext(makeKit(), makeSeat({}).seat), {
+    counts: NO_COUNTS, files: NO_FILES, tools: [], locale: 'en', sessionId: bigRoot, cost: COST, costRead: OWN_READ,
+  }))
+  await flush()
+  await flush()
+  expect(headChunks).toEqual([64, 2])
+  expect(costCellsOf(big.container)[0]).toBe('Fleet?65.0M/—')
+  expect(costCellsOf(big.container)[2]).toBe('Subagents × 66?64.0M/—')
+  failSecond = false
+  await act(async () => { invalidate('heads') })
+  await flush()
+  await flush()
+  expect(headChunks).toEqual([64, 2, 2])
+  expect(costCellsOf(big.container)[0]).toBe('Fleet?67.0M/$20.10')
+  expect(costCellsOf(big.container)[2]).toBe('Subagents × 66?66.0M/$19.80')
+  await big.unmount()
+})

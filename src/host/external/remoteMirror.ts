@@ -3,12 +3,13 @@ import { constants, type Stats } from 'node:fs'
 import { copyFile, lstat, mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises'
 import { join, posix, resolve, sep } from 'node:path'
 import { asPlainObject, stringOf } from '../../shared/decode'
-import { isRemoteHostId, type RemoteHostSummary, type RemoteSyncPhase } from '../../shared/external'
+import { isRemoteHostId, parseExternalSessionId, type RemoteHostSummary, type RemoteSyncPhase } from '../../shared/external'
 import { storagePathOf } from '../storage'
 import { createPaseoAdapter } from './paseo'
 import { redactRemoteEndpoint } from './remoteConfig'
 import { ALLOWED_MAX_FILE_BYTES, createRemoteTransport, isAllowedRemoteRelPath } from './remoteTransport'
 import type { RemoteFileEntry, RemotePaseoSpec, RemoteRootGroup, RemoteTransport } from './remoteTypes'
+import type { DiscoveredCatalogEdge } from './topology'
 
 interface MirrorManifestFile extends RemoteFileEntry {
   syncedBytes: number
@@ -41,6 +42,7 @@ interface MirrorOptions {
   now?: () => number
   onChange?: (hostId: string) => void
   onProgress?: (hostId: string) => void
+  catalogEdges?: () => Promise<readonly DiscoveredCatalogEdge[]>
 }
 
 interface SyncOptions {
@@ -229,12 +231,26 @@ async function listFiles(
 }
 
 async function selectTranscripts(
-  host: HostState, transport: RemoteTransport, entries: readonly RemoteFileEntry[], priority: ReadonlySet<string>, signal: AbortSignal,
+  host: HostState,
+  transport: RemoteTransport,
+  entries: readonly RemoteFileEntry[],
+  priority: ReadonlySet<string>,
+  signal: AbortSignal,
+  catalogEdges?: () => Promise<readonly DiscoveredCatalogEdge[]>,
 ): Promise<RemoteFileEntry[]> {
   const { nodes } = await createPaseoAdapter().discoverTopology({ root: host.roots.paseo })
   const referenced = { claude: new Set<string>(), codex: new Set<string>(), antigravity: new Set<string>(), dsh: new Set<string>() }
   for (const { targetRef } of nodes) {
     if (targetRef !== undefined) referenced[targetRef.harness].add(targetRef.nativeSessionId)
+  }
+  if (catalogEdges !== undefined) {
+    for (const { childId } of await catalogEdges().catch(() => [])) {
+      const parsed = parseExternalSessionId(childId)
+      if (parsed !== null && parsed.hostId === host.spec.id && parsed.source !== 'paseo') {
+        referenced[parsed.source].add(parsed.nativeId)
+      }
+    }
+    signal.throwIfAborted()
   }
   const selected = new Map<string, { entry: RemoteFileEntry; priority: boolean }>()
   for (const entry of entries) {
@@ -290,6 +306,7 @@ export class RemoteMirrorManager {
   readonly #now: () => number
   readonly #onChange: MirrorOptions['onChange']
   readonly #onProgress: MirrorOptions['onProgress']
+  readonly #catalogEdges: MirrorOptions['catalogEdges']
   readonly #hosts = new Map<string, HostState>()
   readonly #pending = new Map<string, Promise<boolean>>()
   readonly #lifetime = new AbortController()
@@ -302,6 +319,7 @@ export class RemoteMirrorManager {
     this.#now = options.now ?? Date.now
     this.#onChange = options.onChange
     this.#onProgress = options.onProgress
+    this.#catalogEdges = options.catalogEdges
   }
 
   configure(specs: readonly RemotePaseoSpec[]): void {
@@ -645,7 +663,7 @@ export class RemoteMirrorManager {
     if (!(await this.#hostDirectory(host, false))) throw new Error('Unsafe remote mirror directory')
     this.#setProgress(host, 'listing')
     const transcriptEntries = cache.entries ?? await listFiles(transport, signal, TRANSCRIPT_PREFIXES)
-    const transcripts = await selectTranscripts(host, transport, transcriptEntries, priority, signal)
+    const transcripts = await selectTranscripts(host, transport, transcriptEntries, priority, signal, this.#catalogEdges)
     this.#setProgress(host, 'transcripts', 0, transcripts.length)
     let lastProgress = -Infinity
     let syncedTranscripts = 0

@@ -8,6 +8,7 @@ import { COMMANDS_ROUTE } from '../../src/host/commandPages'
 import type { Config } from '../../src/host/config'
 import { DELTA_ROUTE } from '../../src/host/delta'
 import { DETAIL_ROUTE } from '../../src/host/detail'
+import { loadCachedExternalHeads } from '../../src/host/external/cache'
 import { ExternalCorpus } from '../../src/host/external/corpus'
 import { ExternalRegistry } from '../../src/host/external/registry'
 import { CONTENT_ROUTE, EXTERNAL_SOURCES_ROUTE, watchExternalRoutes } from '../../src/host/external/routes'
@@ -625,8 +626,61 @@ describe('external observation dispatch', () => {
       expect(corpus.headOf(SESSION)).toBeUndefined()
       clock.mockRestore()
       expect(corpus.headOf(SESSION)?.materialization).toBeDefined()
+      await vi.waitFor(async () => {
+        expect([...(await loadCachedExternalHeads(new Set([SESSION]))).keys()]).toEqual([SESSION])
+      })
+      expect(await corpus.cachedHeads(new Set([SESSION]))).toEqual(new Map())
       registry.noteRemoteChange()
       expect(corpus.headOf(SESSION)).toBeUndefined()
+
+      expect(await loadCachedExternalHeads(new Set(['native-only']))).toEqual(new Map())
+      const wideIds = new Set([
+        'native-only',
+        SESSION,
+        MISSING,
+        ...Array.from({ length: 65 }, (_, i) => formatExternalSessionId('codex', `extra-${i}`)),
+      ])
+      const diskHits = await corpus.cachedHeads(wideIds)
+      expect([...diskHits.keys()]).toEqual([SESSION])
+      const cachedOnly = fakeCtx({
+        connection: connectionOf(),
+        sessionQuery: { listSessions: async () => [] },
+        sessions: { get: () => undefined },
+        sessionProjectionCache: { cachedSnapshot: () => undefined },
+        sessionProjections: { snapshot: () => undefined },
+      })
+      observe.mockClear()
+      watchHeadsChannel(cachedOnly.ctx, {
+        coldReads: OPEN_GATE,
+        externalHead: id => corpus.headOf(id),
+        cachedExternalHeads: ids => corpus.cachedHeads(ids),
+        observe: () => Object.assign(observe, { prepare }),
+      })
+      expect(await post(cachedOnly, HEADS_ROUTE, { ids: [SESSION, MISSING] })).toMatchObject({
+        ok: true, value: { [SESSION]: { asOfSeq: 5, head: { model: 'model' } } },
+      })
+      expect(observe).toHaveBeenCalledTimes(1)
+
+      const failingCache = fakeCtx({
+        connection: connectionOf(),
+        sessionQuery: { listSessions: async () => [] },
+        sessions: { get: () => undefined },
+        sessionProjectionCache: { cachedSnapshot: () => undefined },
+        sessionProjections: { snapshot: () => undefined },
+      })
+      watchHeadsChannel(failingCache.ctx, {
+        coldReads: OPEN_GATE,
+        externalHead: () => undefined,
+        cachedExternalHeads: () => Promise.reject(new Error('disk error')),
+        observe: () => Object.assign(observe, { prepare }),
+      })
+      expect(await post(failingCache, HEADS_ROUTE, { ids: [MISSING] })).toEqual({ ok: true, value: {} })
+
+      const disabled = new ExternalCorpus(new ExternalRegistry({ externalSources: 'off' }), OPEN_GATE, { externalSources: 'off' }, () => undefined)
+      expect(await disabled.cachedHeads(new Set([SESSION]))).toEqual(new Map())
+      disabled.dispose()
+      corpus.dispose()
+      expect(await corpus.cachedHeads(new Set([SESSION]))).toEqual(new Map())
     } finally {
       corpus.dispose()
       registry.dispose()

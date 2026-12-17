@@ -588,6 +588,33 @@ describe('makeAgentHeads per-id detail fallback', () => {
       vi.useRealTimers()
     }
   })
+
+  test('missing external batch ids skip per-id detail fallbacks and failed chunks throw while preserving succeeded chunk cache', async () => {
+    const log = stubRoutes(async () => ({
+      rev: 1,
+      head: { ok: true, current: { system: 1, tools: 0, user: 0, inject: 0, skill: 0, assistant: 0, tool: 0, total: 1 } },
+    }))
+    const reads = await makeAgentHeads().headOfMany!(['native-missing', 'ext:codex@citrus:unmirrored'])
+    assert.deepEqual([...reads.keys()], ['native-missing'])
+    assert.deepEqual(log.details, ['native-missing'])
+
+    let calls = 0
+    vi.stubGlobal('fetch', async (_url: unknown, init: { body: string }) => {
+      calls++
+      const { ids } = JSON.parse(init.body) as { ids: string[] }
+      if (calls === 2) throw new Error('second chunk failed')
+      const value = Object.fromEntries(ids.map(id => [id, {
+        head: { ok: true, current: { system: 0, tools: 0, user: 1, inject: 0, skill: 0, assistant: 0, tool: 0, total: 1 } },
+      }]))
+      return { ok: true, status: 200, json: async () => ({ ok: true, value }) }
+    })
+    const ids = Array.from({ length: 70 }, (_, i) => `ext:codex@citrus:c-${i}`)
+    const store = makeAgentHeads()
+    await assert.rejects(() => store.headOfMany!(ids), /second chunk failed/)
+    const replayed = await store.headOfMany!(ids)
+    assert.equal(replayed.size, 70)
+    assert.equal(calls, 3)
+  })
 })
 })
 
