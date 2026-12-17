@@ -417,6 +417,9 @@ test('keeps cached mirrors visible during offline refresh and retries after the 
   await vi.waitFor(() => { expect(syncHost).toHaveBeenCalledWith('alpha', { force: true, signal: expect.any(AbortSignal) }) })
   now.mockReturnValue(at + 40_002)
   corpus.refreshRemotes()
+  expect(sync).toHaveBeenCalledOnce()
+  now.mockReturnValue(at + 320_002)
+  corpus.refreshRemotes()
   await vi.waitFor(() => { expect(sync).toHaveBeenCalledTimes(2) })
   expect(await corpus.read()).toMatchObject({ hostLabels: { alpha: 'alpha' }, sessions: [{ id: 'ext:codex@alpha:cached' }] })
   expect(await registry.observe('ext:codex@alpha:cached')).toMatchObject({ header: { id: 'ext:codex@alpha:cached' } })
@@ -518,18 +521,20 @@ test('coalesces progress across hosts, publishes completion immediately and drop
   expect(invalidate.mock.calls).toEqual([['alpha']])
   onChange('alpha')
   expect(invalidate.mock.calls).toEqual([['alpha'], ['alpha']])
-  await vi.advanceTimersByTimeAsync(1_500)
+  await vi.advanceTimersByTimeAsync(14_999)
+  expect(invalidate.mock.calls).toEqual([['alpha'], ['alpha']])
+  await vi.advanceTimersByTimeAsync(1)
   expect(invalidate.mock.calls).toEqual([['alpha'], ['alpha'], ['beta']])
   onProgress('beta')
   onChange('beta')
-  await vi.advanceTimersByTimeAsync(1_500)
+  await vi.advanceTimersByTimeAsync(15_000)
   expect(invalidate.mock.calls).toEqual([['alpha'], ['alpha'], ['beta'], ['beta']])
   onProgress('alpha')
   onProgress('beta')
   fake.dispose()
   onChange('beta')
   onProgress('beta')
-  await vi.advanceTimersByTimeAsync(1_500)
+  await vi.advanceTimersByTimeAsync(15_000)
   expect(invalidate.mock.calls).toEqual([['alpha'], ['alpha'], ['beta'], ['beta'], ['alpha']])
 })
 
@@ -685,4 +690,43 @@ test('remote mirror includes host-scoped catalog CLI subagents and tolerates cat
   expect(await manager.syncHost('alpha')).toBe(true)
   expect(readChunk.mock.calls.map(([entry]) => entry.relPath).sort()).toEqual([cliClaudePath, cliCodexPath])
   expect(await manager.syncHost('alpha', { force: true })).toBe(true)
+})
+
+test('throttles mid-sync metadata batch progress notifications and checkpoints within the 5s interval', async () => {
+  const entries = Array.from({ length: 130 }, (_, index) => {
+    const relPath = `paseo/agents/proj/item-${String(index).padStart(3, '0')}.json`
+    const data = Buffer.from(JSON.stringify({ id: `item-${index}` }))
+    return {
+      entry: { relPath, absPath: `/remote/${relPath}`, ino: index + 1, size: data.length, mtimeMs: START },
+      data,
+    }
+  })
+  const byPath = new Map(entries.map(item => [item.entry.relPath, item]))
+  let clock = START
+  const onProgress = vi.fn()
+  const readBatch = vi.fn<NonNullable<RemoteTransport['readBatch']>>().mockImplementation(async (slice) => {
+    clock += 1_000
+    return slice.map(({ relPath }) => {
+      const item = byPath.get(relPath)!
+      return { relPath, size: item.data.length, data: item.data }
+    })
+  })
+  const manager = new RemoteMirrorManager({
+    rootDir: join(root, 'mirror-throttle'),
+    now: () => clock,
+    onProgress,
+    transportFactory: () => ({
+      kind: 'ssh',
+      probe: vi.fn<RemoteTransport['probe']>().mockResolvedValue({ hostname: 'alpha.test' }),
+      listFiles: vi.fn<RemoteTransport['listFiles']>().mockImplementation(filter =>
+        Promise.resolve(filter?.prefixes?.includes('paseo') ? entries.map(item => item.entry) : [])),
+      readChunk: vi.fn<RemoteTransport['readChunk']>().mockResolvedValue(null),
+      readBatch,
+    }),
+  })
+  cleanup.push(() => manager.dispose())
+  manager.configure(parseRemotePaseoConfig('alpha=user@alpha.test'))
+  expect(await manager.syncHost('alpha')).toBe(true)
+  expect(readBatch).toHaveBeenCalledTimes(3)
+  expect(onProgress).toHaveBeenCalledTimes(2)
 })

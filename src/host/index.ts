@@ -52,7 +52,7 @@ import { startFoldWorkerChannel } from './foldWorker'
 export const name = 'dsh-context'
 
 const OVERVIEW_WARM_DELAY_MS = 100
-const REMOTE_PROGRESS_MS = 1_500
+const REMOTE_PROGRESS_MS = 15_000
 
 export const inject = ['sessionProjections']
 

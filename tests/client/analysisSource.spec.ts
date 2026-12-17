@@ -1,6 +1,6 @@
 import { act, createElement as h } from 'react'
 import { afterEach, expect, test, vi } from 'vitest'
-import { useAnalysisBundle, useAnalysisPart, useSemanticAi } from '../../src/client/analysisSource'
+import { ANALYSIS_LIVE_REFRESH_MS, useAnalysisBundle, useAnalysisPart, useSemanticAi } from '../../src/client/analysisSource'
 import { disposeRetention, RETENTION } from '../../src/client/retention'
 import type { AnalysisPart } from '../../src/shared/analysis'
 import { click, flush, mount, query } from './helpers/kit'
@@ -105,8 +105,9 @@ test('a retry bypasses the cache only while viewing the same session and part', 
   expect(fetch).toHaveBeenCalledTimes(5)
 })
 
-test('reuses durable parts, refreshes visible live data, and retires the cache and active reads on disposal', async () => {
+test('reuses durable parts without background polling, revalidates on visibility return after ttl, refreshes visible live data, and retires reads on disposal', async () => {
   vi.useFakeTimers()
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
   let revision: string | null = 'r1'
   let label = 'old'
   const fetch = vi.fn((_route: string, init: RequestInit) => {
@@ -120,27 +121,58 @@ test('reuses durable parts, refreshes visible live data, and retires the cache a
   const m = await open('cot')
   expect(m.container.textContent).toContain('old')
   expect(fetch).toHaveBeenCalledTimes(2)
+
   revision = 'r2'
   label = 'revised'
+  await act(async () => { await vi.advanceTimersByTimeAsync(ttl / 2) })
+  expect(fetch).toHaveBeenCalledTimes(2)
+  visibility.mockReturnValue('hidden')
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  visibility.mockReturnValue('visible')
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(fetch).toHaveBeenCalledTimes(2)
+
   await act(async () => { await vi.advanceTimersByTimeAsync(ttl) })
+  expect(fetch).toHaveBeenCalledTimes(2)
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
   expect(m.container.textContent).toContain('revised')
+  expect(fetch).toHaveBeenCalledTimes(3)
+
   revision = null
-  label = 'live'
+  label = 'live-1'
   await act(async () => { await vi.advanceTimersByTimeAsync(ttl) })
-  expect(m.container.textContent).toContain('live')
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(m.container.textContent).toContain('live-1')
+  expect(fetch).toHaveBeenCalledTimes(4)
+
+  label = 'live-2'
+  await act(async () => { await vi.advanceTimersByTimeAsync(ANALYSIS_LIVE_REFRESH_MS) })
+  expect(m.container.textContent).toContain('live-2')
+  expect(fetch).toHaveBeenCalledTimes(5)
+
+  label = 'live-3'
+  visibility.mockReturnValue('hidden')
+  await act(async () => { await vi.advanceTimersByTimeAsync(ANALYSIS_LIVE_REFRESH_MS) })
+  expect(fetch).toHaveBeenCalledTimes(5)
+  visibility.mockReturnValue('visible')
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(m.container.textContent).toContain('live-3')
+  expect(fetch).toHaveBeenCalledTimes(6)
+
   await m.unmount()
   const fresh = await open('cot')
-  expect(fetch).toHaveBeenCalledTimes(5)
+  expect(fetch).toHaveBeenCalledTimes(7)
   const signal = fetch.mock.calls.at(-1)?.[1].signal
   disposeRetention()
   expect(signal?.aborted).toBe(true)
-  await act(async () => { await vi.advanceTimersByTimeAsync(ttl * 2) })
-  expect(fetch).toHaveBeenCalledTimes(5)
+  await act(async () => { await vi.advanceTimersByTimeAsync(ANALYSIS_LIVE_REFRESH_MS * 2) })
+  expect(fetch).toHaveBeenCalledTimes(7)
   await fresh.unmount()
   revision = ''
   await (await open('cot')).unmount()
   await (await open('cot')).unmount()
-  expect(fetch).toHaveBeenCalledTimes(7)
+  expect(fetch).toHaveBeenCalledTimes(9)
+  visibility.mockRestore()
 })
 
 test('expires individual parts and evicts the least recently used session past eight', async () => {
@@ -216,6 +248,10 @@ test('useAnalysisBundle fetches all parts in one call, caches durable bundles, r
   fetch.mockResolvedValueOnce(Response.json({ ok: true, value: { version: 1, sessionId: 'b3b', revision: 'rev-partial', parts: { cot: fullParts.cot } } }))
   await m2.update(h(BundleProbe, { id: 'b3b', enabled: true }))
   expect(m2.container.textContent).toBe('ready')
+  const callsAfterPartial = fetch.mock.calls.length
+  await m2.update(h(BundleProbe, { id: 'b3b', enabled: false }))
+  await m2.update(h(BundleProbe, { id: 'b3b', enabled: true }))
+  expect(fetch).toHaveBeenCalledTimes(callsAfterPartial + 1)
 
   fetch.mockResolvedValueOnce(Response.json({ ok: true, value: null }))
   await m2.update(h(BundleProbe, { id: 'b3', enabled: true }))

@@ -26,7 +26,7 @@ const OVERVIEW_ROUTE = 'api/dsh-context/overview'
 
 const BACKFILL_ROUTE = 'api/dsh-context/backfill'
 
-const POLL_MS = 30_000
+const POLL_MS = 120_000
 
 interface Modules {
   source: typeof import('../../src/client/overviewSource')

@@ -416,16 +416,16 @@ test('refreshes remote status in a visible overview without overlapping capabili
     summary: panelSummaryRaw({ sourceCounts: {}, hostCounts: { runner: 1 } }) as unknown as NonNullable<Parameters<typeof OverviewSources>[0]['summary']>,
     source: 'all', host: 'all', onChange: vi.fn(), onHostChange: vi.fn(), t: makeKit().t,
   }))
-  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
   expect(fetch).toHaveBeenCalledTimes(1)
   await act(async () => {
     resolve(Response.json({ ok: true, value: { sources: [] } }))
   })
   visibility.mockReturnValue('hidden')
-  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
   expect(fetch).toHaveBeenCalledTimes(1)
   visibility.mockReturnValue('visible')
-  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
   expect(query(m.container, 'button[title="Remote host offline"]').getAttribute('aria-label')).toBe('Runner 1')
   await m.unmount()
   visibility.mockRestore()
@@ -505,12 +505,19 @@ test('renders remote sync progress phases, fast-polls while syncing, invalidates
   vi.useFakeTimers()
   const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
   const invalidated = vi.fn()
-  const stop = subscribeInvalidations(event => { if (event.kind === 'overview') invalidated() })
+  const headsInvalidated = vi.fn()
+  const stop = subscribeInvalidations(event => {
+    if (event.kind === 'overview') invalidated()
+    if (event.kind === 'heads') headsInvalidated()
+  })
   const responses = [
     [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'idle' }],
     [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'connecting' }],
     [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'listing' }],
     [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'metadata', syncedFiles: 10, totalFiles: 40 }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'metadata', syncedFiles: 20, totalFiles: 40 }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'metadata', syncedFiles: 30, totalFiles: 40 }],
+    [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'metadata', syncedFiles: 40, totalFiles: 40 }],
     [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'syncing', phase: 'transcripts', syncedFiles: 3, totalFiles: 6 }],
     [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'offline' }],
     [{ hostId: 'citrus', label: 'Citrus', transport: 'relay', status: 'offline' }],
@@ -535,6 +542,7 @@ test('renders remote sync progress phases, fast-polls while syncing, invalidates
   await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
   expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Connecting to Citrus')
   expect(invalidated).toHaveBeenCalledTimes(1)
+  expect(headsInvalidated).toHaveBeenCalledTimes(1)
 
   await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
   expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Listing sessions on Citrus')
@@ -543,11 +551,17 @@ test('renders remote sync progress phases, fast-polls while syncing, invalidates
   await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
   expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Syncing Citrus metadata (10/40)')
   expect((query(m.container, '.lc-ext-sync-fill') as HTMLElement).style.width).toBe('25%')
-  expect(invalidated).toHaveBeenCalledTimes(2)
+  expect(invalidated).toHaveBeenCalledTimes(1)
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(7_500) })
+  expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Syncing Citrus metadata (40/40)')
+  expect(invalidated).toHaveBeenCalledTimes(1)
 
   await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
   expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Syncing Citrus transcripts (3/6)')
   expect((query(m.container, '.lc-ext-sync-fill') as HTMLElement).style.width).toBe('50%')
+  expect(invalidated).toHaveBeenCalledTimes(2)
+  expect(headsInvalidated).toHaveBeenCalledTimes(2)
 
   await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
   expect(text(query(m.container, '.lc-ext-sync-text'))).toContain('Could not reach Citrus')

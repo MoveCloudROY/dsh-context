@@ -18,6 +18,7 @@ import type { OrchestratorNode, OrchestratorSnapshot } from './types'
 
 const SCAN_TTL_MS = 20_000
 const IDLE_MS = 20_000
+const REMOTE_REFRESH_MS = 300_000
 const HARNESS_SOURCES = new Set<ExternalSourceKind>(['claude', 'codex', 'antigravity'])
 const PASEO_SOURCE = new Set<ExternalSourceKind>(['paseo'])
 
@@ -167,21 +168,23 @@ export class ExternalCorpus {
     this.remoteRefresh = refresh
     if (!same) this.configureRemotes(mirrors, parseRemotePaseoConfig(raw))
     if (raw === '' && !saved) {
-      refresh.expires = Date.now() + SCAN_TTL_MS
+      refresh.expires = Date.now() + REMOTE_REFRESH_MS
       return
     }
     const { signal } = controller
+    let resolved = false
     void (async () => {
       try {
         const specs = await this.resolveRemotes(raw, saved, signal).catch(() => undefined)
         if (signal.aborted) return
+        resolved = specs !== undefined
         const resolvedSaved = !refresh.ready
         refresh.ready = true
         this.configureRemotes(mirrors, specs, resolvedSaved)
         if (forceHost !== undefined) await mirrors.syncHost(forceHost, { force: true, signal })
         else await mirrors.syncAll({ signal })
       } finally {
-        refresh.expires = Date.now() + SCAN_TTL_MS
+        refresh.expires = Date.now() + (resolved ? REMOTE_REFRESH_MS : SCAN_TTL_MS)
       }
     })().catch(() => {})
   }
@@ -327,9 +330,6 @@ export class ExternalCorpus {
     return session?.fidelity === 'metadata-only' ? undefined : session
   }
 
-  async read(): Promise<ExternalOverview | undefined> {
-    const scope = this.scopeOf()
-    if (scope === undefined) return
   cachedHeads(ids: ReadonlySet<string>): Promise<Map<string, SessionMaterialization>> {
     if (this.disposed || !externalEnabled(this.config)) return Promise.resolve(new Map<string, SessionMaterialization>())
     const scope = this.scope
@@ -338,6 +338,9 @@ export class ExternalCorpus {
     return loadCachedExternalHeads(wanted)
   }
 
+  async read(): Promise<ExternalOverview | undefined> {
+    const scope = this.scopeOf()
+    if (scope === undefined) return
     const state = await (scope.overview ??= this.run(scope, () => this.materialize(scope)).catch((error: unknown) => {
       delete scope.overview
       if (!scope.controller.signal.aborted) throw error

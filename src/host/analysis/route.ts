@@ -152,6 +152,7 @@ async function analyzeSession(
     const additions: Parts = {}
     const parts: Parts = {}
     let delegationKey = cached?.delegationKey
+    let durable = revision !== undefined
     let computed = false
     async function serve<P extends AnalysisPart>(part: P, key: string | undefined, analyze: () => Required<Parts>[P]): Promise<void> {
       const previous = cached?.parts[part]
@@ -163,7 +164,10 @@ async function analyzeSession(
       const result = analyze()
       computed = true
       parts[part] = result
-      if (key === undefined) return
+      if (key === undefined) {
+        durable = false
+        return
+      }
       additions[part] = result
       if (part === 'delegation') delegationKey = key
     }
@@ -199,7 +203,7 @@ async function analyzeSession(
         cache.touch()
       }
     }
-    return { version: ANALYSIS_VERSION, sessionId, parts, ...(revision === undefined ? {} : { revision }) }
+    return { version: ANALYSIS_VERSION, sessionId, parts, ...(durable && revision !== undefined ? { revision } : {}) }
   } finally {
     release()
   }

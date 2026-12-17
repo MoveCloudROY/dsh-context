@@ -90,7 +90,7 @@ interface SyncProgress {
 
 const MIN_BACKOFF_MS = 30_000
 const MAX_BACKOFF_MS = 300_000
-const PROGRESS_INTERVAL_MS = 250
+const PROGRESS_INTERVAL_MS = 5_000
 const optionalFlags: Partial<Pick<typeof constants, 'O_NOFOLLOW' | 'O_NONBLOCK'>> = constants
 const READ_FLAGS = constants.O_RDONLY | (optionalFlags.O_NOFOLLOW ?? 0) | (optionalFlags.O_NONBLOCK ?? 0)
 const APPEND_FLAGS = constants.O_WRONLY | constants.O_APPEND | (optionalFlags.O_NOFOLLOW ?? 0)
@@ -600,6 +600,17 @@ export class RemoteMirrorManager {
     }
   }
 
+  #progressReporter(host: HostState, progress: SyncProgress, signal: AbortSignal): () => Promise<void> {
+    let lastProgress = -Infinity
+    return async () => {
+      const now = this.#now()
+      if (now - lastProgress < PROGRESS_INTERVAL_MS) return
+      lastProgress = now
+      await this.#checkpoint(host, progress, signal)
+      this.#notify(host.spec.id, this.#onProgress)
+    }
+  }
+
   async #drainUrgent(
     host: HostState,
     transport: RemoteTransport,
@@ -665,21 +676,14 @@ export class RemoteMirrorManager {
     const transcriptEntries = cache.entries ?? await listFiles(transport, signal, TRANSCRIPT_PREFIXES)
     const transcripts = await selectTranscripts(host, transport, transcriptEntries, priority, signal, this.#catalogEdges)
     this.#setProgress(host, 'transcripts', 0, transcripts.length)
-    let lastProgress = -Infinity
+    const reportProgress = this.#progressReporter(host, progress, signal)
     let syncedTranscripts = 0
     for (const entry of transcripts) {
       await this.#drainUrgent(host, transport, progress, signal, cache)
       const updated = await this.#syncFile(host, transport, entry, progress, signal)
       syncedTranscripts++
       this.#setProgress(host, 'transcripts', syncedTranscripts, transcripts.length)
-      if (updated) {
-        const now = this.#now()
-        if (now - lastProgress >= PROGRESS_INTERVAL_MS) {
-          lastProgress = now
-          await this.#checkpoint(host, progress, signal)
-          this.#notify(host.spec.id, this.#onProgress)
-        }
-      }
+      if (updated) await reportProgress()
     }
     await this.#drainUrgent(host, transport, progress, signal, cache)
     await this.#evict(host, progress, signal)
@@ -709,6 +713,7 @@ export class RemoteMirrorManager {
     }
     this.#setProgress(host, 'metadata', completed, entries.length)
     const fallback: RemoteFileEntry[] = []
+    const reportProgress = this.#progressReporter(host, progress, signal)
     if (transport.readBatch !== undefined) {
       const small = pending.filter(entry => entry.size <= 16_384)
       for (const entry of pending) {
@@ -757,27 +762,18 @@ export class RemoteMirrorManager {
         cursor += lastIdx + 1
         completed += received.size
         this.#setProgress(host, 'metadata', completed, entries.length)
-        await this.#checkpoint(host, progress, signal)
-        this.#notify(host.spec.id, this.#onProgress)
+        await reportProgress()
         await this.#drainUrgent(host, transport, progress, signal, cache)
       }
     } else {
       for (const entry of pending) fallback.push(entry)
     }
-    let lastProgress = -Infinity
     for (const entry of fallback) {
       await this.#drainUrgent(host, transport, progress, signal, cache)
       const updated = await this.#syncFile(host, transport, entry, progress, signal)
       completed++
       this.#setProgress(host, 'metadata', completed, entries.length)
-      if (updated) {
-        const now = this.#now()
-        if (now - lastProgress >= PROGRESS_INTERVAL_MS) {
-          lastProgress = now
-          await this.#checkpoint(host, progress, signal)
-          this.#notify(host.spec.id, this.#onProgress)
-        }
-      }
+      if (updated) await reportProgress()
     }
   }
 

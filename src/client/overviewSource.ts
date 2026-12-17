@@ -15,7 +15,7 @@ import {
   SESSION_SOURCES, sourceCountsOf,
 } from './externalSources'
 
-const POLL_MS = 30_000
+const POLL_MS = 120_000
 
 const REFRESH_COALESCE_MS = 250
 

@@ -18,9 +18,19 @@ interface SourceFilterProps {
   t: Translate
 }
 
+const PROGRESS_INVALIDATE_MS = 15_000
+const FAST_POLL_MS = 2_500
+const IDLE_POLL_MS = 120_000
+
+function remoteStateKey(remotes: readonly RemoteHostSummary[]): string {
+  return remotes
+    .map(remote => `${remote.hostId}:${remote.status}:${remote.lastSyncAt ?? ''}`)
+    .join('|')
+}
+
 function remoteProgressKey(remotes: readonly RemoteHostSummary[]): string {
   return remotes
-    .map(remote => `${remote.hostId}:${remote.status}:${remote.lastSyncAt ?? ''}:${remote.syncedFiles ?? 0}`)
+    .map(remote => `${remote.hostId}:${remote.syncedFiles ?? 0}`)
     .join('|')
 }
 
@@ -150,7 +160,9 @@ export function OverviewSources({
   const knownRemotes = remotes.length > 0 || hasHostCounts || hasHostLabels
   const fast = syncing || followUp > 0
   const inFlight = useRef<AbortController | null>(null)
-  const lastRemoteKey = useRef('')
+  const lastRemoteState = useRef('')
+  const lastRemoteProgress = useRef('')
+  const lastInvalidateAt = useRef(0)
   const refresh = useCallback(async (syncHost?: string): Promise<void> => {
     if (inFlight.current !== null && syncHost === undefined) return
     inFlight.current?.abort()
@@ -167,15 +179,30 @@ export function OverviewSources({
     } else {
       setFollowUp(n => Math.max(0, n - 1))
     }
-    const nextKey = remoteProgressKey(next.remotes)
-    if (lastRemoteKey.current !== '' && nextKey !== lastRemoteKey.current) invalidate('overview')
-    lastRemoteKey.current = nextKey
+    const nextState = remoteStateKey(next.remotes)
+    const nextProgress = remoteProgressKey(next.remotes)
+    if (lastRemoteState.current !== '') {
+      const now = Date.now()
+      const stateChanged = nextState !== lastRemoteState.current
+      const progressDue = nextProgress !== lastRemoteProgress.current && now - lastInvalidateAt.current >= PROGRESS_INVALIDATE_MS
+      if (stateChanged || progressDue) {
+        invalidate('overview')
+        invalidate('heads')
+        lastInvalidateAt.current = now
+        lastRemoteProgress.current = nextProgress
+      }
+    } else {
+      lastRemoteProgress.current = nextProgress
+    }
+    lastRemoteState.current = nextState
   }, [])
   useEffect(() => {
     if (!available) {
       setCapabilities(EMPTY_CAPABILITIES)
       setFollowUp(0)
-      lastRemoteKey.current = ''
+      lastRemoteState.current = ''
+      lastRemoteProgress.current = ''
+      lastInvalidateAt.current = 0
       return
     }
     setFollowUp(hasRemoteConfig ? 2 : 0)
@@ -189,7 +216,7 @@ export function OverviewSources({
     if (!available || (!knownRemotes && !fast)) return
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') void refresh()
-    }, fast ? 2_500 : 30_000)
+    }, fast ? FAST_POLL_MS : IDLE_POLL_MS)
     return () => { clearInterval(timer) }
   }, [available, knownRemotes, fast, refresh])
 

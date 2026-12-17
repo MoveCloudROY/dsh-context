@@ -17,19 +17,30 @@ interface CachedSession {
   expires: Partial<Record<AnalysisPart, number>>
 }
 
-interface ReadState<P extends AnalysisPart> {
+interface ReadState<T> {
   key: string
-  data: Parts[P] | null
+  value: T | null
   error: boolean
 }
 
-interface BundleState {
-  key: string
-  parts: Partial<Parts> | null
-  error: boolean
+interface ReadResult<T> {
+  value: T
+  revision: unknown
+}
+
+interface CacheHit<T> {
+  value: T
+  expiresAt: number
+}
+
+interface ReadHooks<T> {
+  read: (signal: AbortSignal) => Promise<ReadResult<T> | null>
+  store: (revision: string, value: T) => void
+  cachedHit: () => CacheHit<T> | null
 }
 
 const TTL = RETENTION.analysisParts.ttlMs
+export const ANALYSIS_LIVE_REFRESH_MS = 60_000
 const collections = {
   cot: ['findings'],
   semantics: ['interactions', 'steps'],
@@ -64,17 +75,17 @@ function validatePart<P extends AnalysisPart>(part: P, raw: unknown): Parts[P] |
   return data as unknown as Parts[P]
 }
 
-function readPart<P extends AnalysisPart>(id: string, part: P, signal: AbortSignal) {
+function readPart<P extends AnalysisPart>(id: string, part: P, signal: AbortSignal): Promise<ReadResult<Parts[P]> | null> {
   return postRoute(ANALYSIS_ROUTE, { sessionId: id, parts: [part] }, (value) => {
     const wire = asRecord(value)
     if (wire?.version !== ANALYSIS_VERSION || wire.sessionId !== id) return null
     const data = validatePart(part, asRecord(wire.parts)?.[part])
     if (data === null) return null
-    return { data, revision: wire.revision }
+    return { value: data, revision: wire.revision }
   }, { signal, label: 'analysis' })
 }
 
-function readBundle(id: string, requested: readonly AnalysisPart[], signal: AbortSignal) {
+function readBundle(id: string, requested: readonly AnalysisPart[], signal: AbortSignal): Promise<ReadResult<Partial<Parts>> | null> {
   return postRoute(ANALYSIS_ROUTE, { sessionId: id, parts: requested }, (value) => {
     const wire = asRecord(value)
     if (wire?.version !== ANALYSIS_VERSION || wire.sessionId !== id) return null
@@ -90,18 +101,20 @@ function readBundle(id: string, requested: readonly AnalysisPart[], signal: Abor
       validCount++
     }
     if (validCount === 0) return null
-    return { parts, revision: wire.revision }
+    return { value: parts, revision: wire.revision }
   }, { signal, label: 'analysis' })
 }
 
-export function useAnalysisPart<P extends AnalysisPart>(sessionId: string, part: P, enabled: boolean) {
-  const [retryState, setRetryState] = useState({ sessionId, part, count: 0 })
-  if (retryState.sessionId !== sessionId || retryState.part !== part) setRetryState({ sessionId, part, count: 0 })
+function useAnalysisRead<T>(sessionId: string, scope: string, enabled: boolean, hooks: ReadHooks<T>) {
+  const [retryState, setRetryState] = useState({ sessionId, scope, count: 0 })
+  if (retryState.sessionId !== sessionId || retryState.scope !== scope) setRetryState({ sessionId, scope, count: 0 })
   const attempt = retryState.count
-  const [state, setState] = useState<ReadState<P> | null>(null)
+  const [state, setState] = useState<ReadState<T> | null>(null)
   const active = enabled && sessionId !== ''
-  const key = JSON.stringify([sessionId, part, attempt, active])
+  const key = JSON.stringify([sessionId, scope, attempt, active])
   const current = active && state?.key === key ? state : null
+  const hooksRef = useRef(hooks)
+  hooksRef.current = hooks
 
   useEffect(() => {
     if (!active) {
@@ -111,116 +124,107 @@ export function useAnalysisPart<P extends AnalysisPart>(sessionId: string, part:
     const controller = new AbortController()
     const { signal } = controller
     let timer: ReturnType<typeof setTimeout> | undefined
+    let expiresAt: number | undefined
+    let livePending = false
+    const clear = (): void => {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    const scheduleLive = (): void => {
+      clear()
+      timer = setTimeout(() => {
+        timer = undefined
+        if (document.visibilityState === 'visible') load()
+        else livePending = true
+      }, ANALYSIS_LIVE_REFRESH_MS)
+    }
     const load = (): void => {
-      void readPart(sessionId, part, signal).then((result) => {
+      livePending = false
+      expiresAt = undefined
+      clear()
+      void hooksRef.current.read(signal).then((result) => {
         if (signal.aborted) return
-        if (typeof result?.revision === 'string' && result.revision !== '') {
-          storePart(sessionId, part, result.revision, result.data)
+        if (result !== null && typeof result.revision === 'string' && result.revision !== '') {
+          hooksRef.current.store(result.revision, result.value)
+          expiresAt = Date.now() + TTL
         } else {
           cache?.delete(sessionId)
+          if (result !== null) scheduleLive()
         }
-        setState({ key, data: result?.data ?? null, error: false })
-        timer = setTimeout(load, TTL)
+        setState({ key, value: result === null ? null : result.value, error: false })
       }, () => {
         if (signal.aborted) return
-        setState({ key, data: null, error: true })
+        setState({ key, value: null, error: true })
       })
     }
+    const onVisibility = (): void => {
+      if (document.visibilityState !== 'visible') return
+      if (livePending || (expiresAt !== undefined && Date.now() >= expiresAt)) load()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
 
-    const cached = cache?.get(sessionId)
-    const data = cached?.parts[part]
-    const remaining = (cached?.expires[part] ?? 0) - Date.now()
-    if (attempt === 0 && data !== undefined && remaining > 0) {
-      setState({ key, data, error: false })
-      timer = setTimeout(load, remaining)
+    const hit = attempt === 0 ? hooksRef.current.cachedHit() : null
+    if (hit !== null) {
+      expiresAt = hit.expiresAt
+      setState({ key, value: hit.value, error: false })
     } else {
       load()
     }
 
     const stop = (): void => {
       controller.abort()
-      clearTimeout(timer)
+      clear()
+      document.removeEventListener('visibilitychange', onVisibility)
     }
     const unregister = registerRetentionCleanup(stop)
     return () => {
       unregister()
       stop()
     }
-  }, [active, attempt, key, part, sessionId])
+  }, [active, attempt, key, sessionId])
 
-  const retry = (): void => { setRetryState({ sessionId, part, count: attempt + 1 }) }
-  return { data: current?.data ?? null, loading: active && current === null, error: current?.error ?? false, retry }
+  const retry = (): void => { setRetryState({ sessionId, scope, count: attempt + 1 }) }
+  return { value: current?.value ?? null, loading: active && current === null, error: current?.error ?? false, retry }
+}
+
+export function useAnalysisPart<P extends AnalysisPart>(sessionId: string, part: P, enabled: boolean) {
+  const { value, loading, error, retry } = useAnalysisRead<Parts[P]>(sessionId, part, enabled, {
+    read: signal => readPart(sessionId, part, signal),
+    store: (revision, data) => { storePart(sessionId, part, revision, data) },
+    cachedHit: () => {
+      const cached = cache?.get(sessionId)
+      const data = cached?.parts[part]
+      const expiresAt = cached?.expires[part] ?? 0
+      return data !== undefined && expiresAt > Date.now() ? { value: data, expiresAt } : null
+    },
+  })
+  return { data: value, loading, error, retry }
 }
 
 export function useAnalysisBundle(sessionId: string, enabled: boolean, requested: readonly AnalysisPart[] = ANALYSIS_PARTS) {
   const partKey = requested.join(',')
-  const [retryState, setRetryState] = useState({ sessionId, partKey, count: 0 })
-  if (retryState.sessionId !== sessionId || retryState.partKey !== partKey) setRetryState({ sessionId, partKey, count: 0 })
-  const attempt = retryState.count
-  const [state, setState] = useState<BundleState | null>(null)
-  const active = enabled && sessionId !== ''
-  const key = JSON.stringify([sessionId, partKey, attempt, active])
-  const current = active && state?.key === key ? state : null
-
-  useEffect(() => {
-    if (!active) {
-      setState(null)
-      return
-    }
-    const controller = new AbortController()
-    const { signal } = controller
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const load = (): void => {
-      void readBundle(sessionId, requested, signal).then((result) => {
-        if (signal.aborted) return
-        if (result !== null && typeof result.revision === 'string' && result.revision !== '') {
-          for (const part of requested) {
-            const val = result.parts[part]
-            if (val !== undefined) storePart(sessionId, part, result.revision, val as never)
-          }
-        } else {
-          cache?.delete(sessionId)
-        }
-        setState({ key, parts: result?.parts ?? null, error: false })
-        timer = setTimeout(load, TTL)
-      }, () => {
-        if (signal.aborted) return
-        setState({ key, parts: null, error: true })
-      })
-    }
-
-    const cached = cache?.get(sessionId)
-    const now = Date.now()
-    let minRemaining = Infinity
-    let allCached = cached !== undefined
-    for (const part of requested) {
-      const rem = (cached?.expires[part] ?? 0) - now
-      if (cached?.parts[part] === undefined || rem <= 0) {
-        allCached = false
-        break
+  const { value, loading, error, retry } = useAnalysisRead<Partial<Parts>>(sessionId, partKey, enabled, {
+    read: signal => readBundle(sessionId, requested, signal),
+    store: (revision, parts) => {
+      for (const part of requested) {
+        const val = parts[part]
+        if (val !== undefined) storePart(sessionId, part, revision, val as never)
       }
-      if (rem < minRemaining) minRemaining = rem
-    }
-    if (attempt === 0 && allCached && cached !== undefined) {
-      setState({ key, parts: { ...cached.parts }, error: false })
-      timer = setTimeout(load, minRemaining)
-    } else {
-      load()
-    }
-
-    const stop = (): void => {
-      controller.abort()
-      clearTimeout(timer)
-    }
-    const unregister = registerRetentionCleanup(stop)
-    return () => {
-      unregister()
-      stop()
-    }
-  }, [active, attempt, key, partKey, sessionId])
-
-  const retry = (): void => { setRetryState({ sessionId, partKey, count: attempt + 1 }) }
-  return { parts: current?.parts ?? null, loading: active && current === null, error: current?.error ?? false, retry }
+    },
+    cachedHit: () => {
+      const cached = cache?.get(sessionId)
+      if (cached === undefined) return null
+      const now = Date.now()
+      let minExpires = Infinity
+      for (const part of requested) {
+        const exp = cached.expires[part] ?? 0
+        if (exp <= now) return null
+        if (exp < minExpires) minExpires = exp
+      }
+      return { value: { ...cached.parts }, expiresAt: minExpires }
+    },
+  })
+  return { parts: value, loading, error, retry }
 }
 
 export function requestSemanticAi(
