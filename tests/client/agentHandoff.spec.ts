@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, test, vi } from 'vitest'
-import { launchAgentDiagnosis, resolveTargetWorkspace, seedSessionDraft } from '../../src/client/agentHandoff'
+import {
+  appendLiveDraft, appendSessionDraft, createAgentSession, focusSessionInput, launchAgentDiagnosis,
+  readSessionDraftText, resetAgentHandoff, resolveTargetWorkspace, retainAgentSession, seedSessionDraft, sessionExists,
+} from '../../src/client/agentHandoff'
+import { disposeRetention } from '../../src/client/retention'
 import type { ClientCtx } from '../../src/client/dshFaces'
 
 const PROMPT = 'Diagnose context growth.\nCite the relevant steps.'
@@ -19,8 +23,8 @@ function storedDraft(sessionId: string): unknown {
   return JSON.parse(localStorage.getItem(`dsh.conversation.${sessionId}`) ?? 'null')
 }
 
-beforeEach(() => { localStorage.clear() })
-afterEach(() => { vi.unstubAllGlobals() })
+beforeEach(() => { localStorage.clear(); resetAgentHandoff() })
+afterEach(() => { vi.unstubAllGlobals(); resetAgentHandoff() })
 
 describe('resolveTargetWorkspace', () => {
   test('prefers native membership over a matching directory or explicit cwd', () => {
@@ -293,5 +297,257 @@ describe('launchAgentDiagnosis', () => {
     assert.deepEqual(openSession.mock.calls, [])
     assert.deepEqual(writeText.mock.calls, [])
     assert.equal(localStorage.length, 0)
+  })
+
+  test('reuses the active sidebar diagnostic session for the same source and appends evidence', async () => {
+    const create = vi.fn(async () => 'diag-1')
+    const openResource = vi.fn()
+    const insertQuote = vi.fn(() => true)
+    const scope = vi.fn((id: string) => ({ sessionId: id }))
+    const focus = vi.fn()
+    const sessions = {
+      create,
+      scope,
+      list: { getSnapshot: () => ({ phase: 'ready', byId: { 'diag-1': { id: 'diag-1' } } }) },
+    }
+    const conversation = { input: { for: () => ({ insertQuote, focus }) } }
+    const ctx = client({ sessions, conversation, sidebarRight: { openResource } })
+    const summary = { label: 'Finding', title: 'Loop · Step 2', body: 'Repeated bash failure' }
+
+    const first = await launchAgentDiagnosis(ctx, { sourceSessionId: 'src-a', prompt: 'First brief', preferSidebar: true })
+    assert.deepEqual(first, { ok: true, sessionId: 'diag-1', placement: 'sidebar', draftApplied: true })
+    const second = await launchAgentDiagnosis(ctx, {
+      sourceSessionId: 'src-a', prompt: 'Second brief', quoteSummary: summary, preferSidebar: true,
+    })
+    assert.deepEqual(second, { ok: true, sessionId: 'diag-1', placement: 'sidebar', draftApplied: true, reused: true })
+    assert.equal(create.mock.calls.length, 1)
+    assert.equal(openResource.mock.calls.length, 2)
+    assert.deepEqual(insertQuote.mock.calls, [['Second brief', summary]])
+    assert.equal(focus.mock.calls.length, 2)
+
+    disposeRetention()
+    const afterDispose = await launchAgentDiagnosis(ctx, {
+      sourceSessionId: 'src-a', prompt: 'After dispose', preferSidebar: true,
+    })
+    assert.deepEqual(afterDispose, { ok: true, sessionId: 'diag-1', placement: 'sidebar', draftApplied: true })
+    assert.equal(create.mock.calls.length, 2)
+    disposeRetention()
+    const afterSecondDispose = await launchAgentDiagnosis(ctx, {
+      sourceSessionId: 'src-a', prompt: 'After second dispose', preferSidebar: true,
+    })
+    assert.deepEqual(afterSecondDispose, { ok: true, sessionId: 'diag-1', placement: 'sidebar', draftApplied: true })
+    assert.equal(create.mock.calls.length, 3)
+  })
+
+  test('applies appended draft after opening a sidebar session without storage', async () => {
+    vi.stubGlobal('localStorage', undefined)
+    let bound = false
+    const create = vi.fn(async () => 'diag-1')
+    const openResource = vi.fn(() => { bound = true })
+    const insertQuote = vi.fn(() => true)
+    const sessions = {
+      create,
+      binding: () => (bound ? { sessionId: 'diag-1' } : undefined),
+      scope: () => (bound ? { sessionId: 'diag-1' } : undefined),
+    }
+    const conversation = {
+      input: {
+        requestDraftInitialization: () => 'applied',
+        for: () => ({ insertQuote }),
+      },
+    }
+    const ctx = client({ sessions, conversation, sidebarRight: { openResource } })
+    await launchAgentDiagnosis(ctx, { sourceSessionId: 'src-b', prompt: 'First', preferSidebar: true })
+    bound = false
+    const reused = await launchAgentDiagnosis(ctx, { sourceSessionId: 'src-b', prompt: 'Second', preferSidebar: true })
+    assert.deepEqual(reused, { ok: true, sessionId: 'diag-1', placement: 'sidebar', draftApplied: true, reused: true })
+    assert.deepEqual(insertQuote.mock.calls, [['Second']])
+  })
+
+  test('drops a remembered sidebar session without mutating it when deleted or re-open throws', async () => {
+    let exists = true
+    const create = vi.fn().mockResolvedValueOnce('diag-1').mockResolvedValueOnce('diag-2').mockResolvedValueOnce('diag-3')
+    const openResource = vi.fn()
+    const sessions = {
+      create,
+      list: { getSnapshot: () => ({ phase: 'ready', byId: exists ? { 'diag-1': {}, 'diag-2': {} } : {} }) },
+    }
+    const ctx = client({ sessions, sidebarRight: { openResource }, uiWorkspace: { openSession: vi.fn() } })
+    await launchAgentDiagnosis(ctx, { sourceSessionId: 'src-c', prompt: 'One', preferSidebar: true })
+    exists = false
+    const second = await launchAgentDiagnosis(ctx, { sourceSessionId: 'src-c', prompt: 'Two', preferSidebar: true })
+    assert.deepEqual(second, { ok: true, sessionId: 'diag-2', placement: 'sidebar', draftApplied: true })
+    exists = true
+    openResource.mockImplementationOnce(() => { throw new Error('Closed') })
+    const third = await launchAgentDiagnosis(ctx, { sourceSessionId: 'src-c', prompt: 'Three', preferSidebar: true })
+    assert.deepEqual(third, { ok: true, sessionId: 'diag-3', placement: 'sidebar', draftApplied: true })
+    assert.deepEqual(storedDraft('diag-2'), { draft: 'Two', view: 'chat' })
+  })
+
+  test('reports sidebar-rejected without opening main when allowMainFallback is false', async () => {
+    const openSession = vi.fn()
+    const ctx = client({
+      sessions: { create: async () => 'diag-fb' },
+      sidebarRight: { openResource: () => { throw new Error('Unsupported') } },
+      uiWorkspace: { openSession },
+    })
+    assert.deepEqual(
+      await launchAgentDiagnosis(ctx, { prompt: PROMPT, preferSidebar: true, allowMainFallback: false }),
+      { ok: false, reason: 'sidebar-rejected', sessionId: 'diag-fb', draftApplied: true },
+    )
+    assert.deepEqual(openSession.mock.calls, [])
+  })
+})
+
+describe('appendSessionDraft, focusSessionInput, sessionExists, retainAgentSession, createAgentSession', () => {
+  test('prefers live insertQuote, then requestDraftInitialization append, then setDraft with focus', () => {
+    const summary = { label: 'Step 1', title: 's1 · seq 2', body: 'Tokens 100' }
+    const insertQuote = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false).mockImplementationOnce(() => { throw new Error('boom') })
+    const requestDraftInitialization = vi.fn().mockReturnValueOnce('applied').mockReturnValueOnce('preserved')
+    const setDraft = vi.fn()
+    const focus = vi.fn()
+    let phase: string | undefined = 'plain'
+    let currentDraft: unknown = 'Existing draft'
+    const facade = {
+      insertQuote,
+      setDraft,
+      focus,
+      state: { getSnapshot: () => ({ phase, draft: currentDraft }) },
+    }
+    const ctx = client({
+      sessions: { scope: () => ({ sessionId: 's1' }), binding: () => ({ sessionId: 's1' }) },
+      conversation: { input: { for: () => facade, requestDraftInitialization } },
+    })
+
+    assert.equal(appendSessionDraft(ctx, 's1', 'First', summary), true)
+    assert.deepEqual(insertQuote.mock.calls, [['First', summary]])
+    assert.equal(localStorage.getItem('dsh.conversation.s1'), null)
+
+    assert.equal(appendLiveDraft(ctx, 's1', 'Second'), true)
+    assert.deepEqual(requestDraftInitialization.mock.calls, [[{ sessionId: 's1' }, { prompt: 'Second', whenDraftExists: 'append' }]])
+    assert.equal(focus.mock.calls.length, 1)
+
+    assert.equal(appendLiveDraft(ctx, 's1', 'Third'), true)
+    assert.deepEqual(setDraft.mock.calls, [['Existing draft\n\nThird']])
+    assert.equal(focus.mock.calls.length, 2)
+
+    currentDraft = '   '
+    phase = undefined
+    const noQuoteCtx = client({
+      sessions: { scope: () => ({ sessionId: 's1' }) },
+      conversation: { input: { for: () => ({ setDraft, state: { getSnapshot: () => ({ draft: currentDraft }) } }) } },
+    })
+    assert.equal(appendLiveDraft(noQuoteCtx, 's1', 'Fourth'), true)
+    assert.deepEqual(setDraft.mock.calls[1], ['Fourth'])
+
+    const busyCtx = client({
+      sessions: { scope: () => ({ sessionId: 's1' }) },
+      conversation: { input: { for: () => ({ setDraft, state: { getSnapshot: () => ({ phase: 'submitting', draft: '' }) } }) } },
+    })
+    assert.equal(appendLiveDraft(busyCtx, 's1', 'Blocked'), false)
+
+    const throwingSetCtx = client({
+      sessions: { scope: () => ({ sessionId: 's1' }) },
+      conversation: { input: { for: () => ({ setDraft: () => { throw new Error('locked') } }) } },
+    })
+    assert.equal(appendLiveDraft(throwingSetCtx, 's1', 'Fail'), false)
+  })
+
+  test('appends to persisted plain string and DraftSnapshot drafts when unbound', () => {
+    const empty = client()
+    assert.equal(appendSessionDraft(empty, 's1', 'Line 1'), true)
+    assert.deepEqual(storedDraft('s1'), { draft: 'Line 1', view: 'chat' })
+
+    assert.equal(appendSessionDraft(empty, 's1', 'Line 2'), true)
+    assert.deepEqual(storedDraft('s1'), { draft: 'Line 1\n\nLine 2', view: 'chat' })
+
+    localStorage.setItem('dsh.conversation.s2', JSON.stringify({
+      draft: { text: 'Saved', quotes: [{ text: 'Q' }] },
+      view: 'context',
+    }))
+    assert.equal(appendSessionDraft(empty, 's2', 'More'), true)
+    assert.deepEqual(storedDraft('s2'), {
+      draft: { text: 'Saved\n\nMore', quotes: [{ text: 'Q' }] },
+      view: 'chat',
+    })
+
+    localStorage.setItem('dsh.conversation.s3', JSON.stringify({ draft: 123 }))
+    assert.equal(appendSessionDraft(empty, 's3', 'Fresh'), true)
+    assert.deepEqual(storedDraft('s3'), { draft: 'Fresh', view: 'chat' })
+  })
+
+  test('focusSessionInput tolerates missing or throwing facades', () => {
+    assert.equal(focusSessionInput(client(), 's1'), false)
+    assert.equal(focusSessionInput(client({
+      sessions: {},
+      conversation: { input: { for: () => ({ focus: () => {} }) } },
+    }), 's1'), false)
+    assert.equal(focusSessionInput(client({
+      sessions: { scope: () => null },
+      conversation: { input: { for: () => ({ focus: () => {} }) } },
+    }), 's1'), false)
+    assert.equal(focusSessionInput(client({
+      sessions: { scope: () => ({}) },
+      conversation: { input: { for: () => { throw new Error('released') } } },
+    }), 's1'), false)
+    assert.equal(focusSessionInput(client({
+      sessions: { scope: () => ({}) },
+      conversation: { input: { for: () => ({ focus: () => { throw new Error('detached') } }) } },
+    }), 's1'), false)
+    const focus = vi.fn()
+    assert.equal(focusSessionInput(client({
+      sessions: { scope: () => ({}) },
+      conversation: { input: { for: () => ({ focus }) } },
+    }), 's1'), true)
+    assert.equal(focus.mock.calls.length, 1)
+  })
+
+  test('sessionExists checks ready snapshots and fails open when list is absent or loading', () => {
+    assert.equal(sessionExists(client(), 's1'), true)
+    assert.equal(sessionExists(client({ sessions: { list: { getSnapshot: () => ({ phase: 'loading', byId: {} }) } } }), 's1'), true)
+    assert.equal(sessionExists(client({ sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: {} }) } } }), 's1'), false)
+    assert.equal(sessionExists(client({ sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: { s1: {} } }) } } }), 's1'), true)
+    assert.equal(sessionExists(client({ sessions: { list: { getSnapshot: () => { throw new Error('bad') } } } }), 's1'), true)
+  })
+
+  test('retainAgentSession forwards options and validates release handle', () => {
+    const release = vi.fn()
+    const retain = vi.fn(() => ({ sessionId: 's1', release }))
+    const ref = retainAgentSession(client({ sessions: { retain } }), 's1')
+    assert.notEqual(ref, null)
+    assert.deepEqual(retain.mock.calls, [['s1', { source: 'dsh-context', facets: { conversation: true } }]])
+    assert.equal(retainAgentSession(client(), 's1'), null)
+    assert.equal(retainAgentSession(client({ sessions: { retain: () => ({}) } }), 's1'), null)
+    assert.equal(retainAgentSession(client({ sessions: { retain: () => { throw new Error('err') } } }), 's1'), null)
+  })
+
+  test('readSessionDraftText reads live input state or falls back to stored draft shapes', () => {
+    const liveCtx = client({
+      sessions: { scope: () => ({}) },
+      conversation: { input: { for: () => ({ state: { getSnapshot: () => ({ draft: 'Live text' }) } }) } },
+    })
+    assert.equal(readSessionDraftText(liveCtx, 's1'), 'Live text')
+
+    const throwingLive = client({
+      sessions: { scope: () => ({}) },
+      conversation: { input: { for: () => ({ state: { getSnapshot: () => { throw new Error('boom') } } }) } },
+    })
+    localStorage.setItem('dsh.conversation.s1', JSON.stringify({ draft: 'Stored text' }))
+    assert.equal(readSessionDraftText(throwingLive, 's1'), 'Stored text')
+
+    const nonStringLive = client({
+      sessions: { scope: () => ({}) },
+      conversation: { input: { for: () => ({ state: {} }) } },
+    })
+    localStorage.setItem('dsh.conversation.s2', JSON.stringify({ draft: { text: 'Snapshot text' } }))
+    assert.equal(readSessionDraftText(nonStringLive, 's2'), 'Snapshot text')
+
+    localStorage.setItem('dsh.conversation.s3', JSON.stringify({ draft: 42 }))
+    assert.equal(readSessionDraftText(client(), 's3'), null)
+    assert.equal(readSessionDraftText(client(), 'missing'), null)
+  })
+
+  test('createAgentSession reports unavailable when sessions service is missing', async () => {
+    assert.deepEqual(await createAgentSession(client()), { ok: false, reason: 'unavailable' })
   })
 })

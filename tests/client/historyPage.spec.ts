@@ -6,6 +6,7 @@ import { sessionAddressOf, type SessionAddressLike } from '../../src/client/serv
 import { asClientCtx, TestClientCtx } from './helpers/harness'
 import { flush, mount, makeKit } from './helpers/kit'
 import { INSIGHT_PANEL_ID, INSIGHT_PANEL_ORDER, watchInsightPage } from '../../src/client/insightPage'
+import { INSIGHT_AGENT_CHAT_SLOT } from '../../src/client/components/embeddedAgentChat'
 import { createContextSettings } from '../../src/client/settings'
 import { resetSessionWarm, scheduleSessionWarm, useSessionDetailWarm } from '../../src/client/prefetch'
 import { detailStoreOf, resetTimelineDetailStores } from '../../src/client/timelineSource'
@@ -539,7 +540,9 @@ describe('watchInsightPage', () => {
     assert.equal(main[0].registration.name, 'main')
     assert.equal(main[0].registration.key, INSIGHT_PANEL_ID)
     assert.equal(main[0].registration.locale, NS)
+    assert.deepEqual(main[0].registration.children, { [INSIGHT_AGENT_CHAT_SLOT]: { kind: 'single', scope: 'session' } })
     assert.equal(main[0].component, page, 'the page component registered verbatim')
+    assert.equal(ctx.slots.of(INSIGHT_AGENT_CHAT_SLOT).length, 1, 'embedded agent child slot registered')
 
     const entries = ctx.slots.of('sidebar.panellist')
     assert.equal(entries.length, 1, 'the entry rides the sidebar panel list')
@@ -564,6 +567,7 @@ describe('watchInsightPage', () => {
 
     settings.set('insightsEntry', 'hide')
     assert.equal(ctx.slots.of('main').length, 0, 'hiding the entry unwinds the page')
+    assert.equal(ctx.slots.of(INSIGHT_AGENT_CHAT_SLOT).length, 0, 'hiding unwinds the embedded agent slot')
     assert.equal(ctx.slots.of('sidebar.panellist').length, 0, 'hiding unwinds the entry')
 
     settings.set('insightsEntry', 'show')

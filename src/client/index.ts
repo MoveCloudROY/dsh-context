@@ -17,6 +17,7 @@ import { makeContextView } from './components/contextView'
 import { makeContextJumpButton } from './components/contextJump'
 import { makeFleetView } from './components/fleetView'
 import { makeAnalysisView } from './components/analysisView'
+import { ANALYSIS_AGENT_CHAT_SLOT, EmbeddedAgentConversationSlot } from './components/embeddedAgentChat'
 import { watchFleetTab } from './fleetTab'
 import { makeAgentHeads } from './agentHeads'
 import { watchHistoryFaces } from './historyPage'
@@ -106,10 +107,27 @@ function apply(ctx: ClientCtx): void {
     sidebar: () => watchSidebarContextTab(ctx, ContextView, t, NS),
   }), 'dsh-context: placement')
 
-  ctx.effect(() => ctx.slots.inject('conversation.view', () => ctx.slots.register(
-    { name: 'conversation.view', id: 'context-analysis', order: 25, locale: NS, label: () => t('tab.analysis') },
-    props => h(AnalysisView, props),
-  )) as () => void, 'dsh-context: analysis tab')
+  ctx.effect(() => {
+    const disposeView = ctx.slots.inject('conversation.view', () => ctx.slots.register(
+      {
+        name: 'conversation.view',
+        id: 'context-analysis',
+        order: 25,
+        locale: NS,
+        label: () => t('tab.analysis'),
+        children: { [ANALYSIS_AGENT_CHAT_SLOT]: { kind: 'single', scope: 'session' } },
+      },
+      props => h(AnalysisView, props),
+    ))
+    const disposeChat = ctx.slots.inject(ANALYSIS_AGENT_CHAT_SLOT, () => ctx.slots.register(
+      { name: ANALYSIS_AGENT_CHAT_SLOT, locale: NS },
+      EmbeddedAgentConversationSlot,
+    ))
+    return () => {
+      if (typeof disposeChat === 'function') (disposeChat as () => void)()
+      if (typeof disposeView === 'function') (disposeView as () => void)()
+    }
+  }, 'dsh-context: analysis tab')
 
   ctx.effect(() => watchFleetTab(
     ctx,

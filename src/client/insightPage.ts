@@ -1,4 +1,5 @@
 import { createElement as h } from 'react'
+import { EmbeddedAgentConversationSlot, INSIGHT_AGENT_CHAT_SLOT } from './components/embeddedAgentChat'
 import { InsightPanelIcon } from './icon'
 import type { Translate } from './i18n'
 import type { ContextSettings } from './settings'
@@ -21,8 +22,17 @@ export function watchInsightPage(
     () => settings.insightsEntry() === 'show',
     () => [
       ctx.slots.inject('main', () => ctx.slots.register(
-        { name: 'main', key: INSIGHT_PANEL_ID, locale: ns },
+        {
+          name: 'main',
+          key: INSIGHT_PANEL_ID,
+          locale: ns,
+          children: { [INSIGHT_AGENT_CHAT_SLOT]: { kind: 'single', scope: 'session' } },
+        },
         page,
+      )),
+      ctx.slots.inject(INSIGHT_AGENT_CHAT_SLOT, () => ctx.slots.register(
+        { name: INSIGHT_AGENT_CHAT_SLOT, locale: ns },
+        EmbeddedAgentConversationSlot,
       )),
       ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
         { name: 'sidebar.panellist', id: INSIGHT_PANEL_ID, order: INSIGHT_PANEL_ORDER, label: () => t('ov.title'), locale: ns },

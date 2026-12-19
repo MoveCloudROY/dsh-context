@@ -8,7 +8,9 @@ import { invalidate } from '../invalidation'
 import type { ClientCtx, ContextViewProps, SessionStandardProps } from '../services'
 import type { ContextSettings } from '../settings'
 import { AnalysisView } from './analysisView'
+import { AgentDockToggleButton } from './agentDock'
 import { ExternalBadges } from './externalBadges'
+import { useAgentDock } from '../agentDock'
 
 export interface FleetViewProps extends SessionStandardProps {
   externalRow?: FleetFamilyRow
@@ -32,6 +34,7 @@ const views = ['context', 'fleet', 'analysis'] as const
 const PREPARE_POLL_MS = 2_500
 
 export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, FleetView, t, agent }: ExternalInspectorProps): ReactElement {
+  const dock = useAgentDock()
   const [view, setView] = useState<(typeof views)[number]>('context')
   const [resolved, setResolved] = useState<{ fromId: string; row: FleetFamilyRow } | null>(null)
   const [remoteState, setRemoteState] = useState<'syncing' | 'offline' | 'metadata-only'>('syncing')
@@ -106,6 +109,9 @@ export function ExternalInspector({ row, onBack, onOpenExternal, ContextView, Fl
             {views.map(id => <button key={id} type="button" className={'lc-gran-btn' + (view === id ? ' lc-gran-on' : '')}
               aria-pressed={view === id} onClick={() => { setView(id) }}>{t(`tab.${id}`)}</button>)}
           </div>
+          {dock !== null && (
+            <AgentDockToggleButton dock={dock} t={t} defaultTarget={{ sourceSessionId: active.id, cwd: active.cwd }} />
+          )}
         </div>
         <h1>{title}</h1>
         {active.cwd !== undefined && <p className="lc-ext-path">{active.cwd}</p>}

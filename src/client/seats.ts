@@ -1,3 +1,5 @@
+import type { ComponentType, ReactNode } from 'react'
+
 export interface ConversationNodeLike {
   kind: string
   seq: number
@@ -49,6 +51,8 @@ export interface SessionStandardProps {
   sessionId?: string
   useProjection?: (key: string, selector?: (value: unknown) => unknown) => unknown
   useChat?: UseChatLike
+  SessionProvider?: ComponentType<{ session: unknown; children?: ReactNode }>
+  renderSlot?: (name: string, ownerProps?: Record<string, unknown>) => ReactNode
 }
 
 export interface ContextViewProps extends SessionStandardProps {

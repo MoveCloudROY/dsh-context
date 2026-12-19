@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { formatAgentBrief, type AgentBriefTarget } from '../../src/shared/agentBrief'
+import { formatAgentBrief, quoteSummaryOf, type AgentBriefTarget } from '../../src/shared/agentBrief'
 
 const session = {
   kind: 'session',
@@ -152,4 +152,96 @@ test('keeps the discovery workflow before a clipped overview query', () => {
   expect(brief).toContain('`context_list_sessions` → `context_diagnose_session` → `context_inspect_evidence`')
   expect(brief).toContain('Range Last 30 days')
   expect(brief).toMatch(/…$/)
+})
+
+test('builds compact localized quote summaries for every target kind', () => {
+  expect(quoteSummaryOf(finding)).toEqual({
+    label: 'Finding',
+    title: 'Repeated review · Step 4',
+    detail: 'parent-42 · high',
+    body: 'The child was sent back twice.',
+  })
+  expect(quoteSummaryOf({
+    kind: 'finding',
+    sessionId: 'parent-42',
+    title: 'Build fix',
+    findingKind: 'rework-loop',
+    findingLabel: '',
+    seq: 9,
+  })).toEqual({
+    label: 'Finding',
+    title: 'seq 9',
+    detail: 'Build fix',
+    body: 'Kind rework-loop · seq 9',
+  })
+  expect(quoteSummaryOf({
+    kind: 'finding',
+    sessionId: '',
+    findingKind: 'rework-loop',
+    findingLabel: '',
+    seq: 9,
+  }, { seq: ' ', findingLabel: 'Issue' })).toEqual({
+    label: 'Issue',
+    title: 'seq 9',
+    body: 'Kind rework-loop · seq 9',
+  })
+  expect(quoteSummaryOf(step)).toEqual({
+    label: 'Step 0',
+    title: 'native-42 · seq 0',
+    detail: 'Tokens 2500 · Token change -1000 · Cache hit rate 73%',
+    body: 'The step compacted the session.',
+  })
+  expect(quoteSummaryOf({ kind: 'step', sessionId: 'native-42', title: 'Run tests', step: 3, seq: 8 })).toEqual({
+    label: 'Step 3',
+    title: 'Run tests · seq 8',
+    body: 'Step 3 · seq 8',
+  })
+  expect(quoteSummaryOf({ kind: 'step', sessionId: 'native-42', step: 3, seq: 8, totalTokens: 500 })).toEqual({
+    label: 'Step 3',
+    title: 'native-42 · seq 8',
+    detail: 'Tokens 500',
+    body: 'Tokens 500',
+  })
+  expect(quoteSummaryOf(session)).toEqual({
+    label: 'Session',
+    title: 'Index rebuild and verification',
+    detail: 'Codex · Steps 0 · Tokens 84640 · $1.20',
+    body: 'Repeated reads',
+  })
+  expect(quoteSummaryOf({ kind: 'session', sessionId: 'bare-session' }, { quoteSession: 'Chat' })).toEqual({
+    label: 'Chat',
+    title: 'bare-session',
+    body: 'bare-session',
+  })
+  expect(quoteSummaryOf({ kind: 'session', sessionId: 's-2', source: 'dsh' })).toEqual({
+    label: 'Session',
+    title: 's-2',
+    detail: 'dsh',
+    body: 'dsh',
+  })
+  expect(quoteSummaryOf(overview)).toEqual({
+    label: 'Overview',
+    title: 'Last 30 days · All sources',
+    detail: 'Workspace · parser tests · Total sessions 12',
+    body: 'Tokens 150k · Cost $4.90',
+  })
+  expect(quoteSummaryOf({ kind: 'overview', rangeLabel: '', topSessions: [] })).toEqual({
+    label: 'Overview',
+    title: 'Audit sessions in this scope.',
+    body: 'Audit sessions in this scope.',
+  })
+  const long = quoteSummaryOf({
+    kind: 'finding',
+    sessionId: 'parent',
+    findingKind: 'loop',
+    findingLabel: 'A'.repeat(120),
+    seq: 1,
+    detail: 'B'.repeat(220),
+    severity: 'C'.repeat(150),
+  }, { findingLabel: 'L'.repeat(40) })
+  expect(long.label.length).toBeLessThanOrEqual(24)
+  expect(long.title.length).toBeLessThanOrEqual(100)
+  expect(long.detail!.length).toBeLessThanOrEqual(120)
+  expect(long.body.length).toBeLessThanOrEqual(180)
+  expect(long.body).toMatch(/…$/)
 })

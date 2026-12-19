@@ -1,5 +1,7 @@
 import { act, createElement as h } from 'react'
 import { afterEach, expect, test, vi } from 'vitest'
+import { AgentDockContext, type AgentDockHandle } from '../../../src/client/agentDock'
+import { resetAgentHandoff } from '../../../src/client/agentHandoff'
 import { AskAgentButton } from '../../../src/client/components/askAgentButton'
 import { createContextSettings } from '../../../src/client/settings'
 import { requestContextFocus } from '../../../src/client/viewFocus'
@@ -62,6 +64,7 @@ const status = (container: ParentNode) => container.querySelector<HTMLElement>('
 afterEach(() => {
   vi.useRealTimers()
   localStorage.clear()
+  resetAgentHandoff()
 })
 
 test('waits for a confirmed opt-in, then opens a fresh draft and reflects the new setting', async () => {
@@ -93,6 +96,8 @@ test('waits for a confirmed opt-in, then opens a fresh draft and reflects the ne
   expect(status(container)).toBeUndefined()
   await click(trigger)
   expect(f.openResource).toHaveBeenCalledTimes(2)
+  expect(f.create).toHaveBeenCalledTimes(1)
+  expect(status(container)).toBe(t('agent.addedToChat'))
   expect(f.write).toHaveBeenCalledTimes(1)
 })
 
@@ -225,20 +230,149 @@ test('launches for the actual selected Context step in either timeline mode', as
     await click(button)
     return draft()
   }
-  const second = await inspect(4, 'total')
-  expect(second).toContain('sessionId ctx-agent · seq 4 · Step 2')
-  expect(second).toContain('Tokens 400 · Token change 70')
   const first = await inspect(2, 'delta')
-  expect(first).toContain('seq 2 · Step 1')
+  expect(first).toContain('sessionId ctx-agent · seq 2 · Step 1')
   expect(first).toContain('Cache hit 28.57%')
   expect(first).not.toContain('Token change')
+  const second = await inspect(4, 'total')
+  expect(second).toContain('sessionId ctx-agent · seq 2 · Step 1')
+  expect(second).toContain('sessionId ctx-agent · seq 4 · Step 2')
+  expect(second).toContain('Tokens 400 · Token change 70')
   const last = await inspect(6, 'total')
   expect(last).toContain('seq 6 · Step 3')
   expect(last).toContain('Token change 20')
+  expect(f.create).toHaveBeenCalledTimes(1)
   expect(f.openResource).toHaveBeenCalledTimes(3)
   await m.unmount()
   const external = await mount(h(View, { sessionId: 'ext:claude:step', useProjection: projectionsFor(data) }))
   await click(query(external.container, '.lc-detail-head .lc-agent-trigger'))
   expect(draft()).toContain('Source claude')
   expect(f.openSession).toHaveBeenCalledOnce()
+})
+
+function stubDock(overrides: Partial<AgentDockHandle> = {}): AgentDockHandle {
+  return {
+    mode: 'primary',
+    canDock: true,
+    open: false,
+    busy: false,
+    activeSessionId: null,
+    reference: null,
+    sessions: [],
+    anyRunning: false,
+    width: 420,
+    toolsBannerDismissed: false,
+    slotName: 'dsh-context.insight.agent',
+    host: {},
+    failed: false,
+    toggleDock: vi.fn(),
+    openWithBrief: vi.fn().mockResolvedValue({ ok: true, appended: false }),
+    adoptSession: vi.fn().mockReturnValue(true),
+    openNewSession: vi.fn().mockResolvedValue(true),
+    selectSession: vi.fn(),
+    closeDock: vi.fn(),
+    popOutToMain: vi.fn(),
+    setWidth: vi.fn(),
+    dismissToolsBanner: vi.fn(),
+    clearError: vi.fn(),
+    upgradeDraftForTools: vi.fn(),
+    handleWorkspaceSelected: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  }
+}
+
+test('routes directly to an active primary dock without blocking popover and adopts rejected sidebar sessions in fallback mode', async () => {
+  const f = fixture('off')
+  const openWithBrief = vi.fn()
+    .mockResolvedValueOnce({ ok: true, appended: false })
+    .mockResolvedValueOnce({ ok: true, appended: true })
+    .mockResolvedValueOnce({ ok: true, appended: false, copied: true })
+    .mockResolvedValueOnce({ ok: false, appended: false })
+  const primaryDock = stubDock({ mode: 'primary', openWithBrief })
+  const primary = await mount(h(AgentDockContext.Provider, { value: primaryDock }, h(AskAgentButton, {
+    ctx: asClientCtx(f.ctx),
+    settings: f.settings,
+    t,
+    target: () => ({ kind: 'session' as const, sessionId: 'ext:codex:1' }),
+    sourceSessionId: 'ext:codex:1',
+    label: t('agent.ask'),
+  })))
+  const trigger = query(primary.container, '.lc-agent-trigger')
+  expect(trigger.getAttribute('aria-haspopup')).toBeNull()
+  await click(trigger)
+  expect(primary.container.querySelector('[role=dialog]')).toBeNull()
+  expect(openWithBrief.mock.calls[0]?.[0].promptWithTools).toContain('context_diagnose_session')
+  expect(status(primary.container)).toBeUndefined()
+  await click(trigger)
+  expect(status(primary.container)).toBe(t('agent.addedToChat'))
+  await click(trigger)
+  expect(status(primary.container)).toBe(t('agent.copied'))
+  await click(trigger)
+  expect(status(primary.container)).toBe(t('agent.failed'))
+  await primary.unmount()
+
+  const g = fixture('on')
+  g.openResource.mockImplementation(() => { throw new Error('Legacy sidebar') })
+  const adoptSession = vi.fn()
+    .mockReturnValueOnce(true)
+    .mockReturnValueOnce(false)
+    .mockReturnValueOnce(false)
+    .mockReturnValueOnce(false)
+  const fallbackDock = stubDock({ mode: 'fallback', open: false, adoptSession })
+  const fallback = await mount(h(AgentDockContext.Provider, { value: fallbackDock }, h(AskAgentButton, {
+    ctx: asClientCtx(g.ctx),
+    settings: g.settings,
+    t,
+    target: () => ({ kind: 'session' as const, sessionId: 'native-1' }),
+    sourceSessionId: 'native-1',
+    preferSidebar: true,
+    label: t('agent.ask'),
+  })))
+  await click(query(fallback.container, '.lc-agent-trigger'))
+  expect(adoptSession).toHaveBeenCalledWith('diagnosis', { dismissBanner: false })
+  expect(g.openSession).not.toHaveBeenCalled()
+  expect(status(fallback.container)).toBeUndefined()
+
+  await click(query(fallback.container, '.lc-agent-trigger'))
+  expect(g.openSession).toHaveBeenCalledOnce()
+  expect(status(fallback.container)).toBeUndefined()
+
+  vi.stubGlobal('localStorage', undefined)
+  await click(query(fallback.container, '.lc-agent-trigger'))
+  expect(status(fallback.container)).toBe(t('agent.failed'))
+
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'))
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  g.ctx.setService('uiWorkspace', undefined)
+  await click(query(fallback.container, '.lc-agent-trigger'))
+  expect(status(fallback.container)).toBe(t('agent.copied'))
+  adoptSession.mockReturnValueOnce(false)
+  await click(query(fallback.container, '.lc-agent-trigger'))
+  expect(status(fallback.container)).toBe(t('agent.failed'))
+
+  adoptSession.mockReturnValueOnce(true)
+  await click(query(fallback.container, '.lc-agent-trigger'))
+  expect(adoptSession).toHaveBeenLastCalledWith('diagnosis', expect.objectContaining({ fallbackPrompt: expect.stringContaining('sessionId native-1') }))
+  vi.unstubAllGlobals()
+  await fallback.unmount()
+
+  const collapsedFallback = stubDock({
+    mode: 'fallback',
+    open: false,
+    activeSessionId: 'diag-existing',
+    openWithBrief: vi.fn().mockResolvedValue({ ok: true, appended: true }),
+  })
+  const reusedFallback = await mount(h(AgentDockContext.Provider, { value: collapsedFallback }, h(AskAgentButton, {
+    ctx: asClientCtx(g.ctx),
+    settings: g.settings,
+    t,
+    target: () => ({ kind: 'session' as const, sessionId: 'native-1' }),
+    sourceSessionId: 'native-1',
+    preferSidebar: true,
+    label: t('agent.ask'),
+  })))
+  await click(query(reusedFallback.container, '.lc-agent-trigger'))
+  expect(collapsedFallback.openWithBrief).toHaveBeenCalledOnce()
+  expect(status(reusedFallback.container)).toBe(t('agent.addedToChat'))
+  await reusedFallback.unmount()
 })

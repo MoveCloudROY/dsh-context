@@ -72,6 +72,8 @@ const DEFAULT_LABELS = {
   group: 'Group',
   totalSessions: 'Total sessions',
   topSessions: 'Top sessions',
+  quoteSession: 'Session',
+  quoteOverview: 'Overview',
   loadSkill: 'Load',
   compareSessions: 'for comparisons when needed.',
   snapshotOnly: 'Use the snapshot below and say where more evidence is needed.',
@@ -79,6 +81,13 @@ const DEFAULT_LABELS = {
 }
 
 export type AgentBriefLabels = Partial<Record<keyof typeof DEFAULT_LABELS, string>>
+
+export interface AgentQuoteSummary {
+  readonly label: string
+  readonly title: string
+  readonly detail?: string
+  readonly body: string
+}
 
 export interface AgentBriefOptions {
   toolsEnabled: boolean
@@ -94,6 +103,69 @@ const LIST = '`context_list_sessions`'
 
 function normalize(value: BriefFact[1]): string {
   return String(value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+function clipText(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value
+  return `${value.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/u, '').trimEnd()}…`
+}
+
+function joinParts(parts: readonly (string | undefined)[]): string {
+  return parts.map(normalize).filter(Boolean).join(' · ')
+}
+
+function buildQuoteSummary(label: string, title: string, detail: string | undefined, body: string): AgentQuoteSummary {
+  return {
+    label: clipText(label, 24),
+    title: clipText(title, 100),
+    ...(detail === undefined ? {} : { detail: clipText(detail, 120) }),
+    body: clipText(body, 180),
+  }
+}
+
+export function quoteSummaryOf(target: AgentBriefTarget, labels?: Partial<AgentBriefLabels>): AgentQuoteSummary {
+  const label = (key: keyof AgentBriefLabels) => normalize(labels?.[key]) || DEFAULT_LABELS[key]
+  const fact = (key: keyof AgentBriefLabels, value: BriefFact[1]): string | undefined => {
+    const text = normalize(value)
+    return text === '' ? undefined : `${label(key)} ${text}`
+  }
+  switch (target.kind) {
+    case 'finding': {
+      const anchor = target.step !== undefined ? fact('stepNumber', target.step) : fact('seq', target.seq)
+      const title = joinParts([target.findingLabel, anchor])
+      const detail = joinParts([normalize(target.title) || target.sessionId, target.severity]) || undefined
+      const body = normalize(target.detail) || joinParts([fact('findingKind', target.findingKind), fact('seq', target.seq)])
+      return buildQuoteSummary(label('findingLabel'), title, detail, body)
+    }
+    case 'step': {
+      const stepTag = `${label('stepNumber')} ${target.step}`
+      const title = joinParts([normalize(target.title) || target.sessionId, fact('seq', target.seq)])
+      const detail = joinParts([
+        fact('tokens', target.totalTokens),
+        fact('deltaTokens', target.deltaTokens),
+        fact('cacheHit', target.cacheHit),
+      ]) || undefined
+      const body = normalize(target.summary) || detail || joinParts([stepTag, fact('seq', target.seq)])
+      return buildQuoteSummary(stepTag, title, detail, body)
+    }
+    case 'session': {
+      const title = normalize(target.title) || target.sessionId
+      const detail = joinParts([
+        target.source,
+        fact('steps', target.steps),
+        fact('tokens', target.tokens),
+        target.costText,
+      ]) || undefined
+      const body = normalize(target.healthSummary) || detail || target.sessionId
+      return buildQuoteSummary(label('quoteSession'), title, detail, body)
+    }
+    case 'overview': {
+      const title = joinParts([target.rangeLabel, target.sourceLabel]) || label('overview')
+      const detail = joinParts([target.group, target.query, fact('totalSessions', target.totalSessions)]) || undefined
+      const body = joinParts([fact('tokens', target.totalTokensText), fact('cost', target.totalCostText)]) || label('overview')
+      return buildQuoteSummary(label('quoteOverview'), title, detail, body)
+    }
+  }
 }
 
 export function formatAgentBrief(target: AgentBriefTarget, options: AgentBriefOptions): string {
@@ -153,6 +225,5 @@ export function formatAgentBrief(target: AgentBriefTarget, options: AgentBriefOp
   const requested = options.maxChars ?? 2400
   const maxChars = Number.isNaN(requested) ? 2400 : Math.min(8000, Math.max(256, Math.trunc(requested)))
   const brief = lines.join('\n')
-  if (brief.length <= maxChars) return brief
-  return `${brief.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/u, '').trimEnd()}…`
+  return clipText(brief, maxChars)
 }

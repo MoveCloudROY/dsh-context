@@ -43,6 +43,7 @@ export const RETENTION = {
   derivedOwner: { scope: 'owner', maxEntries: 16 },
   derivedSeq: { scope: 'owner', maxEntries: 8 },
   statsLanded: { scope: 'session', maxEntries: 256 },
+  sidebarAgentSessions: { scope: 'session', maxEntries: 16 },
 } as const satisfies Record<string, RetentionPolicy>
 
 export type RetentionName = keyof typeof RETENTION

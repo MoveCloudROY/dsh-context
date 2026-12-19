@@ -43,6 +43,8 @@ export const IconApi = resolveIcon('IconApiOutlineRegular')
 export const IconPlugin = resolveIcon('IconPluginPinwheelOutlineRegular')
 export const IconSkill = resolveIcon('IconSkillOutlineRegular')
 export const IconSparkle = resolveIcon('IconSparkleRegular')
+export const IconNewChat = resolveIcon('IconNewChatOutlineRegular')
+export const IconOpenExternal = resolveIcon('IconRightUpOutlineRegular')
 
 interface FileGlyphProps {
   path?: string

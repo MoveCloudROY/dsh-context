@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
+import { formatAgentBrief, quoteSummaryOf, type AgentBriefTarget } from '../../shared/agentBrief'
 import type { AnalysisPart } from '../../shared/analysis'
+import { AgentDockContext, useAgentDock, useAgentDockController } from '../agentDock'
 import { agentRowOf, sessionsFaceOf } from '../agentTree'
 import { enrichLoopFindings, healthSummaryOf, stageDistributionOf, type EnrichedFinding, type FindingSeverity } from '../analysisModel'
 import { useAnalysisBundle, useAnalysisPart, useSemanticAi } from '../analysisSource'
@@ -16,7 +18,9 @@ import { AnalysisDriftCard, AnalysisSkillsPanel } from './analysisDriftCard'
 import { AnalysisFleetCard } from './analysisFleetCard'
 import { AnalysisLoopsCard } from './analysisLoopsCard'
 import { AnalysisSemanticsCard } from './analysisSemanticsCard'
-import { AskAgentButton, type AgentFindingBrief } from './askAgentButton'
+import { AgentDockPanel, AgentDockToggleButton } from './agentDock'
+import { AskAgentButton, briefLabelsOf, type AgentFindingBrief } from './askAgentButton'
+import { ANALYSIS_AGENT_CHAT_SLOT } from './embeddedAgentChat'
 import { makeErrorBoundary } from './errorBoundary'
 import { LoadingLane, SkeletonRows } from './skeleton'
 import { makeUpgradeGate } from './upgradeGate'
@@ -70,6 +74,7 @@ function writeScrollTop(node: HTMLElement | null, top: number): void {
 
 export function AnalysisView({ sessionId, t, onJump, onOpenSession, agent }: AnalysisViewProps): ReactElement {
   const ref = useRef<HTMLElement>(null)
+  const dock = useAgentDock()
   useConversationSurface(ref)
 
   const [subView, setSubView] = useState<AnalysisSubView>('overview')
@@ -226,6 +231,9 @@ export function AnalysisView({ sessionId, t, onJump, onOpenSession, agent }: Ana
                   ...(taskFlow === undefined ? [] : [t('analysis.health.driftMeta', { cycles: fmt(taskFlow.reworkCycles) })]),
                 ].join(' · '),
               })} />
+          )}
+          {dock !== null && dock.mode === 'fallback' && (dock.open || dock.activeSessionId !== null) && (
+            <AgentDockToggleButton dock={dock} t={t} defaultTarget={{ sourceSessionId: sessionId }} />
           )}
         </nav>
 
@@ -423,6 +431,11 @@ export function makeAnalysisView(ctx: ClientCtx, kit: ViewKit, settings: Context
     kit.useLocaleTick()
     const read = seatOf<NonNullable<SessionStandardProps['useProjection']>>(props.useProjection, noProjection)
     const marker = read('contextTimeline', selectAnalysisGate)
+    const dock = useAgentDockController(ctx, {
+      mode: 'fallback',
+      slotName: ANALYSIS_AGENT_CHAT_SLOT,
+      host: { SessionProvider: props.SessionProvider, renderSlot: props.renderSlot },
+    })
     const sessionId = props.sessionId
     if (typeof sessionId !== 'string' || sessionId === '') return null
     const gate = unsupportedOf(marker)
@@ -430,8 +443,36 @@ export function makeAnalysisView(ctx: ClientCtx, kit: ViewKit, settings: Context
     if (marker === undefined && read !== noProjection) return <LoadingLane />
     const catalog = asRecord(sessionsFaceOf(ctx)?.list?.getSnapshot())
     const row = agentRowOf(asRecord(catalog?.byId)?.[sessionId])
-    return <AnalysisView sessionId={sessionId} t={t} onJump={onJump} onOpenSession={onOpenSession}
-      agent={{ ctx, settings, title: row?.displayTitle ?? row?.title, source: 'dsh', preferSidebar: true }} />
+    const title = row?.displayTitle ?? row?.title
+    const quoteCurrent = (): void => {
+      const labels = briefLabelsOf(t)
+      const briefTarget: AgentBriefTarget = { kind: 'session', sessionId, title, source: 'dsh' }
+      const toolsEnabled = settings.agentTools() === 'on'
+      const prompt = formatAgentBrief(briefTarget, { toolsEnabled, labels })
+      const promptWithTools = toolsEnabled ? undefined : formatAgentBrief(briefTarget, { toolsEnabled: true, labels })
+      void dock.openWithBrief({
+        prompt,
+        ...(promptWithTools === undefined ? {} : { promptWithTools }),
+        quoteSummary: quoteSummaryOf(briefTarget, labels),
+        sourceSessionId: sessionId,
+      })
+    }
+    const body = (
+      <AnalysisView sessionId={sessionId} t={t} onJump={onJump} onOpenSession={onOpenSession}
+        agent={{ ctx, settings, title, source: 'dsh', preferSidebar: true }} />
+    )
+    return (
+      <AgentDockContext.Provider value={dock}>
+        <div className={
+          'lc-insight-shell lc-an-dock-shell'
+          + (dock.canDock && dock.open ? ' lc-insight-shell-dock' : '')
+        }>
+          <div className="lc-insight-main">{body}</div>
+          <AgentDockPanel dock={dock} ctx={ctx} settings={settings} t={t}
+            defaultTarget={{ sourceSessionId: sessionId }} onQuoteCurrent={quoteCurrent} />
+        </div>
+      </AgentDockContext.Provider>
+    )
   }
 
   return function NativeAnalysisView(props: SessionStandardProps): ReactElement {

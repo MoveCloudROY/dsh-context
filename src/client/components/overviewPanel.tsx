@@ -37,10 +37,14 @@ import { IconGauge, IconSettings } from '../primitives'
 import { isExternalSessionId, parseExternalSessionId } from '../../shared/external'
 import { ExternalInspector, type InspectorViews } from './externalInspector'
 import { OverviewSources } from './overviewSources'
+import { formatAgentBrief, quoteSummaryOf, type AgentBriefTarget } from '../../shared/agentBrief'
+import { AgentDockContext, useAgentDockController } from '../agentDock'
 import { SOURCE_NAMES } from '../externalSources'
-import { AskAgentButton } from './askAgentButton'
+import { AgentDockPanel, AgentDockToggleButton } from './agentDock'
+import { AskAgentButton, briefLabelsOf } from './askAgentButton'
+import { INSIGHT_AGENT_CHAT_SLOT, type EmbeddedAgentHostProps } from './embeddedAgentChat'
 
-export interface OverviewPanelProps {
+export interface OverviewPanelProps extends EmbeddedAgentHostProps {
   useSessions?: unknown
   useWorkspaces?: unknown
 }
@@ -99,6 +103,11 @@ export function makeOverviewPanel(
 
   function OverviewBody(props: OverviewPanelProps): ReactElement | null {
     const configuredRange = useSyncExternalStore(subscribeSettings, () => settings.defaultOverviewRange())
+    const dock = useAgentDockController(ctx, {
+      mode: 'primary',
+      slotName: INSIGHT_AGENT_CHAT_SLOT,
+      host: { SessionProvider: props.SessionProvider, renderSlot: props.renderSlot },
+    })
     const remoteConfigKey = useSyncExternalStore(subscribeSettings, () => {
       const snap = settings.store.getSnapshot()
       return `${snap.externalPaseoRemotes}|${snap.externalPaseoSavedHosts}`
@@ -291,12 +300,62 @@ export function makeOverviewPanel(
         : t('ov.kpi.ofTotal', { n: summary.sessionsTotal })
 
     const latest = refreshed ?? inspected
-    if (latest !== null) {
-      return <ExternalInspector key={latest.id} row={latest} onBack={() => { setInspected(null) }}
-        onOpenExternal={setInspected} t={t} {...inspectorViews} agent={{ ctx, settings }} />
+    const overviewTarget = (): AgentBriefTarget => {
+      const totals = summaryFresh && pick === null ? summary : null
+      const auditPage = pageState.stale ? null : pageValue
+      return {
+        kind: 'overview',
+        rangeLabel: [
+          day ?? (custom === null ? t(`ov.range.${preset}`) : `${custom.from} – ${custom.to}`),
+          t(`ov.cover.${coverage}`),
+          ...(pick === null ? [] : [t(PICK_FILTER[pick.field].label, { name: pick.name })]),
+        ].join(' · '),
+        sourceLabel: [source === 'all' ? t('ov.group.all') : SOURCE_NAMES[source],
+          ...(host === 'all' ? [] : [summary?.hostLabels?.[host] ?? host])].join(' · '),
+        query: listScope.query,
+        group: group === UNGROUPED_KEY ? t('ov.group.ungrouped') : group ?? undefined,
+        totalSessions: totals?.sessions ?? auditPage?.total,
+        totalTokensText: totals === null ? undefined : fmt(totals.tokens),
+        totalCostText: totals?.costUsd == null ? undefined : formatCost(toCurrency(totals.costUsd, currency), currency),
+        topSessions: (auditPage?.items ?? []).slice(0, 10).map(row => ({
+          sessionId: row.id,
+          title: row.title,
+          source: row.source ?? parseExternalSessionId(row.id)?.source ?? 'dsh',
+          tokensText: fmt(row.tokens),
+          costText: cardCostOf(row, currency),
+        })),
+      }
     }
+    const quoteCurrent = (): void => {
+      const labels = briefLabelsOf(t)
+      const briefTarget: AgentBriefTarget = latest !== null
+        ? {
+          kind: 'session',
+          sessionId: latest.id,
+          title: latest.title,
+          source: latest.source ?? parseExternalSessionId(latest.id)?.source,
+        }
+        : overviewTarget()
+      const toolsEnabled = settings.agentTools() === 'on'
+      const prompt = formatAgentBrief(briefTarget, { toolsEnabled, labels })
+      const promptWithTools = toolsEnabled ? undefined : formatAgentBrief(briefTarget, { toolsEnabled: true, labels })
+      const quoteSummary = quoteSummaryOf(briefTarget, labels)
+      void dock.openWithBrief({
+        prompt,
+        ...(promptWithTools === undefined ? {} : { promptWithTools }),
+        quoteSummary,
+        sourceSessionId: latest?.id ?? currentId,
+        cwd: latest?.cwd ?? currentCwd,
+      })
+    }
+    const dockHint = latest !== null
+      ? { sourceSessionId: latest.id, cwd: latest.cwd }
+      : { sourceSessionId: currentId, cwd: currentCwd }
 
-    return (
+    const mainContent = latest !== null ? (
+      <ExternalInspector key={latest.id} row={latest} onBack={() => { setInspected(null) }}
+        onOpenExternal={setInspected} t={t} {...inspectorViews} agent={{ ctx, settings }} />
+    ) : (
       <section
         className={'lc-ov-page' + (busy ? ' lc-ov-busy' : '')}
         aria-label={t('ov.title')}
@@ -312,32 +371,8 @@ export function makeOverviewPanel(
                 <IconSettings size={14} />{t('plugin.settings')}
               </button>
               <AskAgentButton ctx={ctx} settings={settings} t={t} preferSidebar={false}
-                label={t('agent.askOverview')} title={t('agent.askOverviewTip')} target={() => {
-                  const totals = summaryFresh && pick === null ? summary : null
-                  const auditPage = pageState.stale ? null : pageValue
-                  return {
-                    kind: 'overview',
-                    rangeLabel: [
-                      day ?? (custom === null ? t(`ov.range.${preset}`) : `${custom.from} – ${custom.to}`),
-                      t(`ov.cover.${coverage}`),
-                      ...(pick === null ? [] : [t(PICK_FILTER[pick.field].label, { name: pick.name })]),
-                    ].join(' · '),
-                    sourceLabel: [source === 'all' ? t('ov.group.all') : SOURCE_NAMES[source],
-                      ...(host === 'all' ? [] : [summary?.hostLabels?.[host] ?? host])].join(' · '),
-                    query: listScope.query,
-                    group: group === UNGROUPED_KEY ? t('ov.group.ungrouped') : group ?? undefined,
-                    totalSessions: totals?.sessions ?? auditPage?.total,
-                    totalTokensText: totals === null ? undefined : fmt(totals.tokens),
-                    totalCostText: totals?.costUsd == null ? undefined : formatCost(toCurrency(totals.costUsd, currency), currency),
-                    topSessions: (auditPage?.items ?? []).slice(0, 10).map(row => ({
-                      sessionId: row.id,
-                      title: row.title,
-                      source: row.source ?? parseExternalSessionId(row.id)?.source ?? 'dsh',
-                      tokensText: fmt(row.tokens),
-                      costText: cardCostOf(row, currency),
-                    })),
-                  }
-                }} />
+                label={t('agent.askOverview')} title={t('agent.askOverviewTip')} target={overviewTarget} />
+              <AgentDockToggleButton dock={dock} t={t} defaultTarget={{ sourceSessionId: currentId, cwd: currentCwd }} />
               <BalanceCapsule />
               <UpdatePill />
               {backfill !== null && (fold !== 'idle' || unreadable > 0) && (
@@ -605,6 +640,18 @@ export function makeOverviewPanel(
           </div>
         </div>
       </section>
+    )
+
+    return (
+      <AgentDockContext.Provider value={dock}>
+        <div className={
+          'lc-insight-shell'
+          + (dock.canDock ? (dock.open ? ' lc-insight-shell-dock' : '') : ' lc-insight-shell-bare')
+        }>
+          <div className="lc-insight-main">{mainContent}</div>
+          <AgentDockPanel dock={dock} ctx={ctx} settings={settings} t={t} defaultTarget={dockHint} onQuoteCurrent={quoteCurrent} />
+        </div>
+      </AgentDockContext.Provider>
     )
   }
 
